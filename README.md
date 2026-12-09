@@ -5,7 +5,7 @@ PKCS#11 host module.
 
 Status: early. The wire protocol, an emulated device, a PKCS#11 module and a Xous
 application for the Dabao developer board exist. The token can be initialised, PINs set
-and changed, sessions opened and logged in, and AES-256, EC P-256/P-384 and
+and changed, sessions opened and logged in, and AES-256, EC P-256/P-384/P-521 and
 ML-DSA-44/65/87 keys generated, listed and destroyed. AES keys encrypt and decrypt with
 AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign with ML-DSA.
 
@@ -70,7 +70,8 @@ revision of xous-core. The image on the board has to be built from that revision
 It is the `baohsm-dabao` branch of `github.com/bryandph/xous-core`: upstream `dev` plus
 three fixes to USB serial. Without the first two the service corrupts serial data that
 arrives in more than one packet; they are open upstream as pull requests 1031 and 1032.
-Without the third the driver can stop sending for good partway through a long reply.
+Without the third the driver can stop sending for good partway through a long reply;
+it is open as pull request 1034.
 
 To put it on a developer board, in a checkout of that branch:
 

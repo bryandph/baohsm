@@ -100,6 +100,14 @@ pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, E
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             Ok(signature.to_bytes().to_vec())
         }
+        KeyKind::EcP521 => {
+            use p521::ecdsa::signature::hazmat::PrehashSigner;
+            let key = p521::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
+            let signature: p521::ecdsa::Signature = key
+                .sign_prehash(digest)
+                .map_err(|_| ErrorCode::InvalidArgument)?;
+            Ok(signature.to_bytes().to_vec())
+        }
     }
 }
 
@@ -320,16 +328,36 @@ mod tests {
                 };
                 key.verify_prehash(digest, &signature).is_ok()
             }
+            KeyKind::EcP521 => {
+                use p521::ecdsa::signature::hazmat::PrehashVerifier;
+                let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(public).unwrap();
+                let Ok(signature) = p521::ecdsa::Signature::from_slice(signature) else {
+                    return false;
+                };
+                key.verify_prehash(digest, &signature).is_ok()
+            }
             _ => false,
         }
     }
 
     #[test]
     fn signatures_verify_under_the_public_key() {
-        for (kind, len) in [(KeyKind::EcP256, 32), (KeyKind::EcP384, 48)] {
-            let secret = vec![0x42; len];
+        for (kind, len) in [
+            (KeyKind::EcP256, 32),
+            (KeyKind::EcP384, 48),
+            (KeyKind::EcP521, 66),
+        ] {
+            // A P-521 key is 521 bits in 66 bytes, so its first byte is 0 or 1.
+            let secret_of = |fill: u8| {
+                let mut secret = vec![fill; len];
+                if kind == KeyKind::EcP521 {
+                    secret[0] = 1;
+                }
+                secret
+            };
+            let secret = secret_of(0x42);
             let public = crate::objects::public_part(kind, &secret).unwrap();
-            let digest = vec![0x17; len];
+            let digest = vec![0x17; len.min(MAX_DIGEST_LEN)];
             let signature = ecdsa_sign(kind, &secret, &digest).unwrap();
             assert_eq!(signature.len(), 2 * len);
             assert!(verifies(kind, &public, &digest, &signature));
@@ -342,7 +370,7 @@ mod tests {
             let mut altered = signature.clone();
             altered[5] ^= 1;
             assert!(!verifies(kind, &public, &digest, &altered));
-            let other = crate::objects::public_part(kind, &vec![0x43; len]).unwrap();
+            let other = crate::objects::public_part(kind, &secret_of(0x43)).unwrap();
             assert!(!verifies(kind, &other, &digest, &signature));
         }
     }

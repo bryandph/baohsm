@@ -241,6 +241,7 @@ fn self_test(names: &xous_names::XousNames) {
     for (name, kind, len) in [
         ("P-384", KeyKind::EcP384, 48usize),
         ("P-256", KeyKind::EcP256, 32),
+        ("P-521", KeyKind::EcP521, 64),
     ] {
         let key = handle(step(
             &format!("{name} key"),

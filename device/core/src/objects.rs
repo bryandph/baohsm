@@ -48,6 +48,7 @@ pub fn secret_len(kind: KeyKind) -> usize {
     match kind {
         KeyKind::Aes256 | KeyKind::EcP256 => 32,
         KeyKind::EcP384 => 48,
+        KeyKind::EcP521 => 66,
         // An ML-DSA key is stored as the seed it is expanded from.
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => 32,
     }
@@ -68,6 +69,11 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
         KeyKind::EcP384 => {
             use p384::elliptic_curve::sec1::ToSec1Point;
             let key = p384::SecretKey::from_slice(secret).ok()?;
+            Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
+        }
+        KeyKind::EcP521 => {
+            use p521::elliptic_curve::sec1::ToSec1Point;
+            let key = p521::SecretKey::from_slice(secret).ok()?;
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
         }
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {

@@ -305,6 +305,55 @@ impl Api {
             code => Err(code),
         }
     }
+
+    /// The same as `crypt`, with the input given in three parts.
+    fn crypt_parts(
+        &self,
+        session: CK_SESSION_HANDLE,
+        input: &[u8],
+        decrypt: bool,
+    ) -> Result<Vec<u8>, CK_RV> {
+        let (update, finish) = if decrypt {
+            (
+                self.0.C_DecryptUpdate.unwrap(),
+                self.0.C_DecryptFinal.unwrap(),
+            )
+        } else {
+            (
+                self.0.C_EncryptUpdate.unwrap(),
+                self.0.C_EncryptFinal.unwrap(),
+            )
+        };
+        let cut = input.len().min(1024);
+        for part in [&input[..cut], &[][..], &input[cut..]] {
+            let mut scratch = [0u8; 16];
+            let mut produced = scratch.len() as CK_ULONG;
+            let (data, len) = (part.as_ptr().cast_mut(), part.len() as CK_ULONG);
+            // Asking how much comes out takes nothing in.
+            let mut query = 99;
+            match unsafe { update(session, data, len, ptr::null_mut(), &mut query) } {
+                CKR_OK => assert_eq!(query, 0),
+                code => return Err(code),
+            }
+            match unsafe { update(session, data, len, scratch.as_mut_ptr(), &mut produced) } {
+                CKR_OK => assert_eq!(produced, 0),
+                code => return Err(code),
+            }
+        }
+        let mut needed = 0;
+        match unsafe { finish(session, ptr::null_mut(), &mut needed) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let mut output = vec![0u8; needed as usize];
+        match unsafe { finish(session, output.as_mut_ptr(), &mut needed) } {
+            CKR_OK => {
+                output.truncate(needed as usize);
+                Ok(output)
+            }
+            code => Err(code),
+        }
+    }
 }
 
 const RO: CK_FLAGS = CKF_SERIAL_SESSION;
@@ -560,6 +609,34 @@ fn drives_the_emulated_token() {
     // An empty message still gets a tag.
     assert_eq!(api.crypt_init(session, aes, false), CKR_OK);
     assert_eq!(api.crypt(session, b"", false).unwrap().len(), 16);
+
+    // In several calls: the parts are one message, and nothing comes out
+    // until the last call.
+    let message: Vec<u8> = (0..5000).map(|i| (i % 249) as u8).collect();
+    assert_eq!(api.crypt_init(session, aes, false), CKR_OK);
+    let sealed_parts = api.crypt_parts(session, &message, false).unwrap();
+    assert_eq!(sealed_parts.len(), message.len() + 16);
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(api.crypt(session, &sealed_parts, true), Ok(message.clone()));
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(api.crypt_parts(session, &sealed_parts, true), Ok(message));
+    let mut altered_parts = sealed_parts.clone();
+    altered_parts[2000] ^= 1;
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(
+        api.crypt_parts(session, &altered_parts, true),
+        Err(CKR_ENCRYPTED_DATA_INVALID)
+    );
+    // Too much for the device ends the operation.
+    assert_eq!(api.crypt_init(session, aes, false), CKR_OK);
+    assert_eq!(
+        api.crypt_parts(session, &[0; 12 * 1024 + 1], false),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    assert_eq!(
+        api.crypt_parts(session, b"data", false),
+        Err(CKR_OPERATION_NOT_INITIALIZED)
+    );
 
     assert_eq!(
         api.crypt_init(session, private, false),
@@ -876,6 +953,77 @@ fn drives_the_emulated_token() {
                 "{len} bytes"
             );
         }
+    }
+    // Signing in several calls: the parts are signed as one message.
+    {
+        let sign_parts = |mechanism, key, parts: &[&[u8]]| -> Result<Vec<u8>, CK_RV> {
+            let mut mechanism = CK_MECHANISM {
+                mechanism,
+                pParameter: ptr::null_mut(),
+                ulParameterLen: 0,
+            };
+            match unsafe { list.C_SignInit.unwrap()(second, &mut mechanism, key) } {
+                CKR_OK => {}
+                code => return Err(code),
+            }
+            for part in parts {
+                let (data, len) = (part.as_ptr().cast_mut(), part.len() as CK_ULONG);
+                match unsafe { list.C_SignUpdate.unwrap()(second, data, len) } {
+                    CKR_OK => {}
+                    code => return Err(code),
+                }
+            }
+            let finish = list.C_SignFinal.unwrap();
+            let mut needed = 0;
+            match unsafe { finish(second, ptr::null_mut(), &mut needed) } {
+                CKR_OK => {}
+                code => return Err(code),
+            }
+            let mut signature = vec![0u8; needed as usize];
+            // One byte short first: the operation must survive that.
+            let mut available = needed - 1;
+            let rv = unsafe { finish(second, signature.as_mut_ptr(), &mut available) };
+            assert_eq!((rv, available), (CKR_BUFFER_TOO_SMALL, needed));
+            match unsafe { finish(second, signature.as_mut_ptr(), &mut needed) } {
+                CKR_OK => Ok(signature),
+                code => Err(code),
+            }
+        };
+        let message: Vec<u8> = (0..30_000).map(|i| (i % 251) as u8).collect();
+        let parts: Vec<&[u8]> = vec![&message[..1], &message[1..1025], &[], &message[1025..]];
+
+        use p384::ecdsa::signature::Verifier;
+        let signature = sign_parts(CKM_ECDSA_SHA384, private, &parts).unwrap();
+        let parsed = p384::ecdsa::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify(&message, &parsed).is_ok());
+        // No parts at all signs the empty message.
+        let signature = sign_parts(CKM_ECDSA_SHA384, private, &[]).unwrap();
+        let parsed = p384::ecdsa::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify(b"", &parsed).is_ok());
+
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+        let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(pq_key.as_slice()).unwrap();
+        let pq_verifying = VerifyingKey::<MlDsa65>::decode(&encoded);
+        let signature = sign_parts(CKM_ML_DSA, pq_private, &parts).unwrap();
+        let encoded = EncodedSignature::<MlDsa65>::try_from(signature.as_slice()).unwrap();
+        let signature = Signature::<MlDsa65>::decode(&encoded).unwrap();
+        assert!(pq_verifying.verify_with_context(&message, b"", &signature));
+
+        // Plain ECDSA takes a digest, in one piece. The refusal ends the
+        // operation.
+        assert_eq!(
+            sign_parts(CKM_ECDSA, private, &[&[0; 48]]),
+            Err(CKR_FUNCTION_NOT_SUPPORTED)
+        );
+        let mut len = 0;
+        assert_eq!(
+            unsafe { list.C_SignFinal.unwrap()(second, ptr::null_mut(), &mut len) },
+            CKR_OPERATION_NOT_INITIALIZED
+        );
+        assert_eq!(
+            unsafe { list.C_SignUpdate.unwrap()(second, ptr::null_mut(), 0) },
+            CKR_OPERATION_NOT_INITIALIZED
+        );
     }
     // A request too large to send at all is refused, and the sessions and
     // the login survive it.

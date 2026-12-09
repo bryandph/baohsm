@@ -22,6 +22,7 @@ use cryptoki_sys::*;
 /// DER encoding of the named-curve object identifiers.
 const OID_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 const OID_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+const OID_P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
 
 /// AES key length this token generates, in bytes.
 pub const AES_KEY_LEN: CK_ULONG = 32;
@@ -116,6 +117,7 @@ fn curve_oid(kind: KeyKind) -> Option<&'static [u8]> {
     match kind {
         KeyKind::EcP256 => Some(OID_P256),
         KeyKind::EcP384 => Some(OID_P384),
+        KeyKind::EcP521 => Some(OID_P521),
         _ => None,
     }
 }
@@ -144,15 +146,20 @@ pub fn curve_from_params(params: &[u8]) -> Result<KeyKind, CK_RV> {
     match params {
         OID_P256 => Ok(KeyKind::EcP256),
         OID_P384 => Ok(KeyKind::EcP384),
+        OID_P521 => Ok(KeyKind::EcP521),
         _ => Err(CKR_CURVE_NOT_SUPPORTED),
     }
 }
 
-/// `CKA_EC_POINT` is the point wrapped in a DER octet string. Both curves'
-/// points are shorter than 128 bytes, so the length fits in one byte.
+/// `CKA_EC_POINT` is the point wrapped in a DER octet string. A length under
+/// 128 fits in one byte. A P-521 point is 133 bytes, which takes the long
+/// form: a byte saying one length byte follows, then the length.
 fn ec_point(point: &[u8]) -> Value {
-    let mut der = Vec::with_capacity(point.len() + 2);
+    let mut der = Vec::with_capacity(point.len() + 3);
     der.push(0x04);
+    if point.len() >= 0x80 {
+        der.push(0x81);
+    }
     der.push(point.len() as u8);
     der.extend_from_slice(point);
     Value::Bytes(der)
@@ -538,6 +545,26 @@ mod tests {
         };
         assert_eq!((point[0], point[1], point.len()), (0x04, 97, 99));
         assert!(Object::resolve(ec_info(), true).is_some());
+    }
+
+    #[test]
+    fn a_p521_point_has_a_long_form_length() {
+        let info = ObjectInfo {
+            kind: KeyKind::EcP521,
+            public: vec![4; 133],
+            ..ec_info()
+        };
+        let objects = objects_of(info);
+        let Value::Bytes(point) = objects[1].attribute(CKA_EC_POINT) else {
+            panic!("expected a point");
+        };
+        assert_eq!(point[..3], [0x04, 0x81, 133]);
+        assert_eq!(point.len(), 136);
+        assert_eq!(
+            objects[0].attribute(CKA_EC_PARAMS),
+            Value::Bytes(OID_P521.to_vec())
+        );
+        assert_eq!(curve_from_params(OID_P521), Ok(KeyKind::EcP521));
     }
 
     #[test]

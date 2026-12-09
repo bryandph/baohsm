@@ -52,6 +52,76 @@ struct Sign {
     /// Length of the signature this key makes, in bytes.
     signature_len: usize,
     scheme: Scheme,
+    /// What `C_SignUpdate` has taken in so far.
+    parts: Parts,
+}
+
+/// The data of a signature made in several calls.
+enum Parts {
+    /// Nothing yet.
+    None,
+    /// ECDSA with a hash: the hash of the parts so far.
+    Hash(Hasher),
+    /// ML-DSA: the parts themselves. The device takes a long message in
+    /// pieces, but only one such message at a time and for whoever sends
+    /// next, so two sessions feeding it in turn would mix their messages.
+    /// Keeping the message here until the last call avoids that.
+    Message(Vec<u8>),
+}
+
+enum Hasher {
+    Sha256(sha2::Sha256),
+    Sha384(sha2::Sha384),
+    Sha512(sha2::Sha512),
+}
+
+impl Hasher {
+    fn new(hash: Hash) -> Self {
+        use sha2::Digest;
+        match hash {
+            Hash::Sha256 => Self::Sha256(sha2::Sha256::new()),
+            Hash::Sha384 => Self::Sha384(sha2::Sha384::new()),
+            Hash::Sha512 => Self::Sha512(sha2::Sha512::new()),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        use sha2::Digest;
+        match self {
+            Self::Sha256(hasher) => hasher.update(data),
+            Self::Sha384(hasher) => hasher.update(data),
+            Self::Sha512(hasher) => hasher.update(data),
+        }
+    }
+
+    fn finish(self) -> Vec<u8> {
+        use sha2::Digest;
+        match self {
+            Self::Sha256(hasher) => hasher.finalize().to_vec(),
+            Self::Sha384(hasher) => hasher.finalize().to_vec(),
+            Self::Sha512(hasher) => hasher.finalize().to_vec(),
+        }
+    }
+}
+
+impl Sign {
+    /// Takes in the next part of the data to sign.
+    fn absorb(&mut self, data: &[u8]) -> Result<(), CK_RV> {
+        match (&self.scheme, &mut self.parts) {
+            // With plain ECDSA the data is a digest the application made,
+            // which comes in one piece.
+            (Scheme::Ecdsa(None), _) => return Err(CKR_FUNCTION_NOT_SUPPORTED),
+            (Scheme::Ecdsa(Some(_)), Parts::Hash(hasher)) => hasher.update(data),
+            (Scheme::Ecdsa(Some(hash)), _) => {
+                let mut hasher = Hasher::new(*hash);
+                hasher.update(data);
+                self.parts = Parts::Hash(hasher);
+            }
+            (Scheme::MlDsa(_), Parts::Message(message)) => message.extend_from_slice(data),
+            (Scheme::MlDsa(_), _) => self.parts = Parts::Message(data.to_vec()),
+        }
+        Ok(())
+    }
 }
 
 enum Scheme {
@@ -74,6 +144,9 @@ struct Crypt {
     key: u32,
     nonce: Vec<u8>,
     aad: Vec<u8>,
+    /// What `C_EncryptUpdate` or `C_DecryptUpdate` has taken in. The device
+    /// works on a whole message, so the parts wait here for the last call.
+    parts: Vec<u8>,
 }
 
 struct Module {
@@ -548,12 +621,12 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
             },
             mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
                 ulMinKeySize: 256,
-                ulMaxKeySize: 384,
+                ulMaxKeySize: 521,
                 flags: CKF_HW | CKF_SIGN | CKF_EC_F_P | CKF_EC_NAMEDCURVE | CKF_EC_UNCOMPRESS,
             },
             CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
                 ulMinKeySize: 256,
-                ulMaxKeySize: 384,
+                ulMaxKeySize: 521,
                 flags: CKF_HW
                     | CKF_GENERATE_KEY_PAIR
                     | CKF_EC_F_P
@@ -1229,6 +1302,7 @@ unsafe fn crypt_init(
         key: object.info.handle,
         nonce,
         aad,
+        parts: Vec::new(),
     });
     Ok(())
 }
@@ -1237,11 +1311,12 @@ unsafe fn crypt_init(
 ///
 /// Asking for the output length, or passing a buffer that is too small,
 /// leaves the operation in place for another try. Anything else ends it.
+/// Runs an encryption or decryption. `input` is the data of a single call,
+/// or `None` to use what the update calls collected.
 unsafe fn crypt(
     module: &mut Module,
     session: CK_SESSION_HANDLE,
-    input: *mut CK_BYTE,
-    input_len: CK_ULONG,
+    input: Option<(*mut CK_BYTE, CK_ULONG)>,
     output: *mut CK_BYTE,
     output_len: *mut CK_ULONG,
     decrypt: bool,
@@ -1250,10 +1325,14 @@ unsafe fn crypt(
         .sessions
         .get_mut(&session)
         .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-    if state.crypt.as_ref().map(|crypt| crypt.decrypt) != Some(decrypt) {
-        return Err(CKR_OPERATION_NOT_INITIALIZED);
-    }
-    let input_len = input_len as usize;
+    let collected = match state.crypt.as_ref() {
+        Some(crypt) if crypt.decrypt == decrypt => crypt.parts.len(),
+        _ => return Err(CKR_OPERATION_NOT_INITIALIZED),
+    };
+    let input_len = match input {
+        Some((_, len)) => len as usize,
+        None => collected,
+    };
     let needed = if decrypt {
         input_len.checked_sub(GCM_TAG_LEN)
     } else {
@@ -1274,12 +1353,16 @@ unsafe fn crypt(
     }
 
     let Some(Crypt {
-        key, nonce, aad, ..
+        key,
+        nonce,
+        aad,
+        parts,
+        ..
     }) = state.crypt.take()
     else {
         return Err(CKR_OPERATION_NOT_INITIALIZED);
     };
-    if output_len.is_null() || (input.is_null() && input_len != 0) {
+    if output_len.is_null() || matches!(input, Some((data, len)) if data.is_null() && len != 0) {
         return Err(CKR_ARGUMENTS_BAD);
     }
     let too_long = if decrypt {
@@ -1292,11 +1375,11 @@ unsafe fn crypt(
     if input_len > limit {
         return Err(too_long);
     }
-    let data = if input_len == 0 {
-        Vec::new()
-    } else {
+    let data = match input {
+        None => parts,
+        Some((_, 0)) => Vec::new(),
         // SAFETY: the caller passes `input_len` readable bytes.
-        unsafe { slice::from_raw_parts(input, input_len).to_vec() }
+        Some((data, _)) => unsafe { slice::from_raw_parts(data, input_len).to_vec() },
     };
     let request = if decrypt {
         Request::AesGcmDecrypt {
@@ -1348,13 +1431,97 @@ pub unsafe extern "C" fn C_Encrypt(
         crypt(
             module,
             session,
-            data,
-            data_len,
+            Some((data, data_len)),
             encrypted,
             encrypted_len,
             false,
         )
     })
+}
+
+/// Takes the next part of the data. Nothing comes out until the last call,
+/// because AES-GCM on the device works on a whole message. A failure ends the
+/// operation.
+unsafe fn crypt_update(
+    module: &mut Module,
+    session: CK_SESSION_HANDLE,
+    part: *mut CK_BYTE,
+    part_len: CK_ULONG,
+    output: *mut CK_BYTE,
+    output_len: *mut CK_ULONG,
+    decrypt: bool,
+) -> Result<(), CK_RV> {
+    let state = module
+        .sessions
+        .get_mut(&session)
+        .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+    let crypt = match state.crypt.as_mut() {
+        Some(crypt) if crypt.decrypt == decrypt => crypt,
+        _ => return Err(CKR_OPERATION_NOT_INITIALIZED),
+    };
+    let limit = MAX_CRYPT_LEN + if decrypt { GCM_TAG_LEN } else { 0 };
+    let result = if output_len.is_null() || (part.is_null() && part_len != 0) {
+        Err(CKR_ARGUMENTS_BAD)
+    } else if output.is_null() {
+        // Only asking how much this part would produce: nothing.
+        // SAFETY: the caller passes a valid length pointer.
+        unsafe { output_len.write(0) };
+        return Ok(());
+    } else if crypt.parts.len() + part_len as usize > limit {
+        Err(if decrypt {
+            CKR_ENCRYPTED_DATA_LEN_RANGE
+        } else {
+            CKR_DATA_LEN_RANGE
+        })
+    } else {
+        if part_len != 0 {
+            // SAFETY: the caller passes `part_len` readable bytes.
+            crypt
+                .parts
+                .extend_from_slice(unsafe { slice::from_raw_parts(part, part_len as usize) });
+        }
+        // SAFETY: the caller passes a valid length pointer.
+        unsafe { output_len.write(0) };
+        Ok(())
+    };
+    if result.is_err() {
+        state.crypt = None;
+    }
+    result
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptUpdate(
+    session: CK_SESSION_HANDLE,
+    part: *mut CK_BYTE,
+    part_len: CK_ULONG,
+    encrypted: *mut CK_BYTE,
+    encrypted_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe {
+        crypt_update(
+            module,
+            session,
+            part,
+            part_len,
+            encrypted,
+            encrypted_len,
+            false,
+        )
+    })
+}
+
+/// Encrypts what `C_EncryptUpdate` took in. The answer is the ciphertext
+/// followed by the tag.
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptFinal(
+    session: CK_SESSION_HANDLE,
+    encrypted: *mut CK_BYTE,
+    encrypted_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe { crypt(module, session, None, encrypted, encrypted_len, false) })
 }
 
 #[no_mangle]
@@ -1380,13 +1547,46 @@ pub unsafe extern "C" fn C_Decrypt(
         crypt(
             module,
             session,
-            encrypted,
-            encrypted_len,
+            Some((encrypted, encrypted_len)),
             data,
             data_len,
             true,
         )
     })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptUpdate(
+    session: CK_SESSION_HANDLE,
+    encrypted: *mut CK_BYTE,
+    encrypted_len: CK_ULONG,
+    part: *mut CK_BYTE,
+    part_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe {
+        crypt_update(
+            module,
+            session,
+            encrypted,
+            encrypted_len,
+            part,
+            part_len,
+            true,
+        )
+    })
+}
+
+/// Decrypts what `C_DecryptUpdate` took in, which ends with the tag. No
+/// plaintext is given out before the tag has been checked.
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptFinal(
+    session: CK_SESSION_HANDLE,
+    data: *mut CK_BYTE,
+    data_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe { crypt(module, session, None, data, data_len, true) })
 }
 
 /// Reads the context string from an ML-DSA mechanism. The parameter is
@@ -1456,6 +1656,7 @@ pub unsafe extern "C" fn C_SignInit(
         let signature_len = match (&scheme, object.info.kind) {
             (Scheme::Ecdsa(_), KeyKind::EcP256) => 64,
             (Scheme::Ecdsa(_), KeyKind::EcP384) => 96,
+            (Scheme::Ecdsa(_), KeyKind::EcP521) => 132,
             (Scheme::MlDsa(_), KeyKind::MlDsa44) => 2420,
             (Scheme::MlDsa(_), KeyKind::MlDsa65) => 3309,
             (Scheme::MlDsa(_), KeyKind::MlDsa87) => 4627,
@@ -1474,9 +1675,105 @@ pub unsafe extern "C" fn C_SignInit(
             key: object.info.handle,
             signature_len,
             scheme,
+            parts: Parts::None,
         });
         Ok(())
     })
+}
+
+/// Whether the caller's buffer can take a signature of `needed` bytes. When
+/// it cannot, or the caller only asked for the length, the length is written
+/// and the answer to return is given as the error or as `Ok(false)`; the
+/// operation stays in place for another try.
+///
+/// # Safety
+///
+/// `signature_len`, when not null, must point to a length the caller owns.
+unsafe fn room_for(
+    signature: *mut CK_BYTE,
+    signature_len: *mut CK_ULONG,
+    needed: usize,
+) -> Result<bool, CK_RV> {
+    if signature_len.is_null() {
+        return Ok(true);
+    }
+    // SAFETY: the caller passes a valid length pointer.
+    let available = unsafe { signature_len.read() } as usize;
+    if signature.is_null() || available < needed {
+        // SAFETY: as above.
+        unsafe { signature_len.write(needed as CK_ULONG) };
+        return if signature.is_null() {
+            Ok(false)
+        } else {
+            Err(CKR_BUFFER_TOO_SMALL)
+        };
+    }
+    Ok(true)
+}
+
+impl Module {
+    /// Has the device sign what the operation has taken in.
+    fn finish_signature(&mut self, sign: Sign) -> Result<Vec<u8>, CK_RV> {
+        let Sign {
+            key,
+            signature_len,
+            scheme,
+            parts,
+        } = sign;
+        let request = match (scheme, parts) {
+            (Scheme::Ecdsa(_), Parts::Hash(hasher)) => Request::EcdsaSign {
+                handle: key,
+                digest: hasher.finish(),
+            },
+            // With plain ECDSA the application has hashed already.
+            (Scheme::Ecdsa(None), Parts::Message(digest)) => Request::EcdsaSign {
+                handle: key,
+                digest,
+            },
+            // Nothing was given, so the message is empty.
+            (Scheme::Ecdsa(Some(hash)), _) => Request::EcdsaSign {
+                handle: key,
+                digest: Hasher::new(hash).finish(),
+            },
+            (Scheme::Ecdsa(None), _) => return Err(CKR_DATA_LEN_RANGE),
+            (Scheme::MlDsa(context), parts) => {
+                let message = match parts {
+                    Parts::Message(message) => message,
+                    _ => Vec::new(),
+                };
+                // ML-DSA signs the message itself, so all of it goes to the
+                // device. One that fits goes in a single request.
+                if message.len() <= MAX_CRYPT_LEN {
+                    Request::MlDsaSign {
+                        handle: key,
+                        context,
+                        message,
+                    }
+                } else {
+                    // A longer one is sent in parts, which the device hashes
+                    // as they arrive. The module lock is held throughout, so
+                    // no other session's request can come between the parts.
+                    self.expect_ok(&Request::MlDsaSignInit {
+                        handle: key,
+                        context,
+                    })?;
+                    for part in message.chunks(MAX_CRYPT_LEN) {
+                        self.expect_ok(&Request::MlDsaSignUpdate {
+                            data: part.to_vec(),
+                        })?;
+                    }
+                    Request::MlDsaSignFinal
+                }
+            }
+        };
+        match self.call(&request) {
+            Ok(Response::Data(result)) if result.len() == signature_len => Ok(result),
+            Ok(_) => Err(CKR_DEVICE_ERROR),
+            // The device refuses digests of a length no hash produces.
+            Err(CKR_ARGUMENTS_BAD) => Err(CKR_DATA_LEN_RANGE),
+            Err(code) => Err(code),
+        }
+    }
 }
 
 /// Signs in one call. Asking for the signature length, or passing a buffer
@@ -1500,21 +1797,12 @@ pub unsafe extern "C" fn C_Sign(
             .as_ref()
             .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
             .signature_len;
-        if !signature_len.is_null() {
-            // SAFETY: the caller passes a valid length pointer.
-            let available = unsafe { signature_len.read() } as usize;
-            if signature.is_null() || available < needed {
-                // SAFETY: as above.
-                unsafe { signature_len.write(needed as CK_ULONG) };
-                return if signature.is_null() {
-                    Ok(())
-                } else {
-                    Err(CKR_BUFFER_TOO_SMALL)
-                };
-            }
+        // SAFETY: forwarded from the caller.
+        if !unsafe { room_for(signature, signature_len, needed)? } {
+            return Ok(());
         }
 
-        let Some(Sign { key, scheme, .. }) = state.sign.take() else {
+        let Some(mut sign) = state.sign.take() else {
             return Err(CKR_OPERATION_NOT_INITIALIZED);
         };
         if signature_len.is_null() || (data.is_null() && data_len != 0) {
@@ -1526,48 +1814,77 @@ pub unsafe extern "C" fn C_Sign(
             // SAFETY: the caller passes `data_len` readable bytes.
             unsafe { slice::from_raw_parts(data, data_len as usize) }
         };
-        use sha2::Digest;
-        let request = match scheme {
-            Scheme::Ecdsa(hash) => Request::EcdsaSign {
-                handle: key,
-                digest: match hash {
-                    // With plain ECDSA the application has hashed already.
-                    None => data.to_vec(),
-                    Some(Hash::Sha256) => sha2::Sha256::digest(data).to_vec(),
-                    Some(Hash::Sha384) => sha2::Sha384::digest(data).to_vec(),
-                    Some(Hash::Sha512) => sha2::Sha512::digest(data).to_vec(),
-                },
-            },
-            // ML-DSA signs the message itself, so all of it goes to the
-            // device. One that fits goes in a single request.
-            Scheme::MlDsa(context) if data.len() <= MAX_CRYPT_LEN => Request::MlDsaSign {
-                handle: key,
-                context,
-                message: data.to_vec(),
-            },
-            // A longer one is sent in parts, which the device hashes as they
-            // arrive. The module lock is held throughout, so no other
-            // session's request can come between the parts.
-            Scheme::MlDsa(context) => {
-                module.expect_ok(&Request::MlDsaSignInit {
-                    handle: key,
-                    context,
-                })?;
-                for part in data.chunks(MAX_CRYPT_LEN) {
-                    module.expect_ok(&Request::MlDsaSignUpdate {
-                        data: part.to_vec(),
-                    })?;
-                }
-                Request::MlDsaSignFinal
-            }
+        match sign.scheme {
+            Scheme::Ecdsa(None) => sign.parts = Parts::Message(data.to_vec()),
+            _ => sign.absorb(data)?,
+        }
+        let result = module.finish_signature(sign)?;
+        // SAFETY: the buffer was checked above to hold `needed` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
+            signature_len.write(needed as CK_ULONG);
+        }
+        Ok(())
+    })
+}
+
+/// Takes the next part of the data to sign. A failure ends the operation.
+#[no_mangle]
+pub unsafe extern "C" fn C_SignUpdate(
+    session: CK_SESSION_HANDLE,
+    part: *mut CK_BYTE,
+    part_len: CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        let state = module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+        let sign = state.sign.as_mut().ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
+        let result = if part.is_null() && part_len != 0 {
+            Err(CKR_ARGUMENTS_BAD)
+        } else if part_len == 0 {
+            sign.absorb(&[])
+        } else {
+            // SAFETY: the caller passes `part_len` readable bytes.
+            sign.absorb(unsafe { slice::from_raw_parts(part, part_len as usize) })
         };
-        let result = match module.call(&request) {
-            Ok(Response::Data(result)) if result.len() == needed => result,
-            Ok(_) => return Err(CKR_DEVICE_ERROR),
-            // The device refuses digests of a length no hash produces.
-            Err(CKR_ARGUMENTS_BAD) => return Err(CKR_DATA_LEN_RANGE),
-            Err(code) => return Err(code),
+        if result.is_err() {
+            state.sign = None;
+        }
+        result
+    })
+}
+
+/// Signs what `C_SignUpdate` took in. The length query and the short buffer
+/// work as they do in `C_Sign`.
+#[no_mangle]
+pub unsafe extern "C" fn C_SignFinal(
+    session: CK_SESSION_HANDLE,
+    signature: *mut CK_BYTE,
+    signature_len: *mut CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        let state = module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+        let needed = state
+            .sign
+            .as_ref()
+            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
+            .signature_len;
+        // SAFETY: forwarded from the caller.
+        if !unsafe { room_for(signature, signature_len, needed)? } {
+            return Ok(());
+        }
+        let Some(sign) = state.sign.take() else {
+            return Err(CKR_OPERATION_NOT_INITIALIZED);
         };
+        if signature_len.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        let result = module.finish_signature(sign)?;
         // SAFETY: the buffer was checked above to hold `needed` bytes.
         unsafe {
             ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);

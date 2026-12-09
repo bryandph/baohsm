@@ -154,7 +154,7 @@ above; the COBS layer is our own, about 60 lines.
 
 Keys:
 
-- The device generates AES-256 keys, P-256 and P-384 key pairs, and ML-DSA-44, ML-DSA-65
+- The device generates AES-256 keys, P-256, P-384 and P-521 key pairs, and ML-DSA-44, ML-DSA-65
   and ML-DSA-87 key pairs. AES keys encrypt and decrypt with AES-GCM. Elliptic-curve
   keys sign with ECDSA. ML-DSA keys sign with ML-DSA.
 - Only the logged-in user can create, see or destroy keys. The security officer cannot.
@@ -187,7 +187,9 @@ ECDSA:
   does not depend on the random number generator.
 - The module offers `CKM_ECDSA`, where the application hashes, and `CKM_ECDSA_SHA256`,
   `CKM_ECDSA_SHA384` and `CKM_ECDSA_SHA512`, where the module hashes the message before
-  sending the digest. Only single-call `C_Sign` is implemented.
+  sending the digest. With a hashing mechanism the message can also come in parts,
+  through `C_SignUpdate` and `C_SignFinal`; the module hashes as the parts arrive.
+  `CKM_ECDSA` takes its digest in one piece, so `C_SignUpdate` refuses it.
 - There is no `C_Verify`. Verification needs only the public key and is done in software
   by whoever relies on the signature.
 
@@ -206,9 +208,9 @@ ML-DSA (FIPS 204):
 - The device holds one such operation at a time. Starting another drops the first, and
   it ends with the login. The key is checked when the operation starts and fetched and
   checked again when it finishes. Other requests in between do not disturb it.
-- The module uses the parts only inside a single `C_Sign` call, while it holds its lock,
-  so two sessions cannot interleave. `C_SignUpdate` and `C_SignFinal` are still not
-  implemented.
+- The module uses the parts only inside a single call, while it holds its lock, so two
+  sessions cannot interleave. For the same reason `C_SignUpdate` does not pass its data
+  on: the module keeps the message and sends all of it when `C_SignFinal` is called.
 - Every signature mixes in 32 fresh bytes from the device's random number generator.
   Deterministic signing is not offered, and a caller that requires it
   (`CKH_DETERMINISTIC_REQUIRED`) is refused.
@@ -235,8 +237,11 @@ refusal was about. Destroying a pair goes through its private key.
 `C_GetSessionInfo`, `C_Login`, `C_Logout`, `C_GenerateRandom`, `C_GetMechanismInfo`,
 `C_GenerateKey`, `C_GenerateKeyPair`, `C_DestroyObject`, `C_GetAttributeValue`,
 `C_FindObjectsInit`, `C_FindObjects`, `C_FindObjectsFinal`, `C_EncryptInit`, `C_Encrypt`,
-`C_DecryptInit`, `C_Decrypt`, `C_SignInit` and `C_Sign`. The multi-part functions
-(`C_EncryptUpdate`, `C_SignUpdate` and the rest) are not implemented. It keeps the session
+`C_DecryptInit`, `C_Decrypt`, `C_SignInit` and `C_Sign`, and the multi-part forms of
+the last three: `C_EncryptUpdate`, `C_EncryptFinal`, `C_DecryptUpdate`, `C_DecryptFinal`,
+`C_SignUpdate` and `C_SignFinal`. AES-GCM on the device works on a whole message, so the
+update calls for encryption and decryption give nothing back and the whole result comes
+from the final call, within the same 12 KiB limit as a single call. It keeps the session
 table and holds the link to the device open while any session exists. It reaches the
 device over a serial port or, for the emulator, a Unix socket.
 
@@ -382,11 +387,17 @@ On a Dabao over USB serial (2026-12-09), with `BAOHSM_DEVICE` naming the port:
   signing key is on the token too. The `step-ca` configuration names the key as
   `"key": "pkcs11:id=7002;object=step-int"` with
   `"kms": {"type": "pkcs11", "uri": "pkcs11:module-path=...;token=...?pin-value=..."}`.
+- P-521: `pkcs11-tool` generated a key and signed a 50 kB file with `ECDSA-SHA512`, and
+  OpenSSL verifies the signature. `step-kms-plugin` created a P-521 key, and the step CLI
+  signed a root with it and an intermediate under that root; OpenSSL verifies both.
 
 Signatures made through `pkcs11-tool` with `ECDSA` and `ECDSA-SHA384` also verify with
 OpenSSL against the exported public key. `pkcs11-tool` switches to the multi-part
-functions for input over 1,024 bytes, so signing or encrypting a larger file with it
-fails with `CKR_FUNCTION_NOT_SUPPORTED`.
+functions for input over 1,024 bytes. Signing a larger file with it works: a 50 kB file
+signed with `ECDSA-SHA384` verifies with OpenSSL, on the emulator and on the board.
+Encrypting or decrypting a larger file with it does not, because it expects each update
+call to give back that part's output and offers the final call a buffer of 1,024 bytes,
+which fails with `CKR_BUFFER_TOO_SMALL`.
 
 ML-DSA keys were made and used through the module by a short script calling the PKCS#11
 functions directly, for all three parameter sets, with and without a context string.

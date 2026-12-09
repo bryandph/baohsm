@@ -142,6 +142,9 @@ pub enum Request {
 }
 
 /// What kind of key an object is.
+///
+/// The position of each kind is how it is written on the wire and in the
+/// device's storage, so new kinds go at the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyKind {
     Aes256,
@@ -150,6 +153,7 @@ pub enum KeyKind {
     MlDsa44,
     MlDsa65,
     MlDsa87,
+    EcP521,
 }
 
 /// The algorithm family a kind of key belongs to.
@@ -165,7 +169,7 @@ impl KeyKind {
     pub fn family(self) -> KeyFamily {
         match self {
             Self::Aes256 => KeyFamily::Aes,
-            Self::EcP256 | Self::EcP384 => KeyFamily::Ec,
+            Self::EcP256 | Self::EcP384 | Self::EcP521 => KeyFamily::Ec,
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => KeyFamily::MlDsa,
         }
     }

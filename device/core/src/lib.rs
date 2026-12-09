@@ -405,6 +405,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             self.platform
                 .fill_random(&mut secret)
                 .map_err(|_| ErrorCode::Device)?;
+            // A P-521 key is 521 bits in 66 bytes. Clearing the seven spare
+            // bits leaves a uniform 521-bit number.
+            if kind == KeyKind::EcP521 {
+                secret[0] &= 1;
+            }
             public = objects::public_part(kind, &secret);
             if public.is_some() {
                 break;
@@ -1297,6 +1302,33 @@ mod tests {
             let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&ec.public).unwrap();
             let signature = p384::ecdsa::Signature::from_slice(&signature).unwrap();
             assert!(key.verify_prehash(&[7; 48], &signature).is_ok());
+        }
+
+        // P-521, with the longest label and identifier a key can have, so
+        // that the largest record is known to fit in storage.
+        let wide = object(hsm.handle(Request::GenerateKey {
+            kind: KeyKind::EcP521,
+            label: "x".repeat(MAX_OBJECT_LABEL_LEN),
+            key_id: vec![0xEE; MAX_KEY_ID_LEN],
+            usage: Usage {
+                sign: true,
+                verify: true,
+                ..Usage::default()
+            },
+        }));
+        assert_eq!((wide.public.len(), wide.public[0]), (133, 4));
+        let Response::Data(signature) = hsm.handle(Request::EcdsaSign {
+            handle: wide.handle,
+            digest: vec![7; 64],
+        }) else {
+            panic!("expected a signature");
+        };
+        assert_eq!(signature.len(), 132);
+        {
+            use p521::ecdsa::signature::hazmat::PrehashVerifier;
+            let key = p521::ecdsa::VerifyingKey::from_sec1_bytes(&wide.public).unwrap();
+            let signature = p521::ecdsa::Signature::from_slice(&signature).unwrap();
+            assert!(key.verify_prehash(&[7; 64], &signature).is_ok());
         }
 
         assert_eq!(sign(&mut hsm, aes), error(ErrorCode::KeyTypeMismatch));

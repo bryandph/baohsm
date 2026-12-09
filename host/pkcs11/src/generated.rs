@@ -6,52 +6,62 @@
 use cryptoki_sys::*;
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GetOperationState(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_GetOperationState(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SetOperationState(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: CK_OBJECT_HANDLE, _arg5: CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_SetOperationState(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: CK_OBJECT_HANDLE,
+    _arg5: CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_CreateObject(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_ATTRIBUTE, _arg3: CK_ULONG, _arg4: *mut CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_CreateObject(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_ATTRIBUTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_CopyObject(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG, _arg5: *mut CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_CopyObject(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: CK_OBJECT_HANDLE,
+    _arg3: *mut CK_ATTRIBUTE,
+    _arg4: CK_ULONG,
+    _arg5: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GetObjectSize(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_GetObjectSize(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: CK_OBJECT_HANDLE,
+    _arg3: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SetAttributeValue(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_EncryptUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_EncryptFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_DecryptUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_DecryptFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_SetAttributeValue(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: CK_OBJECT_HANDLE,
+    _arg3: *mut CK_ATTRIBUTE,
+    _arg4: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -61,12 +71,22 @@ pub unsafe extern "C" fn C_DigestInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_M
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_Digest(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_Digest(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DigestUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_DigestUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -76,97 +96,180 @@ pub unsafe extern "C" fn C_DigestKey(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DigestFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_DigestFinal(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_SignRecoverInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_SignRecover(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignRecoverInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_VerifyInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignRecover(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_Verify(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_VerifyInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_VerifyUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_Verify(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_VerifyFinal(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_VerifyUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_VerifyRecoverInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_VerifyFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_VerifyRecover(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_VerifyRecoverInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
+pub unsafe extern "C" fn C_DigestEncryptUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_VerifyRecover(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_DecryptDigestUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DigestEncryptUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_SignEncryptUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DecryptDigestUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_DecryptVerifyUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignEncryptUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_WrapKey(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: CK_OBJECT_HANDLE,
+    _arg5: *mut CK_BYTE,
+    _arg6: *mut CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DecryptVerifyUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_UnwrapKey(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_ATTRIBUTE,
+    _arg7: CK_ULONG,
+    _arg8: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_WrapKey(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE, _arg4: CK_OBJECT_HANDLE, _arg5: *mut CK_BYTE, _arg6: *mut CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_DeriveKey(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_ATTRIBUTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_UnwrapKey(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE, _arg4: *mut CK_BYTE, _arg5: CK_ULONG, _arg6: *mut CK_ATTRIBUTE, _arg7: CK_ULONG, _arg8: *mut CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_DeriveKey(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE, _arg4: *mut CK_ATTRIBUTE, _arg5: CK_ULONG, _arg6: *mut CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_SeedRandom(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
+pub unsafe extern "C" fn C_SeedRandom(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -181,13 +284,20 @@ pub unsafe extern "C" fn C_CancelFunction(_arg1: CK_SESSION_HANDLE) -> CK_RV {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_WaitForSlotEvent(_arg1: CK_FLAGS, _arg2: *mut CK_SLOT_ID, _arg3: *mut ::std::os::raw::c_void) -> CK_RV {
+pub unsafe extern "C" fn C_WaitForSlotEvent(
+    _arg1: CK_FLAGS,
+    _arg2: *mut CK_SLOT_ID,
+    _arg3: *mut ::std::os::raw::c_void,
+) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 /// The PKCS#11 2.40 function list handed out by `C_GetFunctionList`.
 pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
-    version: CK_VERSION { major: 2, minor: 40 },
+    version: CK_VERSION {
+        major: 2,
+        minor: 40,
+    },
     C_Initialize: Some(crate::C_Initialize),
     C_Finalize: Some(crate::C_Finalize),
     C_GetInfo: Some(crate::C_GetInfo),
@@ -219,12 +329,12 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_FindObjectsFinal: Some(crate::C_FindObjectsFinal),
     C_EncryptInit: Some(crate::C_EncryptInit),
     C_Encrypt: Some(crate::C_Encrypt),
-    C_EncryptUpdate: Some(C_EncryptUpdate),
-    C_EncryptFinal: Some(C_EncryptFinal),
+    C_EncryptUpdate: Some(crate::C_EncryptUpdate),
+    C_EncryptFinal: Some(crate::C_EncryptFinal),
     C_DecryptInit: Some(crate::C_DecryptInit),
     C_Decrypt: Some(crate::C_Decrypt),
-    C_DecryptUpdate: Some(C_DecryptUpdate),
-    C_DecryptFinal: Some(C_DecryptFinal),
+    C_DecryptUpdate: Some(crate::C_DecryptUpdate),
+    C_DecryptFinal: Some(crate::C_DecryptFinal),
     C_DigestInit: Some(C_DigestInit),
     C_Digest: Some(C_Digest),
     C_DigestUpdate: Some(C_DigestUpdate),
@@ -232,8 +342,8 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_DigestFinal: Some(C_DigestFinal),
     C_SignInit: Some(crate::C_SignInit),
     C_Sign: Some(crate::C_Sign),
-    C_SignUpdate: Some(C_SignUpdate),
-    C_SignFinal: Some(C_SignFinal),
+    C_SignUpdate: Some(crate::C_SignUpdate),
+    C_SignFinal: Some(crate::C_SignFinal),
     C_SignRecoverInit: Some(C_SignRecoverInit),
     C_SignRecover: Some(C_SignRecover),
     C_VerifyInit: Some(C_VerifyInit),
