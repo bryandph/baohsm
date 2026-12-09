@@ -152,6 +152,9 @@ impl Module {
     /// Sends one request. A device-level refusal comes back as its PKCS#11
     /// code.
     fn call(&mut self, request: &Request) -> Result<Response, CK_RV> {
+        // A request too large to send is the caller's mistake, not a fault
+        // on the link, so it must not cost the sessions and the login.
+        let body = transport::encode(request).ok_or(CKR_DATA_LEN_RANGE)?;
         let link = match self.link.take() {
             Some(link) => link,
             None => match transport::connect(&self.socket) {
@@ -159,7 +162,7 @@ impl Module {
                 Err(_) => return Err(self.link_lost()),
             },
         };
-        let response = match transport::call(&link, request) {
+        let response = match transport::call(&link, &body) {
             Ok(response) => response,
             Err(_) => return Err(self.link_lost()),
         };

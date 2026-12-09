@@ -7,9 +7,9 @@ Status: early. The wire protocol, an emulated device and a PKCS#11 module exist.
 token can be initialised, PINs set and changed, sessions opened and logged in, and
 AES-256, EC P-256/P-384 and ML-DSA-44/65/87 keys generated, listed and destroyed. AES
 keys encrypt and decrypt with AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign
-with ML-DSA. OpenBao auto-unseals through it and
-the Smallstep tools can create a key and sign a root certificate with it, both against
-the emulator. There is no firmware for the chip yet. Nothing is audited.
+with ML-DSA. OpenBao auto-unseals through it and runs a certificate authority on its
+ML-DSA keys, and the Smallstep tools can create a key and sign a root certificate with
+it, all against the emulator. There is no firmware for the chip yet. Nothing is audited.
 
 ## Goal
 

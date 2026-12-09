@@ -270,8 +270,43 @@ The plugin is released for Linux only. For this test it was built from source on
 with `CGO_ENABLED=1 go build ./kms/pkcs11/cmd`; it needs Go 1.27. The plugin runs as a
 child process of OpenBao and loads the module itself, so `BAOHSM_SOCKET` has to be in
 OpenBao's environment. Its library (`go-kms-wrapping/kms/pkcs11` v2.3.0) also has code
-for EC, Ed25519, RSA and ML-DSA keys, which OpenBao's external keys feature uses. None
-of that has been tried.
+for EC, Ed25519, RSA and ML-DSA keys, which OpenBao's external keys feature uses.
+
+OpenBao external keys with ML-DSA, on the emulator (2026-12-09): OpenBao 2.7.3 (the
+upstream macOS release) with the same plugin build. The keys were made on the token
+beforehand, each with a label and an identifier; the plugin finds the public half by
+the private key's `CKA_ID`, so a key without one does not work. The plugin block needs
+the library alias and the socket:
+
+```hcl
+plugin "kms" "pkcs11" {
+  command = "openbao-plugin-kms-pkcs11"
+  args    = ["-alias=baohsm=/path/to/libbaohsm_pkcs11.dylib"]
+  env     = ["BAOHSM_SOCKET=/path/to/socket"]
+}
+```
+
+```sh
+bao write sys/external-keys/configs/baohsm plugin=pkcs11 lib=baohsm token_label=baohsm pin=...
+bao write sys/external-keys/configs/baohsm/keys/pq-root label=pq-root
+bao write -f sys/external-keys/configs/baohsm/keys/pq-root/grants/pki
+bao write pki/root/generate/kms external_key_ref=baohsm:pq-root common_name=...
+```
+
+- PKI: a root on an ML-DSA-87 token key, leaf certificates with ML-DSA-44 and P-256
+  keys, a CRL, and an intermediate on an ML-DSA-65 token key in a second mount with a
+  leaf under it. OpenSSL 3.6 verifies all of them. A mount without a grant is refused.
+- Transit: a key of type `external-key` on an ML-DSA-44 token key signs, and OpenBao
+  verifies the signature in software and rejects a changed message.
+- A message over 12 KiB fails with `CKR_DATA_LEN_RANGE`. That limits what Transit can
+  sign, and would stop a certificate or CRL whose to-be-signed part grew past it.
+- If the link to the token drops, the plugin does not log in again. Every use of a key
+  then fails with "no objects found" until the config is written again or OpenBao is
+  restarted. On the chip, unplugging the board would do this.
+
+This test found a fault in the module: a request too large for one message was treated
+as a failed link, which ended every session and the login. It is now refused with
+`CKR_DATA_LEN_RANGE` and nothing else changes.
 
 Smallstep, on the emulator (2026-12-09): `step-kms-plugin` 0.17.0 created a P-384 key
 on the token and read its public key back, and `step certificate create --profile
@@ -286,8 +321,8 @@ OpenSSL against the exported public key.
 ML-DSA keys were made and used through the module by a short script calling the PKCS#11
 functions directly, for all three parameter sets, with and without a context string.
 OpenSSL 3.6 verifies every signature and rejects a changed message or context.
-`pkcs11-tool` from OpenSC 0.27 has no ML-DSA support, and no application has been tried:
-OpenBao's external keys would be the first.
+`pkcs11-tool` from OpenSC 0.27 has no ML-DSA support. OpenBao's external keys, above,
+are the one application that has used these keys.
 
 Not done: the device reads and unwraps every key record when it starts, to build its
 index, which will be slow on the chip, more so for ML-DSA keys, whose public key has to

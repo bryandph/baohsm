@@ -865,6 +865,20 @@ fn drives_the_emulated_token() {
         sign(second, CKM_ML_DSA, pq_private, &[0; 12 * 1024 + 1]),
         Err(CKR_DATA_LEN_RANGE)
     );
+    // A message too large to send at all is refused the same way, and the
+    // sessions and the login survive it.
+    assert_eq!(
+        sign(second, CKM_ML_DSA, pq_private, &[0; 20_000]),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    assert_eq!(
+        sign(second, CKM_ECDSA, private, &[0; 20_000]),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    assert_eq!(
+        sign(second, CKM_ML_DSA, pq_private, b"still here").map(|s| s.len()),
+        Ok(3309)
+    );
     assert_eq!(
         unsafe { list.C_DestroyObject.unwrap()(session, pq_private) },
         CKR_OK
