@@ -9,7 +9,7 @@ use usb_bao1x::UsbHid;
 
 /// How long to keep offering data the USB stack will not take, for instance
 /// while no host is attached, before giving up on the write.
-const SEND_PATIENCE: Duration = Duration::from_secs(5);
+const SEND_PATIENCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct Port {

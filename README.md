@@ -62,16 +62,22 @@ export BAOHSM_DEVICE=/dev/ttys014
 `build-xous`, in the dev shell, builds the Xous application for the chip. It is outside
 the Cargo workspace because it needs the Xous standard library, which the dev shell
 fetches for its exact Rust version, and because its Xous crates are pinned to one
-revision of xous-core. The image on the board has to be built from that revision,
-with `device/xous/patches` applied: without the patch the Xous USB service corrupts
-serial data that arrives in more than one packet.
+revision of xous-core. The image on the board has to be built from that revision.
+It is the `baohsm-dabao` branch of `github.com/bryandph/xous-core`: upstream `dev` plus
+three fixes to USB serial. Without the first two the service corrupts serial data that
+arrives in more than one packet; they are open upstream as pull requests 1031 and 1032.
+Without the third the driver can stop sending for good partway through a long reply.
 
-To put it on a developer board, in a checkout of xous-core at that revision:
+To put it on a developer board, in a checkout of that branch:
 
 ```sh
-git apply <baohsm>/device/xous/patches/usb-bao1x-serial-receive.patch
-cargo xtask dabao baohsm:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous --no-timestamp
+cargo xtask dabao baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous --no-timestamp
 ```
+
+The name before the colon has to be the file's name. The image tool runs a program in
+place from flash only when the two match, and otherwise copies it into RAM without
+saying so. The chip has 2 MiB of RAM, and with the application's 600 KiB of code in it
+too little is left for ML-DSA.
 
 Copy `loader.uf2`, `xous.uf2` and `apps.uf2` from `target/riscv32imac-unknown-xous-elf/release/`
 to the board's `BAOCHIP` drive, then type `boot` on its console or press PROG. The
@@ -80,9 +86,10 @@ into a developer device for good. The board then appears as a serial device, whi
 what `BAOHSM_DEVICE` should name.
 
 `build-xous --features usb-log` builds a bring-up version. It runs the protocol for
-100 seconds while recording what the port received and sent, then puts the Xous log
+150 seconds while recording what the port received and sent, then puts the Xous log
 on the USB serial port, prints the record and restarts the chip into the boot loader.
-
+`build-xous --features self-test` runs a fixed list of requests on the chip against
+keys held in memory, and logs the time each takes and the RAM left before and after.
 
 `docs/plan.md` has the plan and what we learned about the chip.
 `docs/protocol-draft.md` describes the protocol and the host module.

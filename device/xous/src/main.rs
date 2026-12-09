@@ -4,6 +4,9 @@
 //! Everything that decides anything is in `baohsm-core`, which the emulator
 //! runs too. This crate only connects it to the chip.
 
+// The self-test leaves the token and the port alone.
+#![cfg_attr(feature = "self-test", allow(dead_code))]
+
 /// Notes kept in memory during bring-up, since the log cannot share the port
 /// with the protocol.
 #[cfg(feature = "usb-log")]
@@ -26,18 +29,53 @@ use std::io::BufReader;
 use baohsm_core::Hsm;
 
 /// Stack for the thread that does the work. A Xous process starts with 32 KiB,
-/// which the public-key code overruns: ML-DSA signing alone keeps several
-/// hundred kilobytes of polynomials on the stack.
+/// which the public-key code overruns: ML-DSA-87 signing uses about 300 KiB.
+/// Only the part that is used takes RAM.
 const STACK_LEN: usize = 768 * 1024;
+
+/// The most heap the process may use. Xous allows 512 KiB unless asked. An
+/// ML-DSA-87 operation takes about 280 KiB of it, and each stored ML-DSA key
+/// keeps up to 2.6 KiB of public key in memory. About 1,000 KiB of the chip's
+/// RAM is free when the app starts.
+const HEAP_LEN: usize = 1024 * 1024;
+
+/// Raises the heap limit. The kernel changes it only when told the current
+/// value, which a first call with a wrong one returns.
+fn raise_heap_limit() -> usize {
+    let limit = xous::Limits::HeapMaximum as usize;
+    let current = match xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, 0, 0)) {
+        Ok(xous::Result::Scalar2(_, current)) => current,
+        _ => return 0,
+    };
+    if current >= HEAP_LEN {
+        return current;
+    }
+    match xous::rsyscall(xous::SysCall::AdjustProcessLimit(limit, current, HEAP_LEN)) {
+        Ok(xous::Result::Scalar2(_, now)) => now,
+        _ => 0,
+    }
+}
 
 fn main() -> ! {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
     log::info!("baohsm PID is {}", xous::process::id());
+    let heap = raise_heap_limit();
+    log::info!("heap limit is {heap} bytes");
+    trace!("heap limit {heap}");
 
     #[cfg(feature = "usb-log")]
-    std::thread::spawn(bring_up);
+    let bring_up = std::thread::Builder::new()
+        .stack_size(STACK_LEN)
+        .spawn(bring_up)
+        .unwrap();
+    // The self-test measures memory, so the token is left unloaded for it.
+    #[cfg(feature = "self-test")]
+    let worker = bring_up;
+    #[cfg(all(feature = "usb-log", not(feature = "self-test")))]
+    drop(bring_up);
 
+    #[cfg(not(feature = "self-test"))]
     let worker = std::thread::Builder::new()
         .name("baohsm".into())
         .stack_size(STACK_LEN)
@@ -68,6 +106,26 @@ fn run() -> std::io::Result<()> {
     baohsm_core::serve::serial(&mut reader, &mut writer, &mut hsm)
 }
 
+/// How much RAM the chip has left, in KiB. Claims single pages of device
+/// memory, which the kernel hands out at once and refuses when there is
+/// none, then gives them all back.
+#[cfg(feature = "self-test")]
+pub fn free_ram_kib() -> usize {
+    let flags = xous::MemoryFlags::R | xous::MemoryFlags::W | xous::MemoryFlags::DEV;
+    let mut pages = Vec::with_capacity(600);
+    while pages.len() < 600 {
+        match xous::map_memory(None, None, 4096, flags) {
+            Ok(page) => pages.push(page),
+            Err(_) => break,
+        }
+    }
+    let count = pages.len();
+    for page in pages {
+        xous::unmap_memory(page).ok();
+    }
+    count * 4
+}
+
 /// Lets the protocol run for a while, then puts the log on the USB serial
 /// port, prints what the port saw and restarts the chip, which leaves it in
 /// the boot loader.
@@ -79,8 +137,20 @@ fn bring_up() {
         if let Ok(mut trace) = TRACE.try_lock() {
             trace.push(format!("panic: {info}"));
         }
+        // A panic may end the process. Hold it here so the trace gets out.
+        loop {
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }));
-    std::thread::sleep(Duration::from_secs(100));
+    #[cfg(not(feature = "self-test"))]
+    {
+        let wait: u64 = option_env!("BAOHSM_TRACE_SECS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(150);
+        std::thread::sleep(Duration::from_secs(wait));
+    }
+    #[cfg(feature = "self-test")]
+    std::thread::sleep(Duration::from_secs(5));
     let names = xous_names::XousNames::new().unwrap();
     let usb = usb_bao1x::UsbHid::new();
     usb.serial_console_input_injection();
@@ -89,9 +159,11 @@ fn bring_up() {
         log::info!("trace follows in {left} s");
         std::thread::sleep(Duration::from_secs(1));
     }
+    #[cfg(feature = "self-test")]
+    self_test(&names);
     let trace = TRACE.lock().map(|trace| trace.clone()).unwrap_or_default();
     log::info!("{} trace lines", trace.len());
-    for line in trace.iter().take(200) {
+    for line in trace.iter().skip(trace.len().saturating_sub(250)) {
         log::info!("{line}");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -103,4 +175,114 @@ fn bring_up() {
         .unwrap()
         .reboot(true)
         .unwrap();
+}
+
+/// Sends a fixed list of requests to the device logic, with keys held in
+/// memory so the chip's slots are left alone, and logs each one.
+#[cfg(feature = "self-test")]
+fn self_test(names: &xous_names::XousNames) {
+    use std::time::{Duration, Instant};
+
+    use baohsm_proto::message::{KeyKind, Request, Response, Role, Usage};
+
+    let mut hsm = Hsm::new(
+        platform::Chip::new(names),
+        baohsm_core::MemoryKeyStore::new(),
+    );
+    // Logs the time a request takes and the RAM left before and after it.
+    let mut step = |name: &str, request: Request| -> Response {
+        let before = free_ram_kib();
+        let start = Instant::now();
+        let response = hsm.handle(request);
+        let during = free_ram_kib();
+        let took = start.elapsed();
+        let ok = !matches!(response, Response::Error(_));
+        log::info!("{name}: {took:?} ok {ok}, free RAM {before} -> {during} KiB");
+        std::thread::sleep(Duration::from_millis(60));
+        response
+    };
+    let sign = Usage {
+        sign: true,
+        verify: true,
+        ..Usage::default()
+    };
+    step(
+        "init token",
+        Request::InitToken {
+            so_pin: b"so-secret".to_vec(),
+            label: "test".into(),
+        },
+    );
+    step(
+        "so login",
+        Request::Login {
+            role: Role::SecurityOfficer,
+            pin: b"so-secret".to_vec(),
+        },
+    );
+    step(
+        "init pin",
+        Request::InitPin {
+            pin: b"123456".to_vec(),
+        },
+    );
+    step("logout", Request::Logout);
+    step(
+        "login",
+        Request::Login {
+            role: Role::User,
+            pin: b"123456".to_vec(),
+        },
+    );
+    let handle = |response: Response| match response {
+        Response::Object(info) => info.handle,
+        _ => 0,
+    };
+    for (name, kind, len) in [
+        ("P-384", KeyKind::EcP384, 48usize),
+        ("P-256", KeyKind::EcP256, 32),
+    ] {
+        let key = handle(step(
+            &format!("{name} key"),
+            Request::GenerateKey {
+                kind,
+                label: name.into(),
+                key_id: vec![1],
+                usage: sign,
+            },
+        ));
+        step(
+            &format!("{name} sign"),
+            Request::EcdsaSign {
+                handle: key,
+                digest: vec![1; len],
+            },
+        );
+    }
+    for round in 0..2u8 {
+        for (name, kind) in [
+            ("ML-DSA-44", KeyKind::MlDsa44),
+            ("ML-DSA-65", KeyKind::MlDsa65),
+            ("ML-DSA-87", KeyKind::MlDsa87),
+        ] {
+            let key = handle(step(
+                &format!("{name} key {round}"),
+                Request::GenerateKey {
+                    kind,
+                    label: name.into(),
+                    key_id: vec![round],
+                    usage: sign,
+                },
+            ));
+            step(
+                &format!("{name} sign {round}"),
+                Request::MlDsaSign {
+                    handle: key,
+                    context: vec![],
+                    message: vec![round; 600],
+                },
+            );
+        }
+    }
+    log::info!("self-test done");
 }
