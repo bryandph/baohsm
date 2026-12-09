@@ -4,8 +4,9 @@ An open hardware security module for the Baochip-1x (Dabao board), with a
 PKCS#11 host module.
 
 Status: early. The wire protocol, an emulated device and a PKCS#11 module exist. The
-token can be initialised, PINs set and changed, and sessions opened and logged in. No
-key operations are implemented, and nothing is audited.
+token can be initialised, PINs set and changed, sessions opened and logged in, and
+AES-256 and EC P-256/P-384 keys generated, listed and destroyed. Nothing uses the keys
+yet: no encryption or signing is implemented. Nothing is audited.
 
 ## Goal
 
@@ -36,6 +37,10 @@ pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
 pkcs11-tool --module $M --init-pin --login --login-type so --so-pin so-secret --pin 123456
 pkcs11-tool --module $M -L
 pkcs11-tool --module $M --login --pin 123456 --generate-random 16 | xxd
+pkcs11-tool --module $M --login --pin 123456 --keygen --key-type AES:32 --label seal
+pkcs11-tool --module $M --login --pin 123456 --keypairgen --key-type EC:secp384r1 \
+  --usage-sign --label ca
+pkcs11-tool --module $M --login --pin 123456 --list-objects
 ```
 
 `docs/plan.md` has the plan and what we learned about the chip.

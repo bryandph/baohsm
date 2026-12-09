@@ -41,6 +41,14 @@ IMPLEMENTED = [
     "C_Login",
     "C_Logout",
     "C_GenerateRandom",
+    "C_GetMechanismInfo",
+    "C_GenerateKey",
+    "C_GenerateKeyPair",
+    "C_DestroyObject",
+    "C_GetAttributeValue",
+    "C_FindObjectsInit",
+    "C_FindObjects",
+    "C_FindObjectsFinal",
 ]
 
 

@@ -13,6 +13,10 @@ pub const MIN_PIN_LEN: usize = 6;
 pub const MAX_PIN_LEN: usize = 64;
 /// Longest token label, in bytes. PKCS#11 fixes this at 32.
 pub const MAX_LABEL_LEN: usize = 32;
+/// Longest object label, in bytes.
+pub const MAX_OBJECT_LABEL_LEN: usize = 64;
+/// Longest object identifier (`CKA_ID`), in bytes.
+pub const MAX_KEY_ID_LEN: usize = 32;
 
 /// Who is authenticating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +63,59 @@ pub enum Request {
         pin: Vec<u8>,
     },
     Logout,
+    /// Generate a key on the device. Needs the user logged in. The key never
+    /// leaves the device.
+    GenerateKey {
+        kind: KeyKind,
+        label: String,
+        /// The application's identifier for the key (PKCS#11 `CKA_ID`).
+        key_id: Vec<u8>,
+        usage: Usage,
+    },
+    /// List the handles of every object. Needs the user logged in.
+    ListObjects,
+    /// Describe one object. Needs the user logged in.
+    GetObject {
+        handle: u32,
+    },
+    /// Destroy one object. Needs the user logged in.
+    DestroyObject {
+        handle: u32,
+    },
+}
+
+/// What kind of key an object is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyKind {
+    Aes256,
+    EcP256,
+    EcP384,
+}
+
+/// What a key may be used for. Fixed when the key is generated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    pub encrypt: bool,
+    pub decrypt: bool,
+    pub sign: bool,
+    pub verify: bool,
+    pub wrap: bool,
+    pub unwrap: bool,
+}
+
+/// An object on the device, without its secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectInfo {
+    /// The device's name for the object. Never reused within one token
+    /// initialisation.
+    pub handle: u32,
+    pub kind: KeyKind,
+    pub label: String,
+    pub key_id: Vec<u8>,
+    pub usage: Usage,
+    /// For an elliptic-curve key, the public point in uncompressed SEC1
+    /// form. Empty for a symmetric key.
+    pub public: Vec<u8>,
 }
 
 /// The device's answer.
@@ -70,6 +127,8 @@ pub enum Response {
     Error(ErrorCode),
     /// The request succeeded and has nothing to return.
     Ok,
+    Object(ObjectInfo),
+    ObjectHandles(Vec<u32>),
 }
 
 /// A three-part version number.
@@ -138,6 +197,10 @@ pub enum ErrorCode {
     UserPinNotSet,
     /// The device's storage holds data it cannot read.
     StorageCorrupt,
+    /// No object has that handle.
+    ObjectNotFound,
+    /// There is no room for another object.
+    StorageFull,
 }
 
 /// A message could not be serialised or parsed.
@@ -190,6 +253,19 @@ mod tests {
                 pin: b"so-pin".to_vec(),
             },
             Request::Logout,
+            Request::GenerateKey {
+                kind: KeyKind::EcP384,
+                label: "ca".into(),
+                key_id: vec![1],
+                usage: Usage {
+                    sign: true,
+                    verify: true,
+                    ..Usage::default()
+                },
+            },
+            Request::ListObjects,
+            Request::GetObject { handle: 7 },
+            Request::DestroyObject { handle: 7 },
         ];
         for request in requests {
             assert_eq!(decode::<Request>(&encode(&request).unwrap()), Ok(request));
@@ -216,6 +292,19 @@ mod tests {
                 objects: 0,
             }),
             Response::Ok,
+            Response::ObjectHandles(vec![1, 2, 300]),
+            Response::Object(ObjectInfo {
+                handle: 300,
+                kind: KeyKind::Aes256,
+                label: "seal".into(),
+                key_id: vec![],
+                usage: Usage {
+                    encrypt: true,
+                    decrypt: true,
+                    ..Usage::default()
+                },
+                public: vec![],
+            }),
             Response::Random(vec![1, 2, 3]),
             Response::Error(ErrorCode::InvalidArgument),
         ];

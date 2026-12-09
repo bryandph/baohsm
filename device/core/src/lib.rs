@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod objects;
 mod platform;
 mod store;
 mod token;
@@ -19,9 +20,10 @@ use alloc::vec::Vec;
 
 use baohsm_proto::frame;
 use baohsm_proto::message::{
-    self, ErrorCode, HelloInfo, MAX_LABEL_LEN, MAX_RANDOM, Request, Response, Role, StatusInfo,
-    Version,
+    self, ErrorCode, HelloInfo, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN,
+    MAX_RANDOM, ObjectInfo, Request, Response, Role, StatusInfo, Usage, Version,
 };
+use zeroize::Zeroizing;
 
 #[cfg(any(test, feature = "emulation"))]
 pub use platform::MemoryKeyStore;
@@ -29,6 +31,7 @@ pub use platform::{KeyStore, Platform, PlatformError};
 pub use store::SLOTS_USED;
 pub use token::{SO_MAX_TRIES, USER_MAX_TRIES};
 
+use objects::ObjectStore;
 use token::{PinRecord, SALT_LEN, TokenState, check_pin_length, max_tries};
 
 const fn parse_u8(text: &str) -> u8 {
@@ -59,6 +62,8 @@ pub struct Hsm<P, K> {
     state: Result<TokenState, ErrorCode>,
     /// Number of the record last written.
     sequence: u32,
+    /// The keys, or why they could not be read.
+    objects: Result<ObjectStore, ErrorCode>,
     /// Who is logged in. Lives only as long as the link to the host.
     login: Option<Role>,
 }
@@ -72,11 +77,13 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             Err(store::StoreError::Corrupt) => (Err(ErrorCode::StorageCorrupt), 0),
             Err(_) => (Err(ErrorCode::Device), 0),
         };
+        let objects = ObjectStore::load(&mut keystore, store::SLOTS_USED);
         Self {
             platform,
             keystore,
             state,
             sequence,
+            objects,
             login: None,
         }
     }
@@ -103,6 +110,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             Request::SetPin { old, new } => self.set_pin(&old, &new),
             Request::Login { role, pin } => self.log_in(role, &pin),
             Request::Logout => self.log_out(),
+            Request::GenerateKey {
+                kind,
+                label,
+                key_id,
+                usage,
+            } => self.generate_key(kind, label, key_id, usage),
+            Request::ListObjects => self.list_objects(),
+            Request::GetObject { handle } => self.get_object(handle),
+            Request::DestroyObject { handle } => self.destroy_object(handle),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -145,7 +161,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             login: self.login,
             user_tries_left: state.tries_left(Role::User),
             so_tries_left: state.tries_left(Role::SecurityOfficer),
-            objects: 0,
+            objects: self.objects()?.len() as u16,
         })
     }
 
@@ -207,10 +223,17 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         } else {
             Some(self.new_pin(Role::SecurityOfficer, so_pin)?)
         };
+        // The keys go first. If power fails part-way the token still has its
+        // old PINs and fewer keys, and initialising again finishes the job.
+        let Self {
+            objects, keystore, ..
+        } = self;
+        objects.as_mut().map_err(|&mut code| code)?.wipe(keystore)?;
         *self.state_mut()? = TokenState {
             label,
             so,
             user: None,
+            last_handle: 0,
         };
         self.login = None;
         self.persist()?;
@@ -253,6 +276,105 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             .take()
             .map(|_| Response::Ok)
             .ok_or(ErrorCode::NotLoggedIn)
+    }
+
+    fn objects(&self) -> Result<&ObjectStore, ErrorCode> {
+        self.objects.as_ref().map_err(|&code| code)
+    }
+
+    /// Keys are only for the user. The security officer manages the token
+    /// and cannot see or use them.
+    fn require_user(&self) -> Result<(), ErrorCode> {
+        if self.login == Some(Role::User) {
+            Ok(())
+        } else {
+            Err(ErrorCode::NotLoggedIn)
+        }
+    }
+
+    fn generate_key(
+        &mut self,
+        kind: KeyKind,
+        label: String,
+        key_id: Vec<u8>,
+        usage: Usage,
+    ) -> Result<Response, ErrorCode> {
+        self.require_user()?;
+        if label.len() > MAX_OBJECT_LABEL_LEN || key_id.len() > MAX_KEY_ID_LEN {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let usage_fits = match kind {
+            KeyKind::Aes256 => !(usage.sign || usage.verify),
+            KeyKind::EcP256 | KeyKind::EcP384 => {
+                !(usage.encrypt || usage.decrypt || usage.wrap || usage.unwrap)
+            }
+        };
+        if !usage_fits {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if self.objects()?.is_full() {
+            return Err(ErrorCode::StorageFull);
+        }
+
+        // Random bytes are a valid elliptic-curve private key unless they are
+        // zero or not below the group order. Drawing again in that rare case
+        // keeps the key uniform.
+        let mut secret = Zeroizing::new(vec![0u8; objects::secret_len(kind)]);
+        let mut public = None;
+        for _ in 0..8 {
+            self.platform
+                .fill_random(&mut secret)
+                .map_err(|_| ErrorCode::Device)?;
+            public = objects::public_part(kind, &secret);
+            if public.is_some() {
+                break;
+            }
+        }
+        let public = public.ok_or(ErrorCode::Device)?;
+
+        let state = self.state_mut()?;
+        let handle = state.last_handle.checked_add(1).ok_or(ErrorCode::Device)?;
+        state.last_handle = handle;
+        self.persist()?;
+
+        let info = ObjectInfo {
+            handle,
+            kind,
+            label,
+            key_id,
+            usage,
+            public,
+        };
+        let Self {
+            objects, keystore, ..
+        } = self;
+        objects
+            .as_mut()
+            .map_err(|&mut code| code)?
+            .create(keystore, info.clone(), &secret)?;
+        Ok(Response::Object(info))
+    }
+
+    fn list_objects(&self) -> Result<Response, ErrorCode> {
+        self.require_user()?;
+        Ok(Response::ObjectHandles(self.objects()?.handles()))
+    }
+
+    fn get_object(&self, handle: u32) -> Result<Response, ErrorCode> {
+        self.require_user()?;
+        Ok(Response::Object(self.objects()?.get(handle)?.clone()))
+    }
+
+    fn destroy_object(&mut self, handle: u32) -> Result<Response, ErrorCode> {
+        self.require_user()?;
+        let Self {
+            objects, keystore, ..
+        } = self;
+        objects
+            .as_mut()
+            .map_err(|&mut code| code)?
+            .destroy(keystore, handle)?;
+        Ok(Response::Ok)
     }
 }
 
@@ -669,6 +791,228 @@ mod tests {
         assert_eq!(info.login, None);
         assert_eq!(info.so_tries_left, SO_MAX_TRIES);
         assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+    }
+
+    fn generate(hsm: &mut TestHsm, kind: KeyKind, label: &str) -> Response {
+        let usage = match kind {
+            KeyKind::Aes256 => Usage {
+                encrypt: true,
+                decrypt: true,
+                ..Usage::default()
+            },
+            _ => Usage {
+                sign: true,
+                verify: true,
+                ..Usage::default()
+            },
+        };
+        hsm.handle(Request::GenerateKey {
+            kind,
+            label: label.into(),
+            key_id: vec![0xAB],
+            usage,
+        })
+    }
+
+    fn object(response: Response) -> ObjectInfo {
+        match response {
+            Response::Object(info) => info,
+            other => panic!("expected an object, got {other:?}"),
+        }
+    }
+
+    /// A token with the user logged in.
+    fn unlocked() -> TestHsm {
+        let mut hsm = ready();
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        hsm
+    }
+
+    #[test]
+    fn keys_need_the_user() {
+        let mut hsm = ready();
+        let denied = error(ErrorCode::NotLoggedIn);
+        assert_eq!(generate(&mut hsm, KeyKind::Aes256, "k"), denied);
+        assert_eq!(hsm.handle(Request::ListObjects), denied);
+        assert_eq!(hsm.handle(Request::GetObject { handle: 1 }), denied);
+        assert_eq!(hsm.handle(Request::DestroyObject { handle: 1 }), denied);
+        // The security officer is not the user.
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(generate(&mut hsm, KeyKind::Aes256, "k"), denied);
+        assert_eq!(hsm.handle(Request::ListObjects), denied);
+    }
+
+    #[test]
+    fn generates_each_kind_of_key() {
+        let mut hsm = unlocked();
+        let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal"));
+        assert_eq!((aes.handle, aes.label.as_str()), (1, "seal"));
+        assert_eq!(aes.key_id, [0xAB]);
+        assert!(aes.public.is_empty() && aes.usage.encrypt && !aes.usage.sign);
+
+        let p256 = object(generate(&mut hsm, KeyKind::EcP256, "leaf"));
+        assert_eq!((p256.handle, p256.public.len(), p256.public[0]), (2, 65, 4));
+        let p384 = object(generate(&mut hsm, KeyKind::EcP384, "ca"));
+        assert_eq!((p384.handle, p384.public.len(), p384.public[0]), (3, 97, 4));
+
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 2, 3])
+        );
+        assert_eq!(object(hsm.handle(Request::GetObject { handle: 3 })), p384);
+        assert_eq!(status(&mut hsm).objects, 3);
+    }
+
+    #[test]
+    fn rejects_keys_it_cannot_honour() {
+        let mut hsm = unlocked();
+        let request = |kind, label: &str, key_id: Vec<u8>, usage| Request::GenerateKey {
+            kind,
+            label: label.into(),
+            key_id,
+            usage,
+        };
+        let invalid = error(ErrorCode::InvalidArgument);
+        let sign = Usage {
+            sign: true,
+            ..Usage::default()
+        };
+        let encrypt = Usage {
+            encrypt: true,
+            ..Usage::default()
+        };
+        assert_eq!(
+            hsm.handle(request(KeyKind::Aes256, "k", vec![], sign)),
+            invalid
+        );
+        assert_eq!(
+            hsm.handle(request(KeyKind::EcP384, "k", vec![], encrypt)),
+            invalid
+        );
+        assert_eq!(
+            hsm.handle(request(KeyKind::Aes256, &"x".repeat(65), vec![], encrypt)),
+            invalid
+        );
+        assert_eq!(
+            hsm.handle(request(KeyKind::Aes256, "k", vec![0; 33], encrypt)),
+            invalid
+        );
+        assert_eq!(status(&mut hsm).objects, 0);
+
+        let mut broken = unlocked();
+        broken.platform.rng_ok = false;
+        assert_eq!(
+            generate(&mut broken, KeyKind::Aes256, "k"),
+            error(ErrorCode::Device)
+        );
+    }
+
+    #[test]
+    fn keys_survive_a_power_cycle() {
+        let mut hsm = unlocked();
+        let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal"));
+        let ec = object(generate(&mut hsm, KeyKind::EcP384, "ca"));
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            object(hsm.handle(Request::GetObject { handle: aes.handle })),
+            aes
+        );
+        // The public key is derived again from the stored secret, so a match
+        // shows the same secret came back.
+        assert_eq!(
+            object(hsm.handle(Request::GetObject { handle: ec.handle })),
+            ec
+        );
+    }
+
+    #[test]
+    fn destroyed_keys_are_gone_and_handles_are_not_reused() {
+        let mut hsm = unlocked();
+        generate(&mut hsm, KeyKind::Aes256, "a");
+        generate(&mut hsm, KeyKind::Aes256, "b");
+        assert_eq!(
+            hsm.handle(Request::DestroyObject { handle: 2 }),
+            Response::Ok
+        );
+        let missing = error(ErrorCode::ObjectNotFound);
+        assert_eq!(hsm.handle(Request::DestroyObject { handle: 2 }), missing);
+        assert_eq!(hsm.handle(Request::GetObject { handle: 2 }), missing);
+        assert_eq!(object(generate(&mut hsm, KeyKind::Aes256, "c")).handle, 3);
+
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 3])
+        );
+        assert_eq!(object(generate(&mut hsm, KeyKind::Aes256, "d")).handle, 4);
+    }
+
+    #[test]
+    fn the_token_fills_up() {
+        let mut hsm = unlocked();
+        let room = (hsm.keystore.slot_count() - SLOTS_USED) / objects::OBJECT_SLOTS;
+        for _ in 0..room {
+            object(generate(&mut hsm, KeyKind::Aes256, "k"));
+        }
+        assert_eq!(
+            generate(&mut hsm, KeyKind::Aes256, "k"),
+            error(ErrorCode::StorageFull)
+        );
+        // The refused request did not use up a handle.
+        assert_eq!(
+            hsm.handle(Request::DestroyObject { handle: 1 }),
+            Response::Ok
+        );
+        assert_eq!(
+            object(generate(&mut hsm, KeyKind::Aes256, "k")).handle,
+            room as u32 + 1
+        );
+    }
+
+    #[test]
+    fn a_half_written_key_is_free_space() {
+        let mut hsm = unlocked();
+        generate(&mut hsm, KeyKind::Aes256, "a");
+        generate(&mut hsm, KeyKind::Aes256, "b");
+        // Damage the second key's first slot, as a torn write would.
+        let slot = SLOTS_USED + objects::OBJECT_SLOTS;
+        let mut data = hsm.keystore.read_slot(slot).unwrap();
+        data[4] ^= 0xFF;
+        hsm.keystore.write_slot(slot, &data).unwrap();
+
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1])
+        );
+        assert_eq!(object(generate(&mut hsm, KeyKind::Aes256, "c")).handle, 3);
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 3])
+        );
+    }
+
+    #[test]
+    fn reinitialising_destroys_the_keys() {
+        let mut hsm = unlocked();
+        generate(&mut hsm, KeyKind::Aes256, "a");
+        generate(&mut hsm, KeyKind::EcP256, "b");
+        let init = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: "again".into(),
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        assert_eq!(status(&mut hsm).objects, 0);
+        for slot in SLOTS_USED..hsm.keystore.slot_count() {
+            assert_eq!(hsm.keystore.read_slot(slot).unwrap(), [0; 32]);
+        }
+        let hsm = power_cycle(hsm);
+        assert_eq!(hsm.objects().unwrap().len(), 0);
     }
 
     #[test]

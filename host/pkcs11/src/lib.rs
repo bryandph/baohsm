@@ -14,6 +14,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 pub mod generated;
+mod objects;
 mod transport;
 
 use std::collections::BTreeMap;
@@ -23,8 +24,8 @@ use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use baohsm_proto::message::{
-    ErrorCode, HelloInfo, MAX_LABEL_LEN, MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN, Request, Response,
-    Role, StatusInfo,
+    ErrorCode, HelloInfo, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN,
+    MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
 };
 use baohsm_proto::stdio::default_socket_path;
 use cryptoki_sys::*;
@@ -38,6 +39,8 @@ const UNAVAILABLE: CK_ULONG = CK_ULONG::MAX;
 
 struct Session {
     read_write: bool,
+    /// Handles a search found and has not handed out yet.
+    found: Option<Vec<CK_OBJECT_HANDLE>>,
 }
 
 struct Module {
@@ -79,6 +82,8 @@ fn device_error(code: ErrorCode) -> CK_RV {
         ErrorCode::AnotherRoleLoggedIn => CKR_USER_ANOTHER_ALREADY_LOGGED_IN,
         ErrorCode::TokenNotInitialized | ErrorCode::UserPinNotSet => CKR_USER_PIN_NOT_INITIALIZED,
         ErrorCode::Malformed | ErrorCode::Device | ErrorCode::StorageCorrupt => CKR_DEVICE_ERROR,
+        ErrorCode::ObjectNotFound => CKR_OBJECT_HANDLE_INVALID,
+        ErrorCode::StorageFull => CKR_DEVICE_MEMORY,
     }
 }
 
@@ -436,9 +441,46 @@ pub unsafe extern "C" fn C_GetMechanismList(
 ) -> CK_RV {
     run(|_| {
         check_slot(slot_id)?;
-        // No mechanisms are implemented yet.
         // SAFETY: forwarded from the caller.
-        unsafe { write_list::<CK_MECHANISM_TYPE>(&[], mechanism_list, count) }
+        unsafe { write_list(MECHANISMS, mechanism_list, count) }
+    })
+}
+
+/// Only key generation so far.
+const MECHANISMS: &[CK_MECHANISM_TYPE] = &[CKM_AES_KEY_GEN, CKM_EC_KEY_PAIR_GEN];
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GetMechanismInfo(
+    slot_id: CK_SLOT_ID,
+    mechanism: CK_MECHANISM_TYPE,
+    info: *mut CK_MECHANISM_INFO,
+) -> CK_RV {
+    run(|_| {
+        check_slot(slot_id)?;
+        if info.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        let value = match mechanism {
+            // Key sizes are in bytes for AES and in bits for elliptic curves.
+            CKM_AES_KEY_GEN => CK_MECHANISM_INFO {
+                ulMinKeySize: objects::AES_KEY_LEN,
+                ulMaxKeySize: objects::AES_KEY_LEN,
+                flags: CKF_HW | CKF_GENERATE,
+            },
+            CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                ulMinKeySize: 256,
+                ulMaxKeySize: 384,
+                flags: CKF_HW
+                    | CKF_GENERATE_KEY_PAIR
+                    | CKF_EC_F_P
+                    | CKF_EC_NAMEDCURVE
+                    | CKF_EC_UNCOMPRESS,
+            },
+            _ => return Err(CKR_MECHANISM_INVALID),
+        };
+        // SAFETY: the caller passes a valid pointer.
+        unsafe { info.write(value) };
+        Ok(())
     })
 }
 
@@ -541,7 +583,13 @@ pub unsafe extern "C" fn C_OpenSession(
         module.hello()?;
         let handle = module.next_handle;
         module.next_handle += 1;
-        module.sessions.insert(handle, Session { read_write });
+        module.sessions.insert(
+            handle,
+            Session {
+                read_write,
+                found: None,
+            },
+        );
         // SAFETY: the caller passes a valid pointer.
         unsafe { session.write(handle) };
         Ok(())
@@ -678,6 +726,303 @@ pub unsafe extern "C" fn C_GenerateRandom(
             }
         }
         Ok(())
+    })
+}
+
+impl Module {
+    /// Checks that a session may create or destroy keys.
+    fn check_can_change_keys(&self, session: CK_SESSION_HANDLE) -> Result<(), CK_RV> {
+        if !self.session(session)?.read_write {
+            return Err(CKR_SESSION_READ_ONLY);
+        }
+        if self.login != Some(Role::User) {
+            return Err(CKR_USER_NOT_LOGGED_IN);
+        }
+        Ok(())
+    }
+
+    fn generate(
+        &mut self,
+        (kind, label, key_id, usage): (KeyKind, String, Vec<u8>, Usage),
+    ) -> Result<ObjectInfo, CK_RV> {
+        if label.len() > MAX_OBJECT_LABEL_LEN || key_id.len() > MAX_KEY_ID_LEN {
+            return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+        }
+        let request = Request::GenerateKey {
+            kind,
+            label,
+            key_id,
+            usage,
+        };
+        match self.call(&request)? {
+            Response::Object(info) => Ok(info),
+            _ => Err(CKR_DEVICE_ERROR),
+        }
+    }
+
+    /// Every object the application can see. Keys are hidden until the user
+    /// logs in.
+    fn visible_objects(&mut self) -> Result<Vec<objects::Object>, CK_RV> {
+        if self.login != Some(Role::User) {
+            return Ok(Vec::new());
+        }
+        let Response::ObjectHandles(handles) = self.call(&Request::ListObjects)? else {
+            return Err(CKR_DEVICE_ERROR);
+        };
+        let mut found = Vec::new();
+        for handle in handles {
+            match self.call(&Request::GetObject { handle })? {
+                Response::Object(info) => found.extend(objects::objects_of(info)),
+                _ => return Err(CKR_DEVICE_ERROR),
+            }
+        }
+        Ok(found)
+    }
+
+    /// The object behind a handle the application passed.
+    fn object(&mut self, handle: CK_OBJECT_HANDLE) -> Result<objects::Object, CK_RV> {
+        // To an application that has not logged in, the keys do not exist.
+        if self.login != Some(Role::User) {
+            return Err(CKR_OBJECT_HANDLE_INVALID);
+        }
+        let (device, public) = objects::device_handle(handle).ok_or(CKR_OBJECT_HANDLE_INVALID)?;
+        match self.call(&Request::GetObject { handle: device })? {
+            Response::Object(info) => {
+                objects::Object::resolve(info, public).ok_or(CKR_OBJECT_HANDLE_INVALID)
+            }
+            _ => Err(CKR_DEVICE_ERROR),
+        }
+    }
+}
+
+/// Reads the mechanism type from a mechanism argument.
+unsafe fn mechanism_type(mechanism: *mut CK_MECHANISM) -> Result<CK_MECHANISM_TYPE, CK_RV> {
+    if mechanism.is_null() {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    // SAFETY: the caller passes a valid mechanism.
+    Ok(unsafe { (*mechanism).mechanism })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GenerateKey(
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    template: *mut CK_ATTRIBUTE,
+    count: CK_ULONG,
+    key: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    run(|module| {
+        module.session(session)?;
+        // SAFETY: forwarded from the caller.
+        let (mechanism, template) = unsafe {
+            (
+                mechanism_type(mechanism)?,
+                objects::template(template, count)?,
+            )
+        };
+        if key.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        if mechanism != CKM_AES_KEY_GEN {
+            return Err(CKR_MECHANISM_INVALID);
+        }
+        let spec = objects::Spec::parse(&template, objects::Class::Secret)?.aes()?;
+        module.check_can_change_keys(session)?;
+        let info = module.generate(spec)?;
+        // SAFETY: the caller passes a valid pointer.
+        unsafe { key.write(objects::handle(info.handle, objects::Class::Secret)) };
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GenerateKeyPair(
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    public_template: *mut CK_ATTRIBUTE,
+    public_count: CK_ULONG,
+    private_template: *mut CK_ATTRIBUTE,
+    private_count: CK_ULONG,
+    public_key: *mut CK_OBJECT_HANDLE,
+    private_key: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    run(|module| {
+        module.session(session)?;
+        // SAFETY: forwarded from the caller.
+        let (mechanism, public, private) = unsafe {
+            (
+                mechanism_type(mechanism)?,
+                objects::template(public_template, public_count)?,
+                objects::template(private_template, private_count)?,
+            )
+        };
+        if public_key.is_null() || private_key.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        if mechanism != CKM_EC_KEY_PAIR_GEN {
+            return Err(CKR_MECHANISM_INVALID);
+        }
+        let spec = objects::Spec::ec_pair(
+            objects::Spec::parse(&public, objects::Class::Public)?,
+            objects::Spec::parse(&private, objects::Class::Private)?,
+        )?;
+        module.check_can_change_keys(session)?;
+        let info = module.generate(spec)?;
+        // SAFETY: the caller passes valid pointers.
+        unsafe {
+            public_key.write(objects::handle(info.handle, objects::Class::Public));
+            private_key.write(objects::handle(info.handle, objects::Class::Private));
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DestroyObject(
+    session: CK_SESSION_HANDLE,
+    object: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    run(|module| {
+        module.session(session)?;
+        let target = module.object(object)?;
+        module.check_can_change_keys(session)?;
+        // The public half is a view of the pair. Destroying it would destroy
+        // the private key with it, which nobody asking to delete a public
+        // key expects.
+        if target.class == objects::Class::Public {
+            return Err(CKR_ACTION_PROHIBITED);
+        }
+        module.expect_ok(&Request::DestroyObject {
+            handle: target.info.handle,
+        })
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GetAttributeValue(
+    session: CK_SESSION_HANDLE,
+    object: CK_OBJECT_HANDLE,
+    template: *mut CK_ATTRIBUTE,
+    count: CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        module.session(session)?;
+        let target = module.object(object)?;
+        if template.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        // SAFETY: the caller passes `count` attributes.
+        let attributes = unsafe { slice::from_raw_parts_mut(template, count as usize) };
+        // Every attribute is attempted. If any fails, one of the failures is
+        // reported and the failed entries have their length set to "unknown".
+        let mut result = Ok(());
+        for attribute in attributes {
+            let value = match target.attribute(attribute.type_) {
+                objects::Value::Bytes(value) => value,
+                objects::Value::Sensitive => {
+                    attribute.ulValueLen = UNAVAILABLE;
+                    result = Err(CKR_ATTRIBUTE_SENSITIVE);
+                    continue;
+                }
+                objects::Value::Absent => {
+                    attribute.ulValueLen = UNAVAILABLE;
+                    result = Err(CKR_ATTRIBUTE_TYPE_INVALID);
+                    continue;
+                }
+            };
+            if attribute.pValue.is_null() {
+                attribute.ulValueLen = value.len() as CK_ULONG;
+            } else if (attribute.ulValueLen as usize) < value.len() {
+                attribute.ulValueLen = UNAVAILABLE;
+                result = Err(CKR_BUFFER_TOO_SMALL);
+            } else {
+                // SAFETY: the caller's buffer holds at least `ulValueLen`
+                // bytes, which is enough.
+                unsafe {
+                    ptr::copy_nonoverlapping(value.as_ptr(), attribute.pValue.cast(), value.len())
+                };
+                attribute.ulValueLen = value.len() as CK_ULONG;
+            }
+        }
+        result
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_FindObjectsInit(
+    session: CK_SESSION_HANDLE,
+    template: *mut CK_ATTRIBUTE,
+    count: CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        if module.session(session)?.found.is_some() {
+            return Err(CKR_OPERATION_ACTIVE);
+        }
+        // SAFETY: forwarded from the caller.
+        let template = unsafe { objects::template(template, count)? };
+        let mut found: Vec<CK_OBJECT_HANDLE> = module
+            .visible_objects()?
+            .iter()
+            .filter(|object| object.matches(&template))
+            .map(objects::Object::handle)
+            .collect();
+        // Handed out from the end.
+        found.reverse();
+        // The device call can end every session if the link fails, so the
+        // session is looked up again.
+        module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?
+            .found = Some(found);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_FindObjects(
+    session: CK_SESSION_HANDLE,
+    object: *mut CK_OBJECT_HANDLE,
+    max_count: CK_ULONG,
+    count: *mut CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        let session = module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+        let found = session
+            .found
+            .as_mut()
+            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
+        if count.is_null() || (object.is_null() && max_count > 0) {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        let mut written = 0;
+        while written < max_count as usize {
+            let Some(handle) = found.pop() else { break };
+            // SAFETY: the caller's buffer has room for `max_count` handles.
+            unsafe { object.add(written).write(handle) };
+            written += 1;
+        }
+        // SAFETY: the caller passes a valid pointer.
+        unsafe { count.write(written as CK_ULONG) };
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_FindObjectsFinal(session: CK_SESSION_HANDLE) -> CK_RV {
+    run(|module| {
+        module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?
+            .found
+            .take()
+            .map(|_| ())
+            .ok_or(CKR_OPERATION_NOT_INITIALIZED)
     })
 }
 

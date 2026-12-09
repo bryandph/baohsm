@@ -58,6 +58,9 @@ pub struct TokenState {
     pub label: String,
     pub so: Option<PinRecord>,
     pub user: Option<PinRecord>,
+    /// Handle given to the most recently created object. Handles count up
+    /// and are not reused until the token is initialised again.
+    pub last_handle: u32,
 }
 
 impl TokenState {

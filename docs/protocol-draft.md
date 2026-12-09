@@ -134,7 +134,8 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 ## Implemented so far
 
 `proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
-`InitPin`, `SetPin`, `Login` and `Logout`. The frame header and limits are as described
+`InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject` and
+`DestroyObject`. The frame header and limits are as described
 above; the COBS layer is our own, about 60 lines.
 
 `device/core` keeps the token label, the two PINs and their failure counts. The rules:
@@ -151,14 +152,40 @@ above; the COBS layer is our own, about 60 lines.
   that holds data but cannot be read is an error; the token does not fall back to
   looking fresh.
 
+Keys:
+
+- The device generates AES-256 keys and P-256 and P-384 key pairs. No operation uses
+  them yet.
+- Only the logged-in user can create, see or destroy keys. The security officer cannot.
+- A key never leaves the device. What the host can read is the label, the identifier,
+  the usage flags and, for a pair, the public point.
+- Each key is one wrapped record in its own 8 slots, after the token state. With the
+  chip's 1,536 slots that is room for 188 keys. A record is written once and destroyed
+  by overwriting, never changed in place, so slots that hold data which does not unwrap
+  are a write that power loss cut short and count as free.
+- Handles count up and are not reused until the token is initialised again.
+- Re-initialising the token destroys every key.
+
+The PKCS#11 module shows a pair as a private key object and a public key object, and an
+AES key as one secret key object. Every key is a token object, private, sensitive and
+not extractable. A generation template that asks for a capability the token lacks
+(extractable, derivation, a session object) is refused. One that only asks for weaker
+protection (not sensitive, not private) is accepted and the key is protected anyway;
+`pkcs11-tool` asks for that by default. Set `BAOHSM_DEBUG=1` to see which template a
+refusal was about. Destroying a pair goes through its private key.
+
 `host/pkcs11` implements `C_Initialize`, `C_Finalize`, `C_GetInfo`, `C_GetFunctionList`,
 `C_GetSlotList`, `C_GetSlotInfo`, `C_GetTokenInfo`, `C_GetMechanismList`, `C_InitToken`,
 `C_InitPIN`, `C_SetPIN`, `C_OpenSession`, `C_CloseSession`, `C_CloseAllSessions`,
-`C_GetSessionInfo`, `C_Login`, `C_Logout` and `C_GenerateRandom`. It keeps the session
+`C_GetSessionInfo`, `C_Login`, `C_Logout`, `C_GenerateRandom`, `C_GetMechanismInfo`,
+`C_GenerateKey`, `C_GenerateKeyPair`, `C_DestroyObject`, `C_GetAttributeValue`,
+`C_FindObjectsInit`, `C_FindObjects` and `C_FindObjectsFinal`. It keeps the session
 table and holds the link to the device open while any session exists. It reaches the
 emulator over a Unix socket; the serial transport is not written.
 
-Not done: a failed login costs two storage writes and a good one two more, which matters
+Not done: the device reads and unwraps every key record when it starts, to build its
+index, which will be slow on the chip. Slots that hold a damaged key record are reused
+silently; nothing reports them. A failed login costs two storage writes and a good one two more, which matters
 for the chip's write endurance and needs a design before real hardware. PINs are hashed
 with one round of salted SHA-256 inside the wrapped record, which is only as strong as
 the wrapping. Buffers that held a PIN are not zeroed.

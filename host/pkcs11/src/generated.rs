@@ -6,11 +6,6 @@
 use cryptoki_sys::*;
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GetMechanismInfo(_arg1: CK_SLOT_ID, _arg2: CK_MECHANISM_TYPE, _arg3: *mut CK_MECHANISM_INFO) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_GetOperationState(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
@@ -31,37 +26,12 @@ pub unsafe extern "C" fn C_CopyObject(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_DestroyObject(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_GetObjectSize(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GetAttributeValue(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_SetAttributeValue(_arg1: CK_SESSION_HANDLE, _arg2: CK_OBJECT_HANDLE, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_FindObjectsInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_ATTRIBUTE, _arg3: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_FindObjects(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_OBJECT_HANDLE, _arg3: CK_ULONG, _arg4: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_FindObjectsFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -211,16 +181,6 @@ pub unsafe extern "C" fn C_DecryptVerifyUpdate(_arg1: CK_SESSION_HANDLE, _arg2: 
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GenerateKey(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG, _arg5: *mut CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_GenerateKeyPair(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: *mut CK_ATTRIBUTE, _arg4: CK_ULONG, _arg5: *mut CK_ATTRIBUTE, _arg6: CK_ULONG, _arg7: *mut CK_OBJECT_HANDLE, _arg8: *mut CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_WrapKey(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE, _arg4: CK_OBJECT_HANDLE, _arg5: *mut CK_BYTE, _arg6: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
@@ -266,7 +226,7 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_GetSlotInfo: Some(crate::C_GetSlotInfo),
     C_GetTokenInfo: Some(crate::C_GetTokenInfo),
     C_GetMechanismList: Some(crate::C_GetMechanismList),
-    C_GetMechanismInfo: Some(C_GetMechanismInfo),
+    C_GetMechanismInfo: Some(crate::C_GetMechanismInfo),
     C_InitToken: Some(crate::C_InitToken),
     C_InitPIN: Some(crate::C_InitPIN),
     C_SetPIN: Some(crate::C_SetPIN),
@@ -280,13 +240,13 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_Logout: Some(crate::C_Logout),
     C_CreateObject: Some(C_CreateObject),
     C_CopyObject: Some(C_CopyObject),
-    C_DestroyObject: Some(C_DestroyObject),
+    C_DestroyObject: Some(crate::C_DestroyObject),
     C_GetObjectSize: Some(C_GetObjectSize),
-    C_GetAttributeValue: Some(C_GetAttributeValue),
+    C_GetAttributeValue: Some(crate::C_GetAttributeValue),
     C_SetAttributeValue: Some(C_SetAttributeValue),
-    C_FindObjectsInit: Some(C_FindObjectsInit),
-    C_FindObjects: Some(C_FindObjects),
-    C_FindObjectsFinal: Some(C_FindObjectsFinal),
+    C_FindObjectsInit: Some(crate::C_FindObjectsInit),
+    C_FindObjects: Some(crate::C_FindObjects),
+    C_FindObjectsFinal: Some(crate::C_FindObjectsFinal),
     C_EncryptInit: Some(C_EncryptInit),
     C_Encrypt: Some(C_Encrypt),
     C_EncryptUpdate: Some(C_EncryptUpdate),
@@ -316,8 +276,8 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_DecryptDigestUpdate: Some(C_DecryptDigestUpdate),
     C_SignEncryptUpdate: Some(C_SignEncryptUpdate),
     C_DecryptVerifyUpdate: Some(C_DecryptVerifyUpdate),
-    C_GenerateKey: Some(C_GenerateKey),
-    C_GenerateKeyPair: Some(C_GenerateKeyPair),
+    C_GenerateKey: Some(crate::C_GenerateKey),
+    C_GenerateKeyPair: Some(crate::C_GenerateKeyPair),
     C_WrapKey: Some(C_WrapKey),
     C_UnwrapKey: Some(C_UnwrapKey),
     C_DeriveKey: Some(C_DeriveKey),

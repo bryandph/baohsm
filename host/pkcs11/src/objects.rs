@@ -1,0 +1,588 @@
+//! How the device's keys appear as PKCS#11 objects.
+//!
+//! The device stores one record per key. PKCS#11 wants an elliptic-curve key
+//! pair to be two objects, so each such record is presented as a private key
+//! object and a public key object. A symmetric key is one secret key object.
+//!
+//! Every key is a token object, private, sensitive and not extractable. A
+//! template that asks for a capability the token lacks, such as an
+//! extractable key or key derivation, is refused, so that no caller is told
+//! it got something it did not. A template that only asks for weaker
+//! protection, such as a key that is not sensitive, is accepted and the key
+//! gets the stronger protection anyway; common tools ask for that by
+//! default without meaning it, and the attributes read back say what the
+//! key really is.
+
+use std::mem::size_of;
+use std::slice;
+
+use baohsm_proto::message::{KeyKind, ObjectInfo, Usage};
+use cryptoki_sys::*;
+
+/// DER encoding of the named-curve object identifiers.
+const OID_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+
+/// AES key length this token generates, in bytes.
+pub const AES_KEY_LEN: CK_ULONG = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    Secret,
+    Private,
+    Public,
+}
+
+/// One PKCS#11 object: a device key seen as one class.
+pub struct Object {
+    pub info: ObjectInfo,
+    pub class: Class,
+}
+
+/// The PKCS#11 handle for a device key seen as `class`. Device handles start
+/// at one, so zero, PKCS#11's invalid handle, is never produced.
+pub fn handle(device_handle: u32, class: Class) -> CK_OBJECT_HANDLE {
+    let base = CK_OBJECT_HANDLE::from(device_handle) * 2;
+    if class == Class::Public {
+        base + 1
+    } else {
+        base
+    }
+}
+
+/// The device handle behind a PKCS#11 handle, and whether the handle names
+/// the public half.
+pub fn device_handle(handle: CK_OBJECT_HANDLE) -> Option<(u32, bool)> {
+    let device = u32::try_from(handle / 2).ok()?;
+    (device != 0).then_some((device, handle % 2 == 1))
+}
+
+/// The PKCS#11 objects one device key appears as.
+pub fn objects_of(info: ObjectInfo) -> Vec<Object> {
+    match info.kind {
+        KeyKind::Aes256 => vec![Object {
+            info,
+            class: Class::Secret,
+        }],
+        KeyKind::EcP256 | KeyKind::EcP384 => vec![
+            Object {
+                info: info.clone(),
+                class: Class::Private,
+            },
+            Object {
+                info,
+                class: Class::Public,
+            },
+        ],
+    }
+}
+
+impl Object {
+    /// The object a PKCS#11 handle names, given the device key behind it.
+    pub fn resolve(info: ObjectInfo, public: bool) -> Option<Self> {
+        let class = match (info.kind, public) {
+            (KeyKind::Aes256, false) => Class::Secret,
+            (KeyKind::Aes256, true) => return None,
+            (_, false) => Class::Private,
+            (_, true) => Class::Public,
+        };
+        Some(Self { info, class })
+    }
+
+    pub fn handle(&self) -> CK_OBJECT_HANDLE {
+        handle(self.info.handle, self.class)
+    }
+}
+
+/// What reading one attribute gives.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Value {
+    Bytes(Vec<u8>),
+    /// The attribute exists but may not leave the token.
+    Sensitive,
+    /// The object has no such attribute.
+    Absent,
+}
+
+fn boolean(value: bool) -> Value {
+    Value::Bytes(vec![if value { CK_TRUE } else { CK_FALSE }])
+}
+
+fn number(value: CK_ULONG) -> Value {
+    Value::Bytes(value.to_ne_bytes().to_vec())
+}
+
+fn curve_oid(kind: KeyKind) -> Option<&'static [u8]> {
+    match kind {
+        KeyKind::Aes256 => None,
+        KeyKind::EcP256 => Some(OID_P256),
+        KeyKind::EcP384 => Some(OID_P384),
+    }
+}
+
+/// The curve a `CKA_EC_PARAMS` value names.
+pub fn curve_from_params(params: &[u8]) -> Result<KeyKind, CK_RV> {
+    match params {
+        OID_P256 => Ok(KeyKind::EcP256),
+        OID_P384 => Ok(KeyKind::EcP384),
+        _ => Err(CKR_CURVE_NOT_SUPPORTED),
+    }
+}
+
+/// `CKA_EC_POINT` is the point wrapped in a DER octet string. Both curves'
+/// points are shorter than 128 bytes, so the length fits in one byte.
+fn ec_point(point: &[u8]) -> Value {
+    let mut der = Vec::with_capacity(point.len() + 2);
+    der.push(0x04);
+    der.push(point.len() as u8);
+    der.extend_from_slice(point);
+    Value::Bytes(der)
+}
+
+impl Object {
+    /// Reads one attribute.
+    pub fn attribute(&self, kind: CK_ATTRIBUTE_TYPE) -> Value {
+        let info = &self.info;
+        let usage = info.usage;
+        let (secret, private, public) = (
+            self.class == Class::Secret,
+            self.class == Class::Private,
+            self.class == Class::Public,
+        );
+        let elliptic = !secret;
+        match kind {
+            CKA_CLASS => number(match self.class {
+                Class::Secret => CKO_SECRET_KEY,
+                Class::Private => CKO_PRIVATE_KEY,
+                Class::Public => CKO_PUBLIC_KEY,
+            }),
+            CKA_KEY_TYPE => number(if secret { CKK_AES } else { CKK_EC }),
+            CKA_KEY_GEN_MECHANISM => number(if secret {
+                CKM_AES_KEY_GEN
+            } else {
+                CKM_EC_KEY_PAIR_GEN
+            }),
+            CKA_LABEL => Value::Bytes(info.label.as_bytes().to_vec()),
+            CKA_ID => Value::Bytes(info.key_id.clone()),
+            // Every object lives on the token and is hidden until the user
+            // logs in, the public half included.
+            CKA_TOKEN | CKA_PRIVATE | CKA_LOCAL => boolean(true),
+            CKA_MODIFIABLE | CKA_COPYABLE | CKA_DERIVE => boolean(false),
+            // A pair is destroyed through its private key.
+            CKA_DESTROYABLE => boolean(!public),
+
+            CKA_SENSITIVE | CKA_ALWAYS_SENSITIVE | CKA_NEVER_EXTRACTABLE if !public => {
+                boolean(true)
+            }
+            CKA_EXTRACTABLE | CKA_WRAP_WITH_TRUSTED if !public => boolean(false),
+            CKA_VALUE if !public => Value::Sensitive,
+
+            CKA_ENCRYPT if !private => boolean(secret && usage.encrypt),
+            CKA_WRAP if !private => boolean(secret && usage.wrap),
+            CKA_VERIFY if !private => boolean(public && usage.verify),
+            CKA_DECRYPT if !public => boolean(secret && usage.decrypt),
+            CKA_UNWRAP if !public => boolean(secret && usage.unwrap),
+            CKA_SIGN if !public => boolean(private && usage.sign),
+            CKA_SIGN_RECOVER | CKA_ALWAYS_AUTHENTICATE if private => boolean(false),
+            CKA_VERIFY_RECOVER if public => boolean(false),
+            CKA_TRUSTED if !private => boolean(false),
+
+            CKA_VALUE_LEN if secret => number(AES_KEY_LEN),
+            CKA_EC_PARAMS if elliptic => {
+                curve_oid(info.kind).map_or(Value::Absent, |oid| Value::Bytes(oid.to_vec()))
+            }
+            CKA_EC_POINT if public => ec_point(&info.public),
+            _ => Value::Absent,
+        }
+    }
+
+    /// Whether the object has every attribute in a search template.
+    pub fn matches(&self, template: &[(CK_ATTRIBUTE_TYPE, &[u8])]) -> bool {
+        template.iter().all(
+            |&(kind, wanted)| matches!(self.attribute(kind), Value::Bytes(have) if have == wanted),
+        )
+    }
+}
+
+/// Borrows a template the caller passed as type and value pairs.
+pub unsafe fn template<'a>(
+    attributes: *mut CK_ATTRIBUTE,
+    count: CK_ULONG,
+) -> Result<Vec<(CK_ATTRIBUTE_TYPE, &'a [u8])>, CK_RV> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if attributes.is_null() {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    // SAFETY: the caller passes `count` attributes, each with a value of the
+    // length it states.
+    let attributes = unsafe { slice::from_raw_parts(attributes, count as usize) };
+    attributes
+        .iter()
+        .map(|attribute| {
+            let value: &[u8] = if attribute.ulValueLen == 0 {
+                &[]
+            } else if attribute.pValue.is_null() {
+                return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+            } else {
+                // SAFETY: as above.
+                unsafe {
+                    slice::from_raw_parts(attribute.pValue.cast(), attribute.ulValueLen as usize)
+                }
+            };
+            Ok((attribute.type_, value))
+        })
+        .collect()
+}
+
+/// What a key generation template asks for.
+#[derive(Debug, Default)]
+pub struct Spec {
+    pub token: Option<bool>,
+    pub key_type: Option<CK_ULONG>,
+    pub label: Option<String>,
+    pub key_id: Option<Vec<u8>>,
+    pub encrypt: Option<bool>,
+    pub decrypt: Option<bool>,
+    pub sign: Option<bool>,
+    pub verify: Option<bool>,
+    pub wrap: Option<bool>,
+    pub unwrap: Option<bool>,
+    pub value_len: Option<CK_ULONG>,
+    pub ec_params: Option<Vec<u8>>,
+}
+
+fn read_bool(value: &[u8]) -> Result<bool, CK_RV> {
+    match value {
+        [byte] => Ok(*byte != CK_FALSE),
+        _ => Err(CKR_ATTRIBUTE_VALUE_INVALID),
+    }
+}
+
+fn read_number(value: &[u8]) -> Result<CK_ULONG, CK_RV> {
+    let bytes: [u8; size_of::<CK_ULONG>()] =
+        value.try_into().map_err(|_| CKR_ATTRIBUTE_VALUE_INVALID)?;
+    Ok(CK_ULONG::from_ne_bytes(bytes))
+}
+
+/// Accepts a boolean attribute only if it asks for what the token does
+/// anyway.
+fn fixed(value: &[u8], always: bool) -> Result<(), CK_RV> {
+    if read_bool(value)? == always {
+        Ok(())
+    } else {
+        Err(CKR_ATTRIBUTE_VALUE_INVALID)
+    }
+}
+
+impl Spec {
+    /// Reads a generation template for an object of `class`.
+    pub fn parse(template: &[(CK_ATTRIBUTE_TYPE, &[u8])], class: Class) -> Result<Self, CK_RV> {
+        Self::parse_inner(template, class).inspect_err(|code| {
+            // Which attribute a caller's template tripped over is hard to
+            // find from the return code alone.
+            if std::env::var_os("BAOHSM_DEBUG").is_some() {
+                eprintln!("baohsm: {class:?} key template refused with {code:#x}:");
+                for (kind, value) in template {
+                    eprintln!("baohsm:   attribute {kind:#x} = {value:02x?}");
+                }
+            }
+        })
+    }
+
+    fn parse_inner(template: &[(CK_ATTRIBUTE_TYPE, &[u8])], class: Class) -> Result<Self, CK_RV> {
+        let mut spec = Self::default();
+        let public = class == Class::Public;
+        for &(kind, value) in template {
+            match kind {
+                CKA_CLASS => {
+                    let expected = match class {
+                        Class::Secret => CKO_SECRET_KEY,
+                        Class::Private => CKO_PRIVATE_KEY,
+                        Class::Public => CKO_PUBLIC_KEY,
+                    };
+                    if read_number(value)? != expected {
+                        return Err(CKR_TEMPLATE_INCONSISTENT);
+                    }
+                }
+                CKA_KEY_TYPE => spec.key_type = Some(read_number(value)?),
+                CKA_TOKEN => spec.token = Some(read_bool(value)?),
+                CKA_LABEL => {
+                    let label =
+                        std::str::from_utf8(value).map_err(|_| CKR_ATTRIBUTE_VALUE_INVALID)?;
+                    spec.label = Some(label.into());
+                }
+                CKA_ID => spec.key_id = Some(value.to_vec()),
+                CKA_ENCRYPT => spec.encrypt = Some(read_bool(value)?),
+                CKA_DECRYPT => spec.decrypt = Some(read_bool(value)?),
+                CKA_SIGN => spec.sign = Some(read_bool(value)?),
+                CKA_VERIFY => spec.verify = Some(read_bool(value)?),
+                CKA_WRAP => spec.wrap = Some(read_bool(value)?),
+                CKA_UNWRAP => spec.unwrap = Some(read_bool(value)?),
+                CKA_VALUE_LEN => spec.value_len = Some(read_number(value)?),
+                CKA_EC_PARAMS => spec.ec_params = Some(value.to_vec()),
+
+                // Asking for less protection than the token gives is allowed.
+                // See the module comment.
+                CKA_PRIVATE => drop(read_bool(value)?),
+                CKA_SENSITIVE if !public => drop(read_bool(value)?),
+                CKA_EXTRACTABLE if !public => fixed(value, false)?,
+                CKA_MODIFIABLE | CKA_COPYABLE | CKA_DERIVE => fixed(value, false)?,
+                CKA_SIGN_RECOVER | CKA_VERIFY_RECOVER | CKA_ALWAYS_AUTHENTICATE => {
+                    fixed(value, false)?
+                }
+                CKA_DESTROYABLE => fixed(value, true)?,
+                _ => return Err(CKR_ATTRIBUTE_TYPE_INVALID),
+            }
+        }
+        // PKCS#11 makes session objects the default. This token only has
+        // token objects, so the caller has to ask for one.
+        match spec.token {
+            Some(true) => {}
+            Some(false) => return Err(CKR_ATTRIBUTE_VALUE_INVALID),
+            None if public => {}
+            None => return Err(CKR_TEMPLATE_INCOMPLETE),
+        }
+        Ok(spec)
+    }
+
+    fn any(flags: &[Option<bool>]) -> bool {
+        flags.contains(&Some(true))
+    }
+
+    /// The device request for an AES key.
+    pub fn aes(self) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        if self.key_type.is_some_and(|kind| kind != CKK_AES) || self.ec_params.is_some() {
+            return Err(CKR_TEMPLATE_INCONSISTENT);
+        }
+        match self.value_len {
+            None => return Err(CKR_TEMPLATE_INCOMPLETE),
+            Some(AES_KEY_LEN) => {}
+            Some(_) => return Err(CKR_KEY_SIZE_RANGE),
+        }
+        if Self::any(&[self.sign, self.verify]) {
+            return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+        }
+        let usage = Usage {
+            encrypt: self.encrypt.unwrap_or(true),
+            decrypt: self.decrypt.unwrap_or(true),
+            wrap: self.wrap.unwrap_or(false),
+            unwrap: self.unwrap.unwrap_or(false),
+            sign: false,
+            verify: false,
+        };
+        Ok((
+            KeyKind::Aes256,
+            self.label.unwrap_or_default(),
+            self.key_id.unwrap_or_default(),
+            usage,
+        ))
+    }
+
+    /// The device request for an elliptic-curve pair, from the public and
+    /// private templates. The pair is one key on the device, so it has one
+    /// label and one identifier.
+    pub fn ec_pair(
+        public: Self,
+        private: Self,
+    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        for spec in [&public, &private] {
+            if spec.key_type.is_some_and(|kind| kind != CKK_EC) || spec.value_len.is_some() {
+                return Err(CKR_TEMPLATE_INCONSISTENT);
+            }
+            if Self::any(&[spec.encrypt, spec.decrypt, spec.wrap, spec.unwrap]) {
+                return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+            }
+        }
+        if Self::any(&[public.sign, private.verify]) || private.ec_params.is_some() {
+            return Err(CKR_TEMPLATE_INCONSISTENT);
+        }
+        let kind = curve_from_params(&public.ec_params.ok_or(CKR_TEMPLATE_INCOMPLETE)?)?;
+        fn agreed<T: PartialEq + Default>(a: Option<T>, b: Option<T>) -> Result<T, CK_RV> {
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => Err(CKR_TEMPLATE_INCONSISTENT),
+                (a, b) => Ok(a.or(b).unwrap_or_default()),
+            }
+        }
+        let usage = Usage {
+            sign: private.sign.unwrap_or(true),
+            verify: public.verify.unwrap_or(true),
+            ..Usage::default()
+        };
+        Ok((
+            kind,
+            agreed(private.label, public.label)?,
+            agreed(private.key_id, public.key_id)?,
+            usage,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ec_info() -> ObjectInfo {
+        ObjectInfo {
+            handle: 5,
+            kind: KeyKind::EcP384,
+            label: "ca".into(),
+            key_id: vec![1, 2],
+            usage: Usage {
+                sign: true,
+                verify: true,
+                ..Usage::default()
+            },
+            public: vec![4; 97],
+        }
+    }
+
+    const TRUE: &[u8] = &[CK_TRUE];
+    const FALSE: &[u8] = &[CK_FALSE];
+
+    #[test]
+    fn handles_round_trip() {
+        assert_eq!(handle(5, Class::Private), 10);
+        assert_eq!(handle(5, Class::Public), 11);
+        assert_eq!(device_handle(10), Some((5, false)));
+        assert_eq!(device_handle(11), Some((5, true)));
+        assert_eq!(device_handle(0), None);
+        assert_eq!(device_handle(1), None);
+    }
+
+    #[test]
+    fn a_pair_is_two_objects() {
+        let objects = objects_of(ec_info());
+        assert_eq!(objects.len(), 2);
+        let (private, public) = (&objects[0], &objects[1]);
+        assert_eq!(private.attribute(CKA_CLASS), number(CKO_PRIVATE_KEY));
+        assert_eq!(public.attribute(CKA_CLASS), number(CKO_PUBLIC_KEY));
+        assert_eq!(private.attribute(CKA_SIGN), boolean(true));
+        assert_eq!(public.attribute(CKA_VERIFY), boolean(true));
+        assert_eq!(private.attribute(CKA_VALUE), Value::Sensitive);
+        assert_eq!(private.attribute(CKA_EC_POINT), Value::Absent);
+        assert_eq!(
+            private.attribute(CKA_EC_PARAMS),
+            Value::Bytes(OID_P384.to_vec())
+        );
+        let Value::Bytes(point) = public.attribute(CKA_EC_POINT) else {
+            panic!("expected a point");
+        };
+        assert_eq!((point[0], point[1], point.len()), (0x04, 97, 99));
+        assert!(Object::resolve(ec_info(), true).is_some());
+    }
+
+    #[test]
+    fn search_templates_match_on_every_attribute() {
+        let objects = objects_of(ec_info());
+        let class = CKO_PRIVATE_KEY.to_ne_bytes();
+        assert!(objects[0].matches(&[(CKA_CLASS, &class), (CKA_LABEL, b"ca")]));
+        assert!(!objects[1].matches(&[(CKA_CLASS, &class), (CKA_LABEL, b"ca")]));
+        assert!(!objects[0].matches(&[(CKA_LABEL, b"other")]));
+        assert!(objects[0].matches(&[]));
+        // An attribute the object lacks, or will not reveal, never matches.
+        assert!(!objects[0].matches(&[(CKA_VALUE_LEN, &class)]));
+        assert!(!objects[0].matches(&[(CKA_VALUE, b"")]));
+    }
+
+    #[test]
+    fn aes_templates() {
+        let len = AES_KEY_LEN.to_ne_bytes();
+        let good = [
+            (CKA_TOKEN, TRUE),
+            (CKA_VALUE_LEN, &len[..]),
+            (CKA_LABEL, b"seal"),
+        ];
+        let (kind, label, key_id, usage) =
+            Spec::parse(&good, Class::Secret).unwrap().aes().unwrap();
+        assert_eq!(
+            (kind, label.as_str(), key_id.len()),
+            (KeyKind::Aes256, "seal", 0)
+        );
+        assert!(usage.encrypt && usage.decrypt && !usage.wrap);
+
+        let parse = |template: &[(CK_ATTRIBUTE_TYPE, &[u8])]| {
+            Spec::parse(template, Class::Secret)
+                .and_then(Spec::aes)
+                .err()
+        };
+        let short = (16 as CK_ULONG).to_ne_bytes();
+        assert_eq!(
+            parse(&[(CKA_TOKEN, TRUE), (CKA_VALUE_LEN, &short)]),
+            Some(CKR_KEY_SIZE_RANGE)
+        );
+        assert_eq!(parse(&[(CKA_TOKEN, TRUE)]), Some(CKR_TEMPLATE_INCOMPLETE));
+        assert_eq!(
+            parse(&[(CKA_VALUE_LEN, &len)]),
+            Some(CKR_TEMPLATE_INCOMPLETE)
+        );
+        assert_eq!(
+            parse(&[(CKA_TOKEN, FALSE), (CKA_VALUE_LEN, &len)]),
+            Some(CKR_ATTRIBUTE_VALUE_INVALID)
+        );
+        // Asking for a key that could leave the token is refused, not ignored.
+        for (kind, value) in [
+            (CKA_EXTRACTABLE, TRUE),
+            (CKA_DERIVE, TRUE),
+            (CKA_SIGN, TRUE),
+        ] {
+            let template = [(CKA_TOKEN, TRUE), (CKA_VALUE_LEN, &len[..]), (kind, value)];
+            assert_eq!(parse(&template), Some(CKR_ATTRIBUTE_VALUE_INVALID));
+        }
+        // Asking for weaker protection is accepted; the key is protected anyway.
+        let weaker = [
+            (CKA_TOKEN, TRUE),
+            (CKA_VALUE_LEN, &len[..]),
+            (CKA_SENSITIVE, FALSE),
+            (CKA_PRIVATE, FALSE),
+        ];
+        assert_eq!(parse(&weaker), None);
+        let unknown = [
+            (CKA_TOKEN, TRUE),
+            (CKA_VALUE_LEN, &len[..]),
+            (CKA_START_DATE, b"x"),
+        ];
+        assert_eq!(parse(&unknown), Some(CKR_ATTRIBUTE_TYPE_INVALID));
+    }
+
+    #[test]
+    fn pair_templates() {
+        let pair = |public: &[(CK_ATTRIBUTE_TYPE, &[u8])],
+                    private: &[(CK_ATTRIBUTE_TYPE, &[u8])]| {
+            Spec::ec_pair(
+                Spec::parse(public, Class::Public)?,
+                Spec::parse(private, Class::Private)?,
+            )
+        };
+        let (kind, label, key_id, usage) = pair(
+            &[(CKA_EC_PARAMS, OID_P256), (CKA_LABEL, b"leaf")],
+            &[(CKA_TOKEN, TRUE), (CKA_ID, &[7])],
+        )
+        .unwrap();
+        assert_eq!(
+            (kind, label.as_str(), key_id),
+            (KeyKind::EcP256, "leaf", vec![7])
+        );
+        assert!(usage.sign && usage.verify);
+
+        let private: &[(CK_ATTRIBUTE_TYPE, &[u8])] = &[(CKA_TOKEN, TRUE)];
+        assert_eq!(pair(&[], private).err(), Some(CKR_TEMPLATE_INCOMPLETE));
+        assert_eq!(
+            pair(&[(CKA_EC_PARAMS, &[6, 1, 1])], private).err(),
+            Some(CKR_CURVE_NOT_SUPPORTED)
+        );
+        assert_eq!(
+            pair(
+                &[(CKA_EC_PARAMS, OID_P384), (CKA_LABEL, b"a")],
+                &[(CKA_TOKEN, TRUE), (CKA_LABEL, b"b")]
+            )
+            .err(),
+            Some(CKR_TEMPLATE_INCONSISTENT)
+        );
+        assert_eq!(
+            pair(&[(CKA_EC_PARAMS, OID_P384), (CKA_ENCRYPT, TRUE)], private).err(),
+            Some(CKR_ATTRIBUTE_VALUE_INVALID)
+        );
+    }
+}

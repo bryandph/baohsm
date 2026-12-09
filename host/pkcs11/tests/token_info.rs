@@ -100,6 +100,136 @@ impl Api {
     }
 }
 
+fn attr(kind: CK_ATTRIBUTE_TYPE, value: &[u8]) -> CK_ATTRIBUTE {
+    CK_ATTRIBUTE {
+        type_: kind,
+        pValue: value.as_ptr().cast_mut().cast(),
+        ulValueLen: value.len() as CK_ULONG,
+    }
+}
+
+impl Api {
+    fn find(
+        &self,
+        session: CK_SESSION_HANDLE,
+        template: &mut [CK_ATTRIBUTE],
+    ) -> Vec<CK_OBJECT_HANDLE> {
+        let list = self.0;
+        let init = list.C_FindObjectsInit.unwrap();
+        let count = template.len() as CK_ULONG;
+        assert_eq!(
+            unsafe { init(session, template.as_mut_ptr(), count) },
+            CKR_OK
+        );
+        let mut found = Vec::new();
+        // Two at a time, to exercise fetching in pieces.
+        loop {
+            let mut batch = [0; 2];
+            let mut got = 0;
+            let rv =
+                unsafe { list.C_FindObjects.unwrap()(session, batch.as_mut_ptr(), 2, &mut got) };
+            assert_eq!(rv, CKR_OK);
+            found.extend_from_slice(&batch[..got as usize]);
+            if got == 0 {
+                break;
+            }
+        }
+        assert_eq!(unsafe { list.C_FindObjectsFinal.unwrap()(session) }, CKR_OK);
+        found
+    }
+
+    /// Reads one attribute with the two-call convention.
+    fn get(
+        &self,
+        session: CK_SESSION_HANDLE,
+        object: CK_OBJECT_HANDLE,
+        kind: CK_ATTRIBUTE_TYPE,
+    ) -> Result<Vec<u8>, CK_RV> {
+        let get = self.0.C_GetAttributeValue.unwrap();
+        let mut attribute = attr(kind, &[]);
+        attribute.pValue = ptr::null_mut();
+        match unsafe { get(session, object, &mut attribute, 1) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let mut value = vec![0u8; attribute.ulValueLen as usize];
+        attribute.pValue = value.as_mut_ptr().cast();
+        match unsafe { get(session, object, &mut attribute, 1) } {
+            CKR_OK => Ok(value),
+            code => Err(code),
+        }
+    }
+
+    fn generate_aes(
+        &self,
+        session: CK_SESSION_HANDLE,
+        label: &[u8],
+    ) -> Result<CK_OBJECT_HANDLE, CK_RV> {
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_AES_KEY_GEN,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        let len = (32 as CK_ULONG).to_ne_bytes();
+        let mut template = [
+            attr(CKA_TOKEN, &[CK_TRUE]),
+            attr(CKA_VALUE_LEN, &len),
+            attr(CKA_LABEL, label),
+            attr(CKA_SENSITIVE, &[CK_TRUE]),
+        ];
+        let mut key = 0;
+        let generate = self.0.C_GenerateKey.unwrap();
+        match unsafe { generate(session, &mut mechanism, template.as_mut_ptr(), 4, &mut key) } {
+            CKR_OK => Ok(key),
+            code => Err(code),
+        }
+    }
+
+    /// Generates a P-384 pair and returns the public and private handles.
+    fn generate_pair(
+        &self,
+        session: CK_SESSION_HANDLE,
+        label: &[u8],
+    ) -> Result<(CK_OBJECT_HANDLE, CK_OBJECT_HANDLE), CK_RV> {
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_EC_KEY_PAIR_GEN,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        let curve = [0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
+        let mut public = [
+            attr(CKA_TOKEN, &[CK_TRUE]),
+            attr(CKA_EC_PARAMS, &curve),
+            attr(CKA_VERIFY, &[CK_TRUE]),
+            attr(CKA_LABEL, label),
+        ];
+        let mut private = [
+            attr(CKA_TOKEN, &[CK_TRUE]),
+            attr(CKA_PRIVATE, &[CK_TRUE]),
+            attr(CKA_SIGN, &[CK_TRUE]),
+            attr(CKA_ID, &[0x01]),
+        ];
+        let (mut public_key, mut private_key) = (0, 0);
+        let generate = self.0.C_GenerateKeyPair.unwrap();
+        let rv = unsafe {
+            generate(
+                session,
+                &mut mechanism,
+                public.as_mut_ptr(),
+                4,
+                private.as_mut_ptr(),
+                4,
+                &mut public_key,
+                &mut private_key,
+            )
+        };
+        match rv {
+            CKR_OK => Ok((public_key, private_key)),
+            code => Err(code),
+        }
+    }
+}
+
 const RO: CK_FLAGS = CKF_SERIAL_SESSION;
 const RW: CK_FLAGS = CKF_SERIAL_SESSION | CKF_RW_SESSION;
 
@@ -204,7 +334,7 @@ fn drives_the_emulated_token() {
         unsafe { list.C_GetMechanismList.unwrap()(SLOT_ID, ptr::null_mut(), &mut count) },
         CKR_OK
     );
-    assert_eq!(count, 0);
+    assert_eq!(count, 2);
 
     // Sessions work on a fresh token, but nobody can log in.
     let session = api.open(RW).unwrap();
@@ -302,13 +432,97 @@ fn drives_the_emulated_token() {
     assert_eq!(api.set_pin(session, USER_PIN, b"abc"), CKR_PIN_LEN_RANGE);
     assert_eq!(api.set_pin(session, USER_PIN, b"abcdef"), CKR_OK);
 
+    // Generate keys. That needs a read-write session.
+    assert_eq!(
+        api.generate_aes(second, b"seal"),
+        Err(CKR_SESSION_READ_ONLY)
+    );
+    let aes = api.generate_aes(session, b"seal").unwrap();
+    let (public, private) = api.generate_pair(session, b"ca").unwrap();
+    assert_ne!(public, private);
+
+    // A pair is two objects with one label and one identifier.
+    assert_eq!(api.find(second, &mut []).len(), 3);
+    let class = |class: CK_OBJECT_CLASS| class.to_ne_bytes();
+    let private_class = class(CKO_PRIVATE_KEY);
+    let found = api.find(
+        second,
+        &mut [attr(CKA_CLASS, &private_class), attr(CKA_LABEL, b"ca")],
+    );
+    assert_eq!(found, [private]);
+    assert_eq!(api.find(second, &mut [attr(CKA_ID, &[0x01])]).len(), 2);
+    assert_eq!(api.find(second, &mut [attr(CKA_LABEL, b"seal")]), [aes]);
+    assert_eq!(api.find(second, &mut [attr(CKA_LABEL, b"nothing")]), []);
+
+    // Attributes. The secret parts never come out.
+    assert_eq!(
+        api.get(second, aes, CKA_CLASS),
+        Ok(class(CKO_SECRET_KEY).to_vec())
+    );
+    assert_eq!(api.get(second, aes, CKA_LABEL), Ok(b"seal".to_vec()));
+    assert_eq!(api.get(second, aes, CKA_EXTRACTABLE), Ok(vec![CK_FALSE]));
+    assert_eq!(
+        api.get(second, aes, CKA_VALUE),
+        Err(CKR_ATTRIBUTE_SENSITIVE)
+    );
+    assert_eq!(
+        api.get(second, private, CKA_VALUE),
+        Err(CKR_ATTRIBUTE_SENSITIVE)
+    );
+    assert_eq!(
+        api.get(second, private, CKA_EC_POINT),
+        Err(CKR_ATTRIBUTE_TYPE_INVALID)
+    );
+    assert_eq!(api.get(second, private, CKA_SIGN), Ok(vec![CK_TRUE]));
+    let point = api.get(second, public, CKA_EC_POINT).unwrap();
+    assert_eq!(
+        (point[0], point[1], point[2], point.len()),
+        (0x04, 97, 0x04, 99)
+    );
+    assert_eq!(
+        api.get(second, 9999, CKA_LABEL),
+        Err(CKR_OBJECT_HANDLE_INVALID)
+    );
+    // A buffer that is too short is reported, with the length marked unknown.
+    let mut short = [0u8; 2];
+    let mut attribute = attr(CKA_LABEL, &short);
+    attribute.pValue = short.as_mut_ptr().cast();
+    let get = list.C_GetAttributeValue.unwrap();
+    assert_eq!(
+        unsafe { get(second, aes, &mut attribute, 1) },
+        CKR_BUFFER_TOO_SMALL
+    );
+    assert_eq!(attribute.ulValueLen, CK_ULONG::MAX);
+
+    // Destroying goes through the private key and needs a read-write session.
+    let destroy = list.C_DestroyObject.unwrap();
+    assert_eq!(unsafe { destroy(second, private) }, CKR_SESSION_READ_ONLY);
+    assert_eq!(unsafe { destroy(session, public) }, CKR_ACTION_PROHIBITED);
+    assert_eq!(unsafe { destroy(session, private) }, CKR_OK);
+    assert_eq!(
+        unsafe { destroy(session, private) },
+        CKR_OBJECT_HANDLE_INVALID
+    );
+    assert_eq!(api.find(second, &mut []), [aes]);
+
     // Closing the last session logs out, on the device too.
     assert_eq!(unsafe { list.C_CloseAllSessions.unwrap()(SLOT_ID) }, CKR_OK);
     assert_eq!(api.state(session), Err(CKR_SESSION_HANDLE_INVALID));
     let session = api.open(RO).unwrap();
     assert_eq!(api.state(session), Ok(CKS_RO_PUBLIC_SESSION));
+    // Before login the keys cannot be seen.
+    assert_eq!(api.find(session, &mut []), []);
+    assert_eq!(
+        api.get(session, aes, CKA_LABEL),
+        Err(CKR_OBJECT_HANDLE_INVALID)
+    );
     assert_eq!(api.login(session, CKU_USER, USER_PIN), CKR_PIN_INCORRECT);
     assert_eq!(api.login(session, CKU_USER, b"abcdef"), CKR_OK);
+    assert_eq!(api.find(session, &mut []), [aes]);
+    assert_eq!(
+        unsafe { list.C_FindObjectsFinal.unwrap()(session) },
+        CKR_OPERATION_NOT_INITIALIZED
+    );
 
     // Every function in the list is callable. Unimplemented ones say so.
     assert_eq!(
