@@ -273,8 +273,8 @@ The serial link:
   and the other line settings mean nothing on USB serial and are left alone.
 - Tested with the module's own test and with `pkcs11-tool` over the pseudo-terminal:
   token and PIN setup, key generation, ECDSA, AES-GCM, an ML-DSA-87 signature over a
-  50 kB message, and two `pkcs11-tool` processes started together. No real serial device
-  has been used.
+  50 kB message, and two `pkcs11-tool` processes started together. The same tests pass on a
+  Dabao over its USB serial port.
 
 ## Tested against
 
@@ -359,7 +359,29 @@ on the token and read its public key back, and `step certificate create --profil
 root-ca --kms ... --key ...` (step CLI 0.30.6) issued a self-signed root signed with
 `ecdsa-with-SHA384`. OpenSSL verifies the certificate. The KMS URI was
 `pkcs11:module-path=/path/to/libbaohsm_pkcs11.dylib;token=dev%20token?pin-value=123456`
-and the key `pkcs11:id=7001;object=root-ca`. A running `step-ca` has not been tried.
+and the key `pkcs11:id=7001;object=root-ca`. `step-ca` was not run on the emulator.
+
+On a Dabao over USB serial (2026-12-09), with `BAOHSM_DEVICE` naming the port:
+
+- OpenBao 2.7.3 with the `pkcs11` seal plugin and an AES-256 key on the device
+  initialised, and unsealed by itself after each of four restarts, in about a second. A
+  secret written before a restart was read back after it. With the board absent the
+  server refuses to start. OpenBao 2.7.3 has no `file` storage, so the test used `raft`
+  on one node.
+- OpenBao external keys, on the same server as the seal: a root on an ML-DSA-87 key, an
+  intermediate on an ML-DSA-65 key signed by it, and leaf certificates under the
+  intermediate. OpenSSL verifies the chain. 100 leaf certificates in a row took 32
+  seconds, and four clients asking at once all got theirs. A mount without a grant is
+  refused. Transit signs and verifies messages of 3 kB, 20 kB and 200 kB on an
+  ML-DSA-44 key.
+- Smallstep: `step-kms-plugin` created a P-384 and a P-256 key, the step CLI signed a
+  root with the first and an intermediate with the second, and `step-ca` 0.30.2 ran on
+  the intermediate key. It issued 20 certificates in 3 seconds, served four clients at
+  once, renewed a certificate, and issued again after a restart. OpenSSL verifies every
+  certificate. Signing the intermediate needs `--ca-kms` as well as `--kms`, because the
+  signing key is on the token too. The `step-ca` configuration names the key as
+  `"key": "pkcs11:id=7002;object=step-int"` with
+  `"kms": {"type": "pkcs11", "uri": "pkcs11:module-path=...;token=...?pin-value=..."}`.
 
 Signatures made through `pkcs11-tool` with `ECDSA` and `ECDSA-SHA384` also verify with
 OpenSSL against the exported public key. `pkcs11-tool` switches to the multi-part

@@ -3,15 +3,19 @@
 An open hardware security module for the Baochip-1x (Dabao board), with a
 PKCS#11 host module.
 
-Status: early. The wire protocol, an emulated device and a PKCS#11 module exist. The
-token can be initialised, PINs set and changed, sessions opened and logged in, and
-AES-256, EC P-256/P-384 and ML-DSA-44/65/87 keys generated, listed and destroyed. AES
-keys encrypt and decrypt with AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign
-with ML-DSA. OpenBao auto-unseals through it and runs a certificate authority on its
-ML-DSA keys, and the Smallstep tools can create a key and sign a root certificate with
-it, all against the emulator. The module can reach the device over a serial port, so
-far tested only against the emulator on a pseudo-terminal. There is no firmware for the
-chip yet. Nothing is audited.
+Status: early. The wire protocol, an emulated device, a PKCS#11 module and a Xous
+application for the Dabao developer board exist. The token can be initialised, PINs set
+and changed, sessions opened and logged in, and AES-256, EC P-256/P-384 and
+ML-DSA-44/65/87 keys generated, listed and destroyed. AES keys encrypt and decrypt with
+AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign with ML-DSA.
+
+All of that runs on a Dabao over USB serial as well as on the emulator. On the board,
+OpenBao 2.7.3 auto-unseals with an AES key held by the device, runs a root and an
+intermediate certificate authority on its ML-DSA keys, and signs through transit. The
+Smallstep tools create P-384 and P-256 keys on it and sign a root and an intermediate
+certificate, and step-ca 0.30.2 issues and renews certificates with the intermediate
+key. The board runs a developer-signed image with no lockdown, so it
+protects nothing yet. Nothing is audited.
 
 ## Goal
 
