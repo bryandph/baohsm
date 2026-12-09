@@ -24,8 +24,9 @@ use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use baohsm_proto::message::{
-    ErrorCode, HelloInfo, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN,
-    MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
+    ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HelloInfo, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
+    MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN,
+    ObjectInfo, Request, Response, Role, StatusInfo, Usage,
 };
 use baohsm_proto::stdio::default_socket_path;
 use cryptoki_sys::*;
@@ -41,6 +42,16 @@ struct Session {
     read_write: bool,
     /// Handles a search found and has not handed out yet.
     found: Option<Vec<CK_OBJECT_HANDLE>>,
+    /// An encryption or decryption that has been set up and not yet run.
+    crypt: Option<Crypt>,
+}
+
+struct Crypt {
+    decrypt: bool,
+    /// The device's handle for the key.
+    key: u32,
+    nonce: Vec<u8>,
+    aad: Vec<u8>,
 }
 
 struct Module {
@@ -84,6 +95,9 @@ fn device_error(code: ErrorCode) -> CK_RV {
         ErrorCode::Malformed | ErrorCode::Device | ErrorCode::StorageCorrupt => CKR_DEVICE_ERROR,
         ErrorCode::ObjectNotFound => CKR_OBJECT_HANDLE_INVALID,
         ErrorCode::StorageFull => CKR_DEVICE_MEMORY,
+        ErrorCode::KeyTypeMismatch => CKR_KEY_TYPE_INCONSISTENT,
+        ErrorCode::KeyNotPermitted => CKR_KEY_FUNCTION_NOT_PERMITTED,
+        ErrorCode::DecryptFailed => CKR_ENCRYPTED_DATA_INVALID,
     }
 }
 
@@ -446,8 +460,7 @@ pub unsafe extern "C" fn C_GetMechanismList(
     })
 }
 
-/// Only key generation so far.
-const MECHANISMS: &[CK_MECHANISM_TYPE] = &[CKM_AES_KEY_GEN, CKM_EC_KEY_PAIR_GEN];
+const MECHANISMS: &[CK_MECHANISM_TYPE] = &[CKM_AES_KEY_GEN, CKM_AES_GCM, CKM_EC_KEY_PAIR_GEN];
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetMechanismInfo(
@@ -466,6 +479,11 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
                 ulMinKeySize: objects::AES_KEY_LEN,
                 ulMaxKeySize: objects::AES_KEY_LEN,
                 flags: CKF_HW | CKF_GENERATE,
+            },
+            CKM_AES_GCM => CK_MECHANISM_INFO {
+                ulMinKeySize: objects::AES_KEY_LEN,
+                ulMaxKeySize: objects::AES_KEY_LEN,
+                flags: CKF_HW | CKF_ENCRYPT | CKF_DECRYPT,
             },
             CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
                 ulMinKeySize: 256,
@@ -588,6 +606,7 @@ pub unsafe extern "C" fn C_OpenSession(
             Session {
                 read_write,
                 found: None,
+                crypt: None,
             },
         );
         // SAFETY: the caller passes a valid pointer.
@@ -1023,6 +1042,281 @@ pub unsafe extern "C" fn C_FindObjectsFinal(session: CK_SESSION_HANDLE) -> CK_RV
             .take()
             .map(|_| ())
             .ok_or(CKR_OPERATION_NOT_INITIALIZED)
+    })
+}
+
+/// `CK_GCM_PARAMS` as the first PKCS#11 2.40 headers declared it, without
+/// `ulIvBits`. Applications built against those headers still pass this
+/// shape, and the two are told apart by size.
+#[repr(C)]
+struct LegacyGcmParams {
+    pIv: *mut CK_BYTE,
+    ulIvLen: CK_ULONG,
+    pAAD: *mut CK_BYTE,
+    ulAADLen: CK_ULONG,
+    ulTagBits: CK_ULONG,
+}
+
+/// Reads the nonce and additional data from an AES-GCM mechanism.
+unsafe fn gcm_params(mechanism: &CK_MECHANISM) -> Result<(Vec<u8>, Vec<u8>), CK_RV> {
+    let invalid = CKR_MECHANISM_PARAM_INVALID;
+    if mechanism.pParameter.is_null() {
+        return Err(invalid);
+    }
+    let size = mechanism.ulParameterLen as usize;
+    // SAFETY: the caller passes a parameter of the size it states, and the
+    // size says which of the two layouts it is.
+    let (iv, iv_len, aad, aad_len, tag_bits) = unsafe {
+        if size == std::mem::size_of::<CK_GCM_PARAMS>() {
+            let params = &*mechanism.pParameter.cast::<CK_GCM_PARAMS>();
+            (
+                params.pIv,
+                params.ulIvLen,
+                params.pAAD,
+                params.ulAADLen,
+                params.ulTagBits,
+            )
+        } else if size == std::mem::size_of::<LegacyGcmParams>() {
+            let params = &*mechanism.pParameter.cast::<LegacyGcmParams>();
+            (
+                params.pIv,
+                params.ulIvLen,
+                params.pAAD,
+                params.ulAADLen,
+                params.ulTagBits,
+            )
+        } else {
+            return Err(invalid);
+        }
+    };
+    // The device takes one nonce length and never truncates the tag.
+    if iv.is_null()
+        || iv_len as usize != GCM_NONCE_LEN
+        || tag_bits as usize != GCM_TAG_LEN * 8
+        || aad_len as usize > MAX_AAD_LEN
+        || (aad.is_null() && aad_len != 0)
+    {
+        return Err(invalid);
+    }
+    // SAFETY: the caller passes buffers of the lengths it states.
+    unsafe {
+        let nonce = slice::from_raw_parts(iv, iv_len as usize).to_vec();
+        let aad = if aad_len == 0 {
+            Vec::new()
+        } else {
+            slice::from_raw_parts(aad, aad_len as usize).to_vec()
+        };
+        Ok((nonce, aad))
+    }
+}
+
+/// Sets up an encryption or decryption on a session.
+unsafe fn crypt_init(
+    module: &mut Module,
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    key: CK_OBJECT_HANDLE,
+    decrypt: bool,
+) -> Result<(), CK_RV> {
+    if module.session(session)?.crypt.is_some() {
+        return Err(CKR_OPERATION_ACTIVE);
+    }
+    if mechanism.is_null() {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    // SAFETY: the caller passes a valid mechanism.
+    let mechanism = unsafe { &*mechanism };
+    if mechanism.mechanism != CKM_AES_GCM {
+        return Err(CKR_MECHANISM_INVALID);
+    }
+    // SAFETY: forwarded from the caller.
+    let (nonce, aad) = unsafe { gcm_params(mechanism)? };
+    if module.login != Some(Role::User) {
+        return Err(CKR_USER_NOT_LOGGED_IN);
+    }
+    let object = module.object(key).map_err(|code| match code {
+        CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
+        code => code,
+    })?;
+    if object.class != objects::Class::Secret {
+        return Err(CKR_KEY_TYPE_INCONSISTENT);
+    }
+    let usage = object.info.usage;
+    if !(if decrypt {
+        usage.decrypt
+    } else {
+        usage.encrypt
+    }) {
+        return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
+    }
+    // The device call can end every session if the link fails, so the
+    // session is looked up again.
+    module
+        .sessions
+        .get_mut(&session)
+        .ok_or(CKR_SESSION_HANDLE_INVALID)?
+        .crypt = Some(Crypt {
+        decrypt,
+        key: object.info.handle,
+        nonce,
+        aad,
+    });
+    Ok(())
+}
+
+/// Runs the encryption or decryption a session has set up, in one call.
+///
+/// Asking for the output length, or passing a buffer that is too small,
+/// leaves the operation in place for another try. Anything else ends it.
+unsafe fn crypt(
+    module: &mut Module,
+    session: CK_SESSION_HANDLE,
+    input: *mut CK_BYTE,
+    input_len: CK_ULONG,
+    output: *mut CK_BYTE,
+    output_len: *mut CK_ULONG,
+    decrypt: bool,
+) -> Result<(), CK_RV> {
+    let state = module
+        .sessions
+        .get_mut(&session)
+        .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+    if state.crypt.as_ref().map(|crypt| crypt.decrypt) != Some(decrypt) {
+        return Err(CKR_OPERATION_NOT_INITIALIZED);
+    }
+    let input_len = input_len as usize;
+    let needed = if decrypt {
+        input_len.checked_sub(GCM_TAG_LEN)
+    } else {
+        input_len.checked_add(GCM_TAG_LEN)
+    };
+    if let (Some(needed), false) = (needed, output_len.is_null()) {
+        // SAFETY: the caller passes a valid length pointer.
+        let available = unsafe { output_len.read() } as usize;
+        if output.is_null() || available < needed {
+            // SAFETY: as above.
+            unsafe { output_len.write(needed as CK_ULONG) };
+            return if output.is_null() {
+                Ok(())
+            } else {
+                Err(CKR_BUFFER_TOO_SMALL)
+            };
+        }
+    }
+
+    let Some(Crypt {
+        key, nonce, aad, ..
+    }) = state.crypt.take()
+    else {
+        return Err(CKR_OPERATION_NOT_INITIALIZED);
+    };
+    if output_len.is_null() || (input.is_null() && input_len != 0) {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    let too_long = if decrypt {
+        CKR_ENCRYPTED_DATA_LEN_RANGE
+    } else {
+        CKR_DATA_LEN_RANGE
+    };
+    let needed = needed.ok_or(too_long)?;
+    let limit = MAX_CRYPT_LEN + if decrypt { GCM_TAG_LEN } else { 0 };
+    if input_len > limit {
+        return Err(too_long);
+    }
+    let data = if input_len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller passes `input_len` readable bytes.
+        unsafe { slice::from_raw_parts(input, input_len).to_vec() }
+    };
+    let request = if decrypt {
+        Request::AesGcmDecrypt {
+            handle: key,
+            nonce,
+            aad,
+            ciphertext: data,
+        }
+    } else {
+        Request::AesGcmEncrypt {
+            handle: key,
+            nonce,
+            aad,
+            plaintext: data,
+        }
+    };
+    let result = match module.call(&request)? {
+        Response::Data(result) if result.len() == needed => result,
+        _ => return Err(CKR_DEVICE_ERROR),
+    };
+    // SAFETY: the buffer was checked above to hold `needed` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(result.as_ptr(), output, needed);
+        output_len.write(needed as CK_ULONG);
+    }
+    Ok(())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptInit(
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    key: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe { crypt_init(module, session, mechanism, key, false) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_Encrypt(
+    session: CK_SESSION_HANDLE,
+    data: *mut CK_BYTE,
+    data_len: CK_ULONG,
+    encrypted: *mut CK_BYTE,
+    encrypted_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe {
+        crypt(
+            module,
+            session,
+            data,
+            data_len,
+            encrypted,
+            encrypted_len,
+            false,
+        )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptInit(
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    key: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe { crypt_init(module, session, mechanism, key, true) })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_Decrypt(
+    session: CK_SESSION_HANDLE,
+    encrypted: *mut CK_BYTE,
+    encrypted_len: CK_ULONG,
+    data: *mut CK_BYTE,
+    data_len: *mut CK_ULONG,
+) -> CK_RV {
+    // SAFETY: forwarded from the caller.
+    run(|module| unsafe {
+        crypt(
+            module,
+            session,
+            encrypted,
+            encrypted_len,
+            data,
+            data_len,
+            true,
+        )
     })
 }
 

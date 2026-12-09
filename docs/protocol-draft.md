@@ -134,8 +134,8 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 ## Implemented so far
 
 `proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
-`InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject` and
-`DestroyObject`. The frame header and limits are as described
+`InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject`,
+`DestroyObject`, `AesGcmEncrypt` and `AesGcmDecrypt`. The frame header and limits are as described
 above; the COBS layer is our own, about 60 lines.
 
 `device/core` keeps the token label, the two PINs and their failure counts. The rules:
@@ -154,8 +154,8 @@ above; the COBS layer is our own, about 60 lines.
 
 Keys:
 
-- The device generates AES-256 keys and P-256 and P-384 key pairs. No operation uses
-  them yet.
+- The device generates AES-256 keys and P-256 and P-384 key pairs. AES keys encrypt and
+  decrypt with AES-GCM. Nothing uses the elliptic-curve keys yet.
 - Only the logged-in user can create, see or destroy keys. The security officer cannot.
 - A key never leaves the device. What the host can read is the label, the identifier,
   the usage flags and, for a pair, the public point.
@@ -165,6 +165,18 @@ Keys:
   are a write that power loss cut short and count as free.
 - Handles count up and are not reused until the token is initialised again.
 - Re-initialising the token destroys every key.
+
+AES-GCM:
+
+- One request carries the whole message: at most 12 KiB of plaintext and 1 KiB of
+  additional data. There is no streaming.
+- The nonce is 12 bytes and the tag 16 bytes. Other lengths are refused, not adjusted.
+- The caller supplies the nonce, as PKCS#11 2.40 requires, and must never repeat one
+  under the same key. The device does not check for reuse.
+- Decryption returns nothing unless the tag verifies.
+- The key's usage flags are enforced on the device. The secret is read from storage for
+  each operation and wiped from memory afterwards.
+- The module accepts both layouts of `CK_GCM_PARAMS`, with and without `ulIvBits`.
 
 The PKCS#11 module shows a pair as a private key object and a public key object, and an
 AES key as one secret key object. Every key is a token object, private, sensitive and
@@ -179,9 +191,53 @@ refusal was about. Destroying a pair goes through its private key.
 `C_InitPIN`, `C_SetPIN`, `C_OpenSession`, `C_CloseSession`, `C_CloseAllSessions`,
 `C_GetSessionInfo`, `C_Login`, `C_Logout`, `C_GenerateRandom`, `C_GetMechanismInfo`,
 `C_GenerateKey`, `C_GenerateKeyPair`, `C_DestroyObject`, `C_GetAttributeValue`,
-`C_FindObjectsInit`, `C_FindObjects` and `C_FindObjectsFinal`. It keeps the session
+`C_FindObjectsInit`, `C_FindObjects`, `C_FindObjectsFinal`, `C_EncryptInit`, `C_Encrypt`,
+`C_DecryptInit` and `C_Decrypt`. The multi-part functions (`C_EncryptUpdate` and the
+rest) are not implemented. It keeps the session
 table and holds the link to the device open while any session exists. It reaches the
 emulator over a Unix socket; the serial transport is not written.
+
+## Tested against
+
+OpenBao 2.6.0 with its built-in `pkcs11` seal, on the emulator (2026-12-09). The seal
+found the token by label and the AES key by label, OpenBao initialised, and after a
+restart it unsealed itself and read back a stored secret. It used only the single-call
+`C_Encrypt` and `C_Decrypt`, so the multi-part functions were not needed. The seal
+stanza was:
+
+```hcl
+seal "pkcs11" {
+  lib         = "/path/to/libbaohsm_pkcs11.dylib"
+  token_label = "dev token"
+  pin         = "123456"
+  key_label   = "bao-seal"
+  mechanism   = "CKM_AES_GCM"
+}
+```
+
+The built-in seal needs OpenBao built with the `hsm` tag. In nixpkgs that is
+`openbao.override { withHsm = true; }`, which is the default only on Linux. OpenBao 2.6.0
+warns that this HSM build is discontinued after 2.6 and that PKCS#11 moves to an
+external KMS plugin.
+
+The same test passed with that plugin: standard OpenBao 2.6.0 (no `hsm` tag) and
+`openbao-plugin-kms-pkcs11` v0.4.0 from `openbao/openbao-plugins`. The seal stanza is
+unchanged. The plugin is registered beside it, and its checksum is required:
+
+```hcl
+plugin_directory = "/path/to/plugins"
+plugin "kms" "pkcs11" {
+  command   = "openbao-plugin-kms-pkcs11"
+  sha256sum = "<sha256 of the plugin binary>"
+}
+```
+
+The plugin is released for Linux only. For this test it was built from source on macOS
+with `CGO_ENABLED=1 go build ./kms/pkcs11/cmd`; it needs Go 1.27. The plugin runs as a
+child process of OpenBao and loads the module itself, so `BAOHSM_SOCKET` has to be in
+OpenBao's environment. Its library (`go-kms-wrapping/kms/pkcs11` v2.3.0) also has code
+for EC, Ed25519, RSA and ML-DSA keys, which OpenBao's external keys feature uses. None
+of that has been tried.
 
 Not done: the device reads and unwraps every key record when it starts, to build its
 index, which will be slow on the chip. Slots that hold a damaged key record are reused

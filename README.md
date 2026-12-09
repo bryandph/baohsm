@@ -5,8 +5,8 @@ PKCS#11 host module.
 
 Status: early. The wire protocol, an emulated device and a PKCS#11 module exist. The
 token can be initialised, PINs set and changed, sessions opened and logged in, and
-AES-256 and EC P-256/P-384 keys generated, listed and destroyed. Nothing uses the keys
-yet: no encryption or signing is implemented. Nothing is audited.
+AES-256 and EC P-256/P-384 keys generated, listed and destroyed. AES keys encrypt and
+decrypt with AES-GCM. Signing is not implemented. Nothing is audited.
 
 ## Goal
 

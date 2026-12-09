@@ -3,6 +3,7 @@
 //! One test function, because the module holds process-wide state and the
 //! socket path comes from the environment.
 
+use std::mem::size_of;
 use std::os::unix::net::UnixListener;
 use std::ptr;
 use std::thread;
@@ -230,6 +231,82 @@ impl Api {
     }
 }
 
+/// What the first PKCS#11 2.40 headers called `CK_GCM_PARAMS`.
+#[repr(C)]
+struct LegacyGcmParams {
+    iv: *mut CK_BYTE,
+    iv_len: CK_ULONG,
+    aad: *mut CK_BYTE,
+    aad_len: CK_ULONG,
+    tag_bits: CK_ULONG,
+}
+
+impl Api {
+    /// Sets up AES-GCM with a fixed nonce and additional data.
+    fn crypt_init(
+        &self,
+        session: CK_SESSION_HANDLE,
+        key: CK_OBJECT_HANDLE,
+        decrypt: bool,
+    ) -> CK_RV {
+        let (mut nonce, mut aad) = ([9u8; 12], *b"context");
+        let mut params = CK_GCM_PARAMS {
+            pIv: nonce.as_mut_ptr(),
+            ulIvLen: 12,
+            ulIvBits: 96,
+            pAAD: aad.as_mut_ptr(),
+            ulAADLen: aad.len() as CK_ULONG,
+            ulTagBits: 128,
+        };
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_AES_GCM,
+            pParameter: ptr::addr_of_mut!(params).cast(),
+            ulParameterLen: size_of::<CK_GCM_PARAMS>() as CK_ULONG,
+        };
+        let init = if decrypt {
+            self.0.C_DecryptInit.unwrap()
+        } else {
+            self.0.C_EncryptInit.unwrap()
+        };
+        unsafe { init(session, &mut mechanism, key) }
+    }
+
+    /// Runs the operation with the two-call convention.
+    fn crypt(
+        &self,
+        session: CK_SESSION_HANDLE,
+        input: &[u8],
+        decrypt: bool,
+    ) -> Result<Vec<u8>, CK_RV> {
+        let run = if decrypt {
+            self.0.C_Decrypt.unwrap()
+        } else {
+            self.0.C_Encrypt.unwrap()
+        };
+        let (data, len) = (input.as_ptr().cast_mut(), input.len() as CK_ULONG);
+        let mut needed = 0;
+        match unsafe { run(session, data, len, ptr::null_mut(), &mut needed) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let mut output = vec![0u8; needed as usize + 1];
+        // One byte short first: the operation must survive that.
+        let mut available = needed.saturating_sub(1);
+        if needed > 0 {
+            let rv = unsafe { run(session, data, len, output.as_mut_ptr(), &mut available) };
+            assert_eq!((rv, available), (CKR_BUFFER_TOO_SMALL, needed));
+        }
+        available = output.len() as CK_ULONG;
+        match unsafe { run(session, data, len, output.as_mut_ptr(), &mut available) } {
+            CKR_OK => {
+                output.truncate(available as usize);
+                Ok(output)
+            }
+            code => Err(code),
+        }
+    }
+}
+
 const RO: CK_FLAGS = CKF_SERIAL_SESSION;
 const RW: CK_FLAGS = CKF_SERIAL_SESSION | CKF_RW_SESSION;
 
@@ -334,7 +411,7 @@ fn drives_the_emulated_token() {
         unsafe { list.C_GetMechanismList.unwrap()(SLOT_ID, ptr::null_mut(), &mut count) },
         CKR_OK
     );
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
 
     // Sessions work on a fresh token, but nobody can log in.
     let session = api.open(RW).unwrap();
@@ -439,6 +516,94 @@ fn drives_the_emulated_token() {
     );
     let aes = api.generate_aes(session, b"seal").unwrap();
     let (public, private) = api.generate_pair(session, b"ca").unwrap();
+
+    // Encrypt and decrypt with AES-GCM. A read-only session is enough.
+    assert_eq!(
+        api.crypt(second, b"data", false),
+        Err(CKR_OPERATION_NOT_INITIALIZED)
+    );
+    assert_eq!(api.crypt_init(second, aes, false), CKR_OK);
+    assert_eq!(api.crypt_init(second, aes, false), CKR_OPERATION_ACTIVE);
+    // A decryption was not what was set up.
+    assert_eq!(
+        api.crypt(second, b"data", true),
+        Err(CKR_OPERATION_NOT_INITIALIZED)
+    );
+    let sealed = api.crypt(second, b"root key", false).unwrap();
+    assert_eq!(sealed.len(), 8 + 16);
+    assert_ne!(&sealed[..8], b"root key");
+    // The operation ended with its result.
+    assert_eq!(
+        api.crypt(second, b"data", false),
+        Err(CKR_OPERATION_NOT_INITIALIZED)
+    );
+
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(api.crypt(session, &sealed, true), Ok(b"root key".to_vec()));
+    let mut altered = sealed.clone();
+    altered[1] ^= 1;
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(
+        api.crypt(session, &altered, true),
+        Err(CKR_ENCRYPTED_DATA_INVALID)
+    );
+    assert_eq!(api.crypt_init(session, aes, true), CKR_OK);
+    assert_eq!(
+        api.crypt(session, b"short", true),
+        Err(CKR_ENCRYPTED_DATA_LEN_RANGE)
+    );
+    assert_eq!(api.crypt_init(session, aes, false), CKR_OK);
+    assert_eq!(
+        api.crypt(session, &[0; 12 * 1024 + 1], false),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    // An empty message still gets a tag.
+    assert_eq!(api.crypt_init(session, aes, false), CKR_OK);
+    assert_eq!(api.crypt(session, b"", false).unwrap().len(), 16);
+
+    assert_eq!(
+        api.crypt_init(session, private, false),
+        CKR_KEY_TYPE_INCONSISTENT
+    );
+    assert_eq!(api.crypt_init(session, 9999, false), CKR_KEY_HANDLE_INVALID);
+
+    // The older layout of the parameters decrypts what the newer one sealed.
+    let (mut nonce, mut aad) = ([9u8; 12], *b"context");
+    let mut legacy = LegacyGcmParams {
+        iv: nonce.as_mut_ptr(),
+        iv_len: 12,
+        aad: aad.as_mut_ptr(),
+        aad_len: aad.len() as CK_ULONG,
+        tag_bits: 128,
+    };
+    let mut mechanism = CK_MECHANISM {
+        mechanism: CKM_AES_GCM,
+        pParameter: ptr::addr_of_mut!(legacy).cast(),
+        ulParameterLen: size_of::<LegacyGcmParams>() as CK_ULONG,
+    };
+    let decrypt_init = list.C_DecryptInit.unwrap();
+    assert_eq!(
+        unsafe { decrypt_init(session, &mut mechanism, aes) },
+        CKR_OK
+    );
+    assert_eq!(api.crypt(session, &sealed, true), Ok(b"root key".to_vec()));
+    // A truncated tag or an odd nonce length is refused, not adjusted.
+    // The mechanism points at these parameters, so they are changed through
+    // that pointer.
+    let params = mechanism.pParameter.cast::<LegacyGcmParams>();
+    unsafe { (*params).tag_bits = 96 };
+    assert_eq!(
+        unsafe { decrypt_init(session, &mut mechanism, aes) },
+        CKR_MECHANISM_PARAM_INVALID
+    );
+    unsafe {
+        (*params).tag_bits = 128;
+        (*params).iv_len = 8;
+    }
+    assert_eq!(
+        unsafe { decrypt_init(session, &mut mechanism, aes) },
+        CKR_MECHANISM_PARAM_INVALID
+    );
     assert_ne!(public, private);
 
     // A pair is two objects with one label and one identifier.

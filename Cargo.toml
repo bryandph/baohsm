@@ -30,6 +30,10 @@ sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
 p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+aes-gcm = { version = "0.11", default-features = false, features = [
+  "aes",
+  "alloc",
+] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 # The PKCS#11 module is loaded into other programs. A panic must not unwind

@@ -9,6 +9,7 @@
 
 extern crate alloc;
 
+mod crypto;
 mod objects;
 mod platform;
 mod store;
@@ -119,6 +120,24 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             Request::ListObjects => self.list_objects(),
             Request::GetObject { handle } => self.get_object(handle),
             Request::DestroyObject { handle } => self.destroy_object(handle),
+            Request::AesGcmEncrypt {
+                handle,
+                nonce,
+                aad,
+                plaintext,
+            } => self
+                .aes_key(handle, |usage| usage.encrypt)
+                .and_then(|key| crypto::aes_gcm_encrypt(&key, &nonce, &aad, &plaintext))
+                .map(Response::Data),
+            Request::AesGcmDecrypt {
+                handle,
+                nonce,
+                aad,
+                ciphertext,
+            } => self
+                .aes_key(handle, |usage| usage.decrypt)
+                .and_then(|key| crypto::aes_gcm_decrypt(&key, &nonce, &aad, &ciphertext))
+                .map(Response::Data),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -363,6 +382,31 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     fn get_object(&self, handle: u32) -> Result<Response, ErrorCode> {
         self.require_user()?;
         Ok(Response::Object(self.objects()?.get(handle)?.clone()))
+    }
+
+    /// Fetches an AES key for one operation, if the user is logged in and
+    /// the key allows it. The key is read from storage for this use and
+    /// wiped from memory when the caller drops it.
+    fn aes_key(
+        &mut self,
+        handle: u32,
+        allowed: fn(&Usage) -> bool,
+    ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+        self.require_user()?;
+        let info = self.objects()?.get(handle)?;
+        if info.kind != KeyKind::Aes256 {
+            return Err(ErrorCode::KeyTypeMismatch);
+        }
+        if !allowed(&info.usage) {
+            return Err(ErrorCode::KeyNotPermitted);
+        }
+        let Self {
+            objects, keystore, ..
+        } = self;
+        objects
+            .as_ref()
+            .map_err(|&code| code)?
+            .secret(keystore, handle)
     }
 
     fn destroy_object(&mut self, handle: u32) -> Result<Response, ErrorCode> {
@@ -1013,6 +1057,106 @@ mod tests {
         }
         let hsm = power_cycle(hsm);
         assert_eq!(hsm.objects().unwrap().len(), 0);
+    }
+
+    fn seal(hsm: &mut TestHsm, handle: u32, plaintext: &[u8]) -> Response {
+        hsm.handle(Request::AesGcmEncrypt {
+            handle,
+            nonce: vec![3; 12],
+            aad: b"aad".to_vec(),
+            plaintext: plaintext.to_vec(),
+        })
+    }
+
+    fn open(hsm: &mut TestHsm, handle: u32, ciphertext: &[u8]) -> Response {
+        hsm.handle(Request::AesGcmDecrypt {
+            handle,
+            nonce: vec![3; 12],
+            aad: b"aad".to_vec(),
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
+
+    #[test]
+    fn encrypts_and_decrypts() {
+        let mut hsm = unlocked();
+        let key = object(generate(&mut hsm, KeyKind::Aes256, "seal")).handle;
+        let Response::Data(sealed) = seal(&mut hsm, key, b"root key") else {
+            panic!("expected ciphertext");
+        };
+        assert_eq!(sealed.len(), 8 + 16);
+        assert_ne!(&sealed[..8], b"root key");
+        assert_eq!(
+            open(&mut hsm, key, &sealed),
+            Response::Data(b"root key".to_vec())
+        );
+
+        let mut altered = sealed.clone();
+        altered[2] ^= 1;
+        assert_eq!(
+            open(&mut hsm, key, &altered),
+            error(ErrorCode::DecryptFailed)
+        );
+
+        // The same key comes back after a restart, and another key cannot
+        // open what this one sealed.
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            open(&mut hsm, key, &sealed),
+            Response::Data(b"root key".to_vec())
+        );
+        let other = object(generate(&mut hsm, KeyKind::Aes256, "other")).handle;
+        assert_eq!(
+            open(&mut hsm, other, &sealed),
+            error(ErrorCode::DecryptFailed)
+        );
+    }
+
+    #[test]
+    fn encryption_checks_login_key_kind_and_usage() {
+        let mut hsm = unlocked();
+        let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal")).handle;
+        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let encrypt_only = object(hsm.handle(Request::GenerateKey {
+            kind: KeyKind::Aes256,
+            label: "one way".into(),
+            key_id: vec![],
+            usage: Usage {
+                encrypt: true,
+                ..Usage::default()
+            },
+        }))
+        .handle;
+        let Response::Data(sealed) = seal(&mut hsm, encrypt_only, b"data") else {
+            panic!("expected ciphertext");
+        };
+
+        assert_eq!(
+            seal(&mut hsm, ec, b"data"),
+            error(ErrorCode::KeyTypeMismatch)
+        );
+        assert_eq!(
+            open(&mut hsm, encrypt_only, &sealed),
+            error(ErrorCode::KeyNotPermitted)
+        );
+        assert_eq!(
+            seal(&mut hsm, 99, b"data"),
+            error(ErrorCode::ObjectNotFound)
+        );
+        let bad_nonce = Request::AesGcmEncrypt {
+            handle: aes,
+            nonce: vec![0; 8],
+            aad: vec![],
+            plaintext: vec![],
+        };
+        assert_eq!(hsm.handle(bad_nonce), error(ErrorCode::InvalidArgument));
+
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(seal(&mut hsm, aes, b"data"), error(ErrorCode::NotLoggedIn));
+        assert_eq!(open(&mut hsm, aes, &sealed), error(ErrorCode::NotLoggedIn));
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(seal(&mut hsm, aes, b"data"), error(ErrorCode::NotLoggedIn));
     }
 
     #[test]

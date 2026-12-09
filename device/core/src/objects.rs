@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use baohsm_proto::message::{ErrorCode, KeyKind, ObjectInfo, Usage};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::platform::KeyStore;
 
@@ -166,6 +166,27 @@ impl ObjectStore {
             .find(|entry| entry.info.handle == handle)
             .map(|entry| &entry.info)
             .ok_or(ErrorCode::ObjectNotFound)
+    }
+
+    /// Reads a key's secret from storage.
+    pub fn secret<K: KeyStore>(
+        &self,
+        keystore: &mut K,
+        handle: u32,
+    ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.info.handle == handle)
+            .ok_or(ErrorCode::ObjectNotFound)?;
+        let bytes = read_extent(keystore, self.slot_of(entry.extent))?;
+        // The record was readable when the index was built. If it is not
+        // now, the storage has changed underneath us.
+        let mut record = decode_extent(keystore, &bytes).ok_or(ErrorCode::StorageCorrupt)?;
+        if record.handle != handle || record.kind != entry.info.kind {
+            return Err(ErrorCode::StorageCorrupt);
+        }
+        Ok(Zeroizing::new(core::mem::take(&mut record.secret)))
     }
 
     /// Stores a new key. `info.public` must be the public part of `secret`.

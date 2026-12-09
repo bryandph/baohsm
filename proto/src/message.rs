@@ -17,6 +17,14 @@ pub const MAX_LABEL_LEN: usize = 32;
 pub const MAX_OBJECT_LABEL_LEN: usize = 64;
 /// Longest object identifier (`CKA_ID`), in bytes.
 pub const MAX_KEY_ID_LEN: usize = 32;
+/// Most plaintext one encryption request may carry, in bytes.
+pub const MAX_CRYPT_LEN: usize = 12 * 1024;
+/// Most additional authenticated data one request may carry, in bytes.
+pub const MAX_AAD_LEN: usize = 1024;
+/// Length of an AES-GCM nonce, in bytes. No other length is accepted.
+pub const GCM_NONCE_LEN: usize = 12;
+/// Length of an AES-GCM tag, in bytes. The tag is never truncated.
+pub const GCM_TAG_LEN: usize = 16;
 
 /// Who is authenticating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +90,22 @@ pub enum Request {
     DestroyObject {
         handle: u32,
     },
+    /// Encrypt with AES-256-GCM. The answer is the ciphertext followed by
+    /// the tag. The caller chooses the nonce and must never use one twice
+    /// with the same key.
+    AesGcmEncrypt {
+        handle: u32,
+        nonce: Vec<u8>,
+        aad: Vec<u8>,
+        plaintext: Vec<u8>,
+    },
+    /// Decrypt with AES-256-GCM. `ciphertext` ends with the tag.
+    AesGcmDecrypt {
+        handle: u32,
+        nonce: Vec<u8>,
+        aad: Vec<u8>,
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// What kind of key an object is.
@@ -129,6 +153,8 @@ pub enum Response {
     Ok,
     Object(ObjectInfo),
     ObjectHandles(Vec<u32>),
+    /// The output of a cryptographic operation.
+    Data(Vec<u8>),
 }
 
 /// A three-part version number.
@@ -201,6 +227,12 @@ pub enum ErrorCode {
     ObjectNotFound,
     /// There is no room for another object.
     StorageFull,
+    /// The key is not of the kind the operation needs.
+    KeyTypeMismatch,
+    /// The key's usage flags do not allow the operation.
+    KeyNotPermitted,
+    /// The ciphertext or its tag is not what the key produced.
+    DecryptFailed,
 }
 
 /// A message could not be serialised or parsed.
@@ -266,6 +298,18 @@ mod tests {
             Request::ListObjects,
             Request::GetObject { handle: 7 },
             Request::DestroyObject { handle: 7 },
+            Request::AesGcmEncrypt {
+                handle: 7,
+                nonce: vec![0; GCM_NONCE_LEN],
+                aad: vec![1],
+                plaintext: vec![2; 40],
+            },
+            Request::AesGcmDecrypt {
+                handle: 7,
+                nonce: vec![0; GCM_NONCE_LEN],
+                aad: vec![],
+                ciphertext: vec![3; 56],
+            },
         ];
         for request in requests {
             assert_eq!(decode::<Request>(&encode(&request).unwrap()), Ok(request));
@@ -293,6 +337,7 @@ mod tests {
             }),
             Response::Ok,
             Response::ObjectHandles(vec![1, 2, 300]),
+            Response::Data(vec![9; 20]),
             Response::Object(ObjectInfo {
                 handle: 300,
                 kind: KeyKind::Aes256,

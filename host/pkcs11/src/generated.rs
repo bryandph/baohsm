@@ -36,32 +36,12 @@ pub unsafe extern "C" fn C_SetAttributeValue(_arg1: CK_SESSION_HANDLE, _arg2: CK
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_EncryptInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_Encrypt(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_EncryptUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_EncryptFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_DecryptInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_Decrypt(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -247,12 +227,12 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_FindObjectsInit: Some(crate::C_FindObjectsInit),
     C_FindObjects: Some(crate::C_FindObjects),
     C_FindObjectsFinal: Some(crate::C_FindObjectsFinal),
-    C_EncryptInit: Some(C_EncryptInit),
-    C_Encrypt: Some(C_Encrypt),
+    C_EncryptInit: Some(crate::C_EncryptInit),
+    C_Encrypt: Some(crate::C_Encrypt),
     C_EncryptUpdate: Some(C_EncryptUpdate),
     C_EncryptFinal: Some(C_EncryptFinal),
-    C_DecryptInit: Some(C_DecryptInit),
-    C_Decrypt: Some(C_Decrypt),
+    C_DecryptInit: Some(crate::C_DecryptInit),
+    C_Decrypt: Some(crate::C_Decrypt),
     C_DecryptUpdate: Some(C_DecryptUpdate),
     C_DecryptFinal: Some(C_DecryptFinal),
     C_DigestInit: Some(C_DigestInit),

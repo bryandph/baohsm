@@ -49,6 +49,10 @@ IMPLEMENTED = [
     "C_FindObjectsInit",
     "C_FindObjects",
     "C_FindObjectsFinal",
+    "C_EncryptInit",
+    "C_Encrypt",
+    "C_DecryptInit",
+    "C_Decrypt",
 ]
 
 
