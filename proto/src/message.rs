@@ -122,6 +122,18 @@ pub enum Request {
         context: Vec<u8>,
         message: Vec<u8>,
     },
+    /// Start signing a message too long for one request. The device keeps
+    /// one such operation at a time; starting another drops the first.
+    MlDsaSignInit {
+        handle: u32,
+        context: Vec<u8>,
+    },
+    /// The next part of the message, at most [`MAX_CRYPT_LEN`] bytes.
+    MlDsaSignUpdate {
+        data: Vec<u8>,
+    },
+    /// Sign what was sent. The answer is the signature.
+    MlDsaSignFinal,
 }
 
 /// What kind of key an object is.
@@ -272,6 +284,8 @@ pub enum ErrorCode {
     KeyNotPermitted,
     /// The ciphertext or its tag is not what the key produced.
     DecryptFailed,
+    /// There is no operation in progress to continue or finish.
+    NoOperation,
 }
 
 /// A message could not be serialised or parsed.
@@ -352,6 +366,12 @@ mod tests {
                 context: vec![],
                 message: vec![6; 100],
             },
+            Request::MlDsaSignInit {
+                handle: 7,
+                context: vec![1],
+            },
+            Request::MlDsaSignUpdate { data: vec![6; 100] },
+            Request::MlDsaSignFinal,
             Request::AesGcmDecrypt {
                 handle: 7,
                 nonce: vec![0; GCM_NONCE_LEN],

@@ -861,16 +861,24 @@ fn drives_the_emulated_token() {
         sign(second, CKM_ML_DSA, pq_public, b"m"),
         Err(CKR_KEY_TYPE_INCONSISTENT)
     );
-    assert_eq!(
-        sign(second, CKM_ML_DSA, pq_private, &[0; 12 * 1024 + 1]),
-        Err(CKR_DATA_LEN_RANGE)
-    );
-    // A message too large to send at all is refused the same way, and the
-    // sessions and the login survive it.
-    assert_eq!(
-        sign(second, CKM_ML_DSA, pq_private, &[0; 20_000]),
-        Err(CKR_DATA_LEN_RANGE)
-    );
+    // A message too long for one request to the device is sent in parts.
+    {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+        let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(pq_key.as_slice()).unwrap();
+        let verifying = VerifyingKey::<MlDsa65>::decode(&encoded);
+        for len in [12 * 1024, 12 * 1024 + 1, 24 * 1024, 100_000] {
+            let message: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+            let signature = sign(second, CKM_ML_DSA, pq_private, &message).unwrap();
+            let encoded = EncodedSignature::<MlDsa65>::try_from(signature.as_slice()).unwrap();
+            let signature = Signature::<MlDsa65>::decode(&encoded).unwrap();
+            assert!(
+                verifying.verify_with_context(&message, b"", &signature),
+                "{len} bytes"
+            );
+        }
+    }
+    // A request too large to send at all is refused, and the sessions and
+    // the login survive it.
     assert_eq!(
         sign(second, CKM_ECDSA, private, &[0; 20_000]),
         Err(CKR_DATA_LEN_RANGE)

@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 use baohsm_proto::frame;
 use baohsm_proto::message::{
-    self, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN,
+    self, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN,
     MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
     Version,
 };
@@ -54,6 +54,12 @@ pub const FIRMWARE_VERSION: Version = Version {
     patch: parse_u8(env!("CARGO_PKG_VERSION_PATCH")),
 };
 
+/// A message being signed in parts.
+struct Signing {
+    handle: u32,
+    message: crypto::MlDsaMessage,
+}
+
 /// The HSM state machine.
 pub struct Hsm<P, K> {
     platform: P,
@@ -68,6 +74,8 @@ pub struct Hsm<P, K> {
     objects: Result<ObjectStore, ErrorCode>,
     /// Who is logged in. Lives only as long as the link to the host.
     login: Option<Role>,
+    /// A message being signed in parts. Ends with the login.
+    signing: Option<Signing>,
 }
 
 impl<P: Platform, K: KeyStore> Hsm<P, K> {
@@ -87,12 +95,14 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             sequence,
             objects,
             login: None,
+            signing: None,
         }
     }
 
     /// The link to the host closed. Whoever was logged in no longer is.
     pub fn link_closed(&mut self) {
         self.login = None;
+        self.signing = None;
     }
 
     /// Handles one request.
@@ -159,7 +169,26 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 handle,
                 context,
                 message,
-            } => self.ml_dsa_sign(handle, &context, &message),
+            } => self.ml_dsa_start(handle, &context).and_then(|mut signing| {
+                if message.len() > MAX_CRYPT_LEN {
+                    return Err(ErrorCode::InvalidArgument);
+                }
+                signing.message.update(&message);
+                self.ml_dsa_finish(signing)
+            }),
+            Request::MlDsaSignInit { handle, context } => {
+                // Whatever was in progress is dropped, even if this fails.
+                self.signing = None;
+                self.ml_dsa_start(handle, &context).map(|signing| {
+                    self.signing = Some(signing);
+                    Response::Ok
+                })
+            }
+            Request::MlDsaSignUpdate { data } => self.ml_dsa_update(&data),
+            Request::MlDsaSignFinal => self
+                .require_user()
+                .and_then(|()| self.signing.take().ok_or(ErrorCode::NoOperation))
+                .and_then(|signing| self.ml_dsa_finish(signing)),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -277,6 +306,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             last_handle: 0,
         };
         self.login = None;
+        self.signing = None;
         self.persist()?;
         Ok(Response::Ok)
     }
@@ -313,6 +343,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     }
 
     fn log_out(&mut self) -> Result<Response, ErrorCode> {
+        self.signing = None;
         self.login
             .take()
             .map(|_| Response::Ok)
@@ -406,14 +437,35 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         Ok(Response::Object(self.objects()?.get(handle)?.clone()))
     }
 
-    fn ml_dsa_sign(
-        &mut self,
-        handle: u32,
-        context: &[u8],
-        message: &[u8],
-    ) -> Result<Response, ErrorCode> {
-        let (kind, seed) = self.key(
+    /// Checks that the key may sign and starts a message for it.
+    fn ml_dsa_start(&mut self, handle: u32, context: &[u8]) -> Result<Signing, ErrorCode> {
+        self.key(
             handle,
+            |kind| kind.family() == KeyFamily::MlDsa,
+            |usage| usage.sign,
+        )?;
+        let public = &self.objects()?.get(handle)?.public;
+        Ok(Signing {
+            handle,
+            message: crypto::MlDsaMessage::new(public, context)?,
+        })
+    }
+
+    fn ml_dsa_update(&mut self, data: &[u8]) -> Result<Response, ErrorCode> {
+        self.require_user()?;
+        let signing = self.signing.as_mut().ok_or(ErrorCode::NoOperation)?;
+        if data.len() > MAX_CRYPT_LEN {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        signing.message.update(data);
+        Ok(Response::Ok)
+    }
+
+    /// Signs a complete message. The key is fetched and checked again here,
+    /// so one destroyed since the start is not used.
+    fn ml_dsa_finish(&mut self, signing: Signing) -> Result<Response, ErrorCode> {
+        let (kind, seed) = self.key(
+            signing.handle,
             |kind| kind.family() == KeyFamily::MlDsa,
             |usage| usage.sign,
         )?;
@@ -424,7 +476,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.platform
             .fill_random(&mut randomness[..])
             .map_err(|_| ErrorCode::Device)?;
-        crypto::ml_dsa_sign(kind, &seed, context, message, &randomness).map(Response::Data)
+        crypto::ml_dsa_sign(kind, &seed, &signing.message.finish(), &randomness).map(Response::Data)
     }
 
     /// Fetches a key for one operation, if the user is logged in, the key is
@@ -1321,6 +1373,109 @@ mod tests {
             sign(&mut hsm, key.handle, b"m"),
             error(ErrorCode::NotLoggedIn)
         );
+    }
+
+    #[test]
+    fn ml_dsa_signs_a_message_sent_in_parts() {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa44, Signature, VerifyingKey};
+        let mut hsm = unlocked();
+        let key = object(generate(&mut hsm, KeyKind::MlDsa44, "pq"));
+        let other = object(generate(&mut hsm, KeyKind::MlDsa44, "other"));
+        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let verify = |key: &ObjectInfo, signature: &Response, message: &[u8], context: &[u8]| {
+            let Response::Data(signature) = signature else {
+                panic!("expected a signature, got {signature:?}");
+            };
+            let public = EncodedVerifyingKey::<MlDsa44>::try_from(key.public.as_slice()).unwrap();
+            let encoded = EncodedSignature::<MlDsa44>::try_from(signature.as_slice()).unwrap();
+            let signature = Signature::<MlDsa44>::decode(&encoded).unwrap();
+            VerifyingKey::<MlDsa44>::decode(&public)
+                .verify_with_context(message, context, &signature)
+        };
+        let init = |hsm: &mut TestHsm, handle, context: &[u8]| {
+            hsm.handle(Request::MlDsaSignInit {
+                handle,
+                context: context.to_vec(),
+            })
+        };
+        let update = |hsm: &mut TestHsm, data: &[u8]| {
+            hsm.handle(Request::MlDsaSignUpdate {
+                data: data.to_vec(),
+            })
+        };
+        let none = error(ErrorCode::NoOperation);
+
+        // A message well past what one request can carry.
+        let message: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(init(&mut hsm, key.handle, b"ctx"), Response::Ok);
+        for part in message.chunks(MAX_CRYPT_LEN) {
+            assert_eq!(update(&mut hsm, part), Response::Ok);
+        }
+        // Other requests in between leave the operation alone.
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 2, 3])
+        );
+        let signature = hsm.handle(Request::MlDsaSignFinal);
+        assert!(verify(&key, &signature, &message, b"ctx"));
+        assert!(!verify(&key, &signature, &message[1..], b"ctx"));
+        // Finishing ends the operation.
+        assert_eq!(hsm.handle(Request::MlDsaSignFinal), none);
+        assert_eq!(update(&mut hsm, b"x"), none);
+
+        // An empty message, and a part that is too long.
+        assert_eq!(init(&mut hsm, key.handle, b""), Response::Ok);
+        assert_eq!(
+            update(&mut hsm, &vec![0; MAX_CRYPT_LEN + 1]),
+            error(ErrorCode::InvalidArgument)
+        );
+        let signature = hsm.handle(Request::MlDsaSignFinal);
+        assert!(verify(&key, &signature, b"", b""));
+
+        // Starting again drops what was in progress, whether or not the new
+        // start succeeds.
+        assert_eq!(init(&mut hsm, key.handle, b""), Response::Ok);
+        assert_eq!(update(&mut hsm, b"dropped"), Response::Ok);
+        assert_eq!(init(&mut hsm, other.handle, b""), Response::Ok);
+        assert_eq!(update(&mut hsm, b"kept"), Response::Ok);
+        let signature = hsm.handle(Request::MlDsaSignFinal);
+        assert!(verify(&other, &signature, b"kept", b""));
+        assert_eq!(init(&mut hsm, key.handle, b""), Response::Ok);
+        assert_eq!(init(&mut hsm, ec, b""), error(ErrorCode::KeyTypeMismatch));
+        assert_eq!(hsm.handle(Request::MlDsaSignFinal), none);
+        assert_eq!(
+            init(&mut hsm, key.handle, &[0; 256]),
+            error(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(init(&mut hsm, 99, b""), error(ErrorCode::ObjectNotFound));
+
+        // A key destroyed part-way is not used.
+        assert_eq!(init(&mut hsm, other.handle, b""), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::DestroyObject {
+                handle: other.handle
+            }),
+            Response::Ok
+        );
+        assert_eq!(
+            hsm.handle(Request::MlDsaSignFinal),
+            error(ErrorCode::ObjectNotFound)
+        );
+
+        // The operation ends with the login.
+        assert_eq!(init(&mut hsm, key.handle, b""), Response::Ok);
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(update(&mut hsm, b"x"), error(ErrorCode::NotLoggedIn));
+        assert_eq!(
+            init(&mut hsm, key.handle, b""),
+            error(ErrorCode::NotLoggedIn)
+        );
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(hsm.handle(Request::MlDsaSignFinal), none);
+        assert_eq!(init(&mut hsm, key.handle, b""), Response::Ok);
+        hsm.link_closed();
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(update(&mut hsm, b"x"), none);
     }
 
     #[test]

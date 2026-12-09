@@ -135,7 +135,7 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 
 `proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
 `InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject`,
-`DestroyObject`, `AesGcmEncrypt`, `AesGcmDecrypt`, `EcdsaSign` and `MlDsaSign`. The frame header and limits are as described
+`DestroyObject`, `AesGcmEncrypt`, `AesGcmDecrypt`, `EcdsaSign`, `MlDsaSign`, `MlDsaSignInit`, `MlDsaSignUpdate` and `MlDsaSignFinal`. The frame header and limits are as described
 above; the COBS layer is our own, about 60 lines.
 
 `device/core` keeps the token label, the two PINs and their failure counts. The rules:
@@ -197,8 +197,17 @@ ML-DSA (FIPS 204):
   The full private key is expanded from the seed for each signature and the public key
   is derived from it when the device starts.
 - The device signs the message itself, not a digest, so the whole message crosses the
-  link. It is limited to 12 KiB, the same as AES-GCM data. This is the pure form of
-  ML-DSA. The pre-hashed form (`CKM_HASH_ML_DSA`), which would lift the limit, is not
+  link. This is the pure form of ML-DSA; the pre-hashed form (`CKM_HASH_ML_DSA`) is not
+  implemented.
+- A message of up to 12 KiB goes in one `MlDsaSign` request. A longer one is sent in
+  parts: `MlDsaSignInit` with the key and context, any number of `MlDsaSignUpdate`
+  requests of up to 12 KiB each, then `MlDsaSignFinal`, which returns the signature. The
+  device keeps only a running hash, so the length is not limited.
+- The device holds one such operation at a time. Starting another drops the first, and
+  it ends with the login. The key is checked when the operation starts and fetched and
+  checked again when it finishes. Other requests in between do not disturb it.
+- The module uses the parts only inside a single `C_Sign` call, while it holds its lock,
+  so two sessions cannot interleave. `C_SignUpdate` and `C_SignFinal` are still not
   implemented.
 - Every signature mixes in 32 fresh bytes from the device's random number generator.
   Deterministic signing is not offered, and a caller that requires it
@@ -298,8 +307,9 @@ bao write pki/root/generate/kms external_key_ref=baohsm:pq-root common_name=...
   leaf under it. OpenSSL 3.6 verifies all of them. A mount without a grant is refused.
 - Transit: a key of type `external-key` on an ML-DSA-44 token key signs, and OpenBao
   verifies the signature in software and rejects a changed message.
-- A message over 12 KiB fails with `CKR_DATA_LEN_RANGE`. That limits what Transit can
-  sign, and would stop a certificate or CRL whose to-be-signed part grew past it.
+- At first a message over 12 KiB failed with `CKR_DATA_LEN_RANGE`, which limited what
+  Transit could sign and would have stopped a large CRL. Long messages are now sent to
+  the device in parts, and Transit signs and verifies a 200 kB message.
 - If the link to the token drops, the plugin does not log in again. Every use of a key
   then fails with "no objects found" until the config is written again or OpenBao is
   restarted. On the chip, unplugging the board would do this.

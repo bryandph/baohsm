@@ -122,6 +122,9 @@ fn device_error(code: ErrorCode) -> CK_RV {
         ErrorCode::KeyTypeMismatch => CKR_KEY_TYPE_INCONSISTENT,
         ErrorCode::KeyNotPermitted => CKR_KEY_FUNCTION_NOT_PERMITTED,
         ErrorCode::DecryptFailed => CKR_ENCRYPTED_DATA_INVALID,
+        // The module only continues operations it started in the same call,
+        // so the device losing one means something went wrong there.
+        ErrorCode::NoOperation => CKR_DEVICE_ERROR,
     }
 }
 
@@ -1538,18 +1541,32 @@ pub unsafe extern "C" fn C_Sign(
                 },
             },
             // ML-DSA signs the message itself, so all of it goes to the
-            // device.
-            Scheme::MlDsa(context) => Request::MlDsaSign {
+            // device. One that fits goes in a single request.
+            Scheme::MlDsa(context) if data.len() <= MAX_CRYPT_LEN => Request::MlDsaSign {
                 handle: key,
                 context,
                 message: data.to_vec(),
             },
+            // A longer one is sent in parts, which the device hashes as they
+            // arrive. The module lock is held throughout, so no other
+            // session's request can come between the parts.
+            Scheme::MlDsa(context) => {
+                module.expect_ok(&Request::MlDsaSignInit {
+                    handle: key,
+                    context,
+                })?;
+                for part in data.chunks(MAX_CRYPT_LEN) {
+                    module.expect_ok(&Request::MlDsaSignUpdate {
+                        data: part.to_vec(),
+                    })?;
+                }
+                Request::MlDsaSignFinal
+            }
         };
         let result = match module.call(&request) {
             Ok(Response::Data(result)) if result.len() == needed => result,
             Ok(_) => return Err(CKR_DEVICE_ERROR),
-            // The device refuses digests of a length no hash produces, and
-            // messages longer than one request carries.
+            // The device refuses digests of a length no hash produces.
             Err(CKR_ARGUMENTS_BAD) => return Err(CKR_DATA_LEN_RANGE),
             Err(code) => return Err(code),
         };
