@@ -238,7 +238,38 @@ refusal was about. Destroying a pair goes through its private key.
 `C_DecryptInit`, `C_Decrypt`, `C_SignInit` and `C_Sign`. The multi-part functions
 (`C_EncryptUpdate`, `C_SignUpdate` and the rest) are not implemented. It keeps the session
 table and holds the link to the device open while any session exists. It reaches the
-emulator over a Unix socket; the serial transport is not written.
+device over a serial port or, for the emulator, a Unix socket.
+
+The serial link:
+
+- `BAOHSM_DEVICE` names the serial device. Without it the module uses the emulator's
+  socket. A config file is not written yet.
+- The module opens the port without waiting for a carrier, sets it to raw mode, and
+  takes an exclusive `flock` on it, waiting up to ten seconds. Two programs can
+  therefore use the token in turn, but not at once: one that stays logged in, as OpenBao
+  does, keeps every other program out. The lock is advisory. It stops other users of
+  this module, not a program that opens the port and ignores the lock.
+- A serial port does not tell the device when the host closes it. So the host says so
+  with a `Reset` request, which ends any login and any operation in progress and needs
+  no login itself. The module sends it when it opens the port and when it lets go of
+  it. Before the first one it sends a zero byte, to close off any partial frame, and it
+  discards whatever arrives before the answer.
+- A program that dies without sending `Reset` leaves the device logged in. The next user
+  of this module resets it, but until then anything that can open the port and speak the
+  protocol has the dead program's login. Over the socket this cannot happen, because the
+  emulator sees the connection close. The chip needs its own answer: noticing that the
+  host has gone (USB suspend, or the DTR line if `usb-bao1x` exposes it), an idle
+  timeout, or both. This is not designed.
+- On a serial port the device drops a frame that does not parse and reads the next. The
+  host gets no answer to a damaged request and gives up after ten seconds, which ends
+  its sessions. Nothing is retried.
+- The emulator stands in for the port with a pseudo-terminal (`baohsm-emu --pty`). It
+  cannot see the host close the port either, so it behaves as the chip will. Baud rate
+  and the other line settings mean nothing on USB serial and are left alone.
+- Tested with the module's own test and with `pkcs11-tool` over the pseudo-terminal:
+  token and PIN setup, key generation, ECDSA, AES-GCM, an ML-DSA-87 signature over a
+  50 kB message, and two `pkcs11-tool` processes started together. No real serial device
+  has been used.
 
 ## Tested against
 
@@ -326,7 +357,9 @@ root-ca --kms ... --key ...` (step CLI 0.30.6) issued a self-signed root signed 
 and the key `pkcs11:id=7001;object=root-ca`. A running `step-ca` has not been tried.
 
 Signatures made through `pkcs11-tool` with `ECDSA` and `ECDSA-SHA384` also verify with
-OpenSSL against the exported public key.
+OpenSSL against the exported public key. `pkcs11-tool` switches to the multi-part
+functions for input over 1,024 bytes, so signing or encrypting a larger file with it
+fails with `CKR_FUNCTION_NOT_SUPPORTED`.
 
 ML-DSA keys were made and used through the module by a short script calling the PKCS#11
 functions directly, for all three parameter sets, with and without a context string.

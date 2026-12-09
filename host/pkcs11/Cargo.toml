@@ -14,12 +14,14 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 baohsm-proto = { workspace = true, features = ["std"] }
 cryptoki-sys.workspace = true
+libc.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
 baohsm-core = { workspace = true, features = ["emulation"] }
 baohsm-emu.workspace = true
 p384.workspace = true
+libc.workspace = true
 ml-dsa.workspace = true
 
 [lints]

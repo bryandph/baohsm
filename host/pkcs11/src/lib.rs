@@ -18,7 +18,6 @@ mod objects;
 mod transport;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::ptr;
 use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -28,7 +27,6 @@ use baohsm_proto::message::{
     MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_ML_DSA_CONTEXT_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN,
     MAX_RANDOM, MIN_PIN_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
 };
-use baohsm_proto::stdio::default_socket_path;
 use cryptoki_sys::*;
 
 /// The one slot this module exposes.
@@ -79,8 +77,8 @@ struct Crypt {
 }
 
 struct Module {
-    /// Where the device is reached. Only the emulator's Unix socket so far.
-    socket: PathBuf,
+    /// Where the device is reached.
+    target: transport::Target,
     /// Open while any session exists.
     link: Option<transport::Link>,
     sessions: BTreeMap<CK_SESSION_HANDLE, Session>,
@@ -160,7 +158,7 @@ impl Module {
         let body = transport::encode(request).ok_or(CKR_DATA_LEN_RANGE)?;
         let link = match self.link.take() {
             Some(link) => link,
-            None => match transport::connect(&self.socket) {
+            None => match transport::connect(&self.target) {
                 Ok(link) => link,
                 Err(_) => return Err(self.link_lost()),
             },
@@ -311,7 +309,7 @@ pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> C
         return CKR_CRYPTOKI_ALREADY_INITIALIZED;
     }
     *guard = Some(Module {
-        socket: default_socket_path(),
+        target: transport::Target::from_env(),
         link: None,
         sessions: BTreeMap::new(),
         next_handle: 1,

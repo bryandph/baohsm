@@ -1,6 +1,6 @@
 [package]
 name = "baohsm-emu"
-description = "The baohsm device logic on a Unix socket, for development and tests"
+description = "The baohsm device logic on a Unix socket or a pseudo-terminal, for development and tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 baohsm-core = { workspace = true, features = ["emulation"] }
 baohsm-proto = { workspace = true, features = ["std"] }
+libc.workspace = true
 
 [lints]
 workspace = true

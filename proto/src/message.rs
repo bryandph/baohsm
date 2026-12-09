@@ -134,6 +134,11 @@ pub enum Request {
     },
     /// Sign what was sent. The answer is the signature.
     MlDsaSignFinal,
+    /// Start afresh: end any login and any operation in progress, as
+    /// closing the link would. A serial port does not tell the device when
+    /// the host closes it, so the host says so, when it opens the port and
+    /// when it is done. Needs no login.
+    Reset,
 }
 
 /// What kind of key an object is.
@@ -372,6 +377,7 @@ mod tests {
             },
             Request::MlDsaSignUpdate { data: vec![6; 100] },
             Request::MlDsaSignFinal,
+            Request::Reset,
             Request::AesGcmDecrypt {
                 handle: 7,
                 nonce: vec![0; GCM_NONCE_LEN],

@@ -1,7 +1,9 @@
-//! The baohsm device logic served on a Unix socket.
+//! The baohsm device logic served on a Unix socket or a pseudo-terminal.
 //!
 //! This is a development tool. It keeps nothing secret and reports itself as
 //! a developer device.
+
+pub mod pty;
 
 use std::fs::File;
 use std::io::{self, BufReader, Read};

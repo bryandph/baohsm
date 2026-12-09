@@ -108,6 +108,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     /// Handles one request.
     pub fn handle(&mut self, request: Request) -> Response {
         let result = match request {
+            Request::Reset => {
+                self.link_closed();
+                Ok(Response::Ok)
+            }
             Request::Hello => Ok(Response::Hello(HelloInfo {
                 protocol: frame::VERSION,
                 firmware: FIRMWARE_VERSION,
@@ -1476,6 +1480,34 @@ mod tests {
         hsm.link_closed();
         assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
         assert_eq!(update(&mut hsm, b"x"), none);
+    }
+
+    #[test]
+    fn reset_ends_the_login_and_any_operation() {
+        let mut hsm = unlocked();
+        let key = object(generate(&mut hsm, KeyKind::MlDsa44, "pq")).handle;
+        let init = Request::MlDsaSignInit {
+            handle: key,
+            context: vec![],
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        assert_eq!(hsm.handle(Request::Reset), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            error(ErrorCode::NotLoggedIn)
+        );
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::MlDsaSignFinal),
+            error(ErrorCode::NoOperation)
+        );
+        // The key is still there, and a reset needs no login.
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![key])
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(hsm.handle(Request::Reset), Response::Ok);
     }
 
     #[test]

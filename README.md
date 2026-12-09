@@ -9,7 +9,9 @@ AES-256, EC P-256/P-384 and ML-DSA-44/65/87 keys generated, listed and destroyed
 keys encrypt and decrypt with AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign
 with ML-DSA. OpenBao auto-unseals through it and runs a certificate authority on its
 ML-DSA keys, and the Smallstep tools can create a key and sign a root certificate with
-it, all against the emulator. There is no firmware for the chip yet. Nothing is audited.
+it, all against the emulator. The module can reach the device over a serial port, so
+far tested only against the emulator on a pseudo-terminal. There is no firmware for the
+chip yet. Nothing is audited.
 
 ## Goal
 
@@ -21,7 +23,8 @@ post-quantum signatures as that software gains support.
 
 - `proto/`: the framed wire protocol shared by both sides.
 - `device/core`: the HSM logic, independent of the platform it runs on.
-- `device/emu`: that logic on a Unix socket, for development and tests.
+- `device/emu`: that logic on a Unix socket or a pseudo-terminal, for development and
+  tests.
 - `host/pkcs11`: a Rust PKCS#11 module that translates Cryptoki calls into the
   protocol. An ssh-agent may follow, on the same protocol.
 - A Xous application for the Dabao will wrap `device/core`, keep keys in the
@@ -45,6 +48,16 @@ pkcs11-tool --module $M --login --pin 123456 --keypairgen --key-type EC:secp384r
   --usage-sign --label ca
 pkcs11-tool --module $M --login --pin 123456 --list-objects
 ```
+
+The module finds the device through the environment. `BAOHSM_DEVICE` names a serial
+device. Without it the module uses the emulator's socket, at `BAOHSM_SOCKET` or its
+default path. To run the emulator as a serial device instead of a socket:
+
+```sh
+cargo run -p baohsm-emu -- --pty    # prints a path such as /dev/ttys014
+export BAOHSM_DEVICE=/dev/ttys014
+```
+
 
 `docs/plan.md` has the plan and what we learned about the chip.
 `docs/protocol-draft.md` describes the protocol and the host module.
