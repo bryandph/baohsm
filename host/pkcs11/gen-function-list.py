@@ -31,6 +31,16 @@ IMPLEMENTED = [
     "C_GetSlotInfo",
     "C_GetTokenInfo",
     "C_GetMechanismList",
+    "C_InitToken",
+    "C_InitPIN",
+    "C_SetPIN",
+    "C_OpenSession",
+    "C_CloseSession",
+    "C_CloseAllSessions",
+    "C_GetSessionInfo",
+    "C_Login",
+    "C_Logout",
+    "C_GenerateRandom",
 ]
 
 

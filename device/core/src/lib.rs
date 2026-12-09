@@ -1,25 +1,35 @@
 //! Device-side HSM logic.
 //!
 //! This crate knows nothing about Xous, USB or files. Everything it needs
-//! from its surroundings comes through [`Platform`] and, once keys exist,
-//! [`KeyStore`]. The same code runs in the workstation emulator, in Xous
-//! hosted mode and on the chip.
+//! from its surroundings comes through [`Platform`] and [`KeyStore`]. The
+//! same code runs in the workstation emulator, in Xous hosted mode and on the
+//! chip.
 
 #![no_std]
 
 extern crate alloc;
 
 mod platform;
+mod store;
+mod token;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use baohsm_proto::frame;
 use baohsm_proto::message::{
-    self, ErrorCode, HelloInfo, MAX_RANDOM, Request, Response, StatusInfo, Version,
+    self, ErrorCode, HelloInfo, MAX_LABEL_LEN, MAX_RANDOM, Request, Response, Role, StatusInfo,
+    Version,
 };
 
+#[cfg(any(test, feature = "emulation"))]
+pub use platform::MemoryKeyStore;
 pub use platform::{KeyStore, Platform, PlatformError};
+pub use store::SLOTS_USED;
+pub use token::{SO_MAX_TRIES, USER_MAX_TRIES};
+
+use token::{PinRecord, SALT_LEN, TokenState, check_pin_length, max_tries};
 
 const fn parse_u8(text: &str) -> u8 {
     let bytes = text.as_bytes();
@@ -40,41 +50,61 @@ pub const FIRMWARE_VERSION: Version = Version {
 };
 
 /// The HSM state machine.
-pub struct Hsm<P> {
+pub struct Hsm<P, K> {
     platform: P,
+    keystore: K,
+    /// The persistent state, or why it could not be read. A token whose
+    /// storage is unreadable refuses everything that touches that state; it
+    /// does not fall back to looking uninitialised.
+    state: Result<TokenState, ErrorCode>,
+    /// Number of the record last written.
+    sequence: u32,
+    /// Who is logged in. Lives only as long as the link to the host.
+    login: Option<Role>,
 }
 
-impl<P: Platform> Hsm<P> {
-    pub fn new(platform: P) -> Self {
-        Self { platform }
+impl<P: Platform, K: KeyStore> Hsm<P, K> {
+    /// Loads the token state from the key store.
+    pub fn new(platform: P, mut keystore: K) -> Self {
+        let (state, sequence) = match store::load(&mut keystore) {
+            Ok(None) => (Ok(TokenState::default()), 0),
+            Ok(Some(loaded)) => (TokenState::decode(&loaded.data), loaded.sequence),
+            Err(store::StoreError::Corrupt) => (Err(ErrorCode::StorageCorrupt), 0),
+            Err(_) => (Err(ErrorCode::Device), 0),
+        };
+        Self {
+            platform,
+            keystore,
+            state,
+            sequence,
+            login: None,
+        }
+    }
+
+    /// The link to the host closed. Whoever was logged in no longer is.
+    pub fn link_closed(&mut self) {
+        self.login = None;
     }
 
     /// Handles one request.
     pub fn handle(&mut self, request: Request) -> Response {
-        match request {
-            Request::Hello => Response::Hello(HelloInfo {
+        let result = match request {
+            Request::Hello => Ok(Response::Hello(HelloInfo {
                 protocol: frame::VERSION,
                 firmware: FIRMWARE_VERSION,
                 model: self.platform.model().into(),
                 serial: self.platform.serial(),
                 developer: self.platform.is_developer(),
-            }),
-            Request::Status => Response::Status(StatusInfo {
-                initialized: false,
-                logged_in: false,
-                objects: 0,
-            }),
-            Request::GetRandom { len } => {
-                if len > MAX_RANDOM {
-                    return Response::Error(ErrorCode::InvalidArgument);
-                }
-                let mut bytes = vec![0u8; usize::from(len)];
-                match self.platform.fill_random(&mut bytes) {
-                    Ok(()) => Response::Random(bytes),
-                    Err(PlatformError) => Response::Error(ErrorCode::Device),
-                }
-            }
-        }
+            })),
+            Request::Status => self.status().map(Response::Status),
+            Request::GetRandom { len } => self.random(len).map(Response::Random),
+            Request::InitToken { so_pin, label } => self.init_token(&so_pin, label),
+            Request::InitPin { pin } => self.init_pin(&pin),
+            Request::SetPin { old, new } => self.set_pin(&old, &new),
+            Request::Login { role, pin } => self.log_in(role, &pin),
+            Request::Logout => self.log_out(),
+        };
+        result.unwrap_or_else(Response::Error)
     }
 
     /// Handles one serialised request and returns the serialised response.
@@ -87,15 +117,152 @@ impl<P: Platform> Hsm<P> {
         // empty body is undecodable, so the host reports a device error.
         message::encode(&response).unwrap_or_default()
     }
+
+    fn state(&self) -> Result<&TokenState, ErrorCode> {
+        self.state.as_ref().map_err(|&code| code)
+    }
+
+    fn state_mut(&mut self) -> Result<&mut TokenState, ErrorCode> {
+        self.state.as_mut().map_err(|&mut code| code)
+    }
+
+    /// Writes the state to storage. Nothing that depends on the new state may
+    /// happen before this returns `Ok`.
+    fn persist(&mut self) -> Result<(), ErrorCode> {
+        let data = self.state()?.encode()?;
+        let sequence = self.sequence.checked_add(1).ok_or(ErrorCode::Device)?;
+        store::save(&mut self.keystore, sequence, &data).map_err(|_| ErrorCode::Device)?;
+        self.sequence = sequence;
+        Ok(())
+    }
+
+    fn status(&self) -> Result<StatusInfo, ErrorCode> {
+        let state = self.state()?;
+        Ok(StatusInfo {
+            initialized: state.so.is_some(),
+            label: state.label.clone(),
+            user_pin_set: state.user.is_some(),
+            login: self.login,
+            user_tries_left: state.tries_left(Role::User),
+            so_tries_left: state.tries_left(Role::SecurityOfficer),
+            objects: 0,
+        })
+    }
+
+    fn random(&mut self, len: u16) -> Result<Vec<u8>, ErrorCode> {
+        if len > MAX_RANDOM {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let mut bytes = vec![0u8; usize::from(len)];
+        self.platform
+            .fill_random(&mut bytes)
+            .map_err(|_| ErrorCode::Device)?;
+        Ok(bytes)
+    }
+
+    /// Checks a PIN, counting the attempt.
+    ///
+    /// The failure count is raised and written to storage before the PIN is
+    /// compared, and lowered again only after a match. Cutting power at any
+    /// point cannot buy a free guess.
+    fn verify_pin(&mut self, role: Role, pin: &[u8]) -> Result<(), ErrorCode> {
+        let unset = match role {
+            Role::User => ErrorCode::UserPinNotSet,
+            Role::SecurityOfficer => ErrorCode::TokenNotInitialized,
+        };
+        let record = self.state_mut()?.pin_mut(role).ok_or(unset)?;
+        if record.failures >= max_tries(role) {
+            return Err(ErrorCode::PinLocked);
+        }
+        // A PIN of a length that could never have been set is not a guess.
+        check_pin_length(pin)?;
+        record.failures += 1;
+        self.persist()?;
+
+        let record = self.state_mut()?.pin_mut(role).ok_or(ErrorCode::Device)?;
+        if !record.matches(role, pin) {
+            return Err(ErrorCode::PinIncorrect);
+        }
+        record.failures = 0;
+        self.persist()
+    }
+
+    fn new_pin(&mut self, role: Role, pin: &[u8]) -> Result<PinRecord, ErrorCode> {
+        check_pin_length(pin)?;
+        let mut salt = [0u8; SALT_LEN];
+        self.platform
+            .fill_random(&mut salt)
+            .map_err(|_| ErrorCode::Device)?;
+        Ok(PinRecord::new(role, pin, salt))
+    }
+
+    fn init_token(&mut self, so_pin: &[u8], label: String) -> Result<Response, ErrorCode> {
+        if label.len() > MAX_LABEL_LEN {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let so = if self.state()?.so.is_some() {
+            // Re-initialising keeps the security officer PIN and needs it.
+            self.verify_pin(Role::SecurityOfficer, so_pin)?;
+            self.state()?.so.clone()
+        } else {
+            Some(self.new_pin(Role::SecurityOfficer, so_pin)?)
+        };
+        *self.state_mut()? = TokenState {
+            label,
+            so,
+            user: None,
+        };
+        self.login = None;
+        self.persist()?;
+        Ok(Response::Ok)
+    }
+
+    fn init_pin(&mut self, pin: &[u8]) -> Result<Response, ErrorCode> {
+        if self.login != Some(Role::SecurityOfficer) {
+            return Err(ErrorCode::NotLoggedIn);
+        }
+        let record = self.new_pin(Role::User, pin)?;
+        self.state_mut()?.user = Some(record);
+        self.persist()?;
+        Ok(Response::Ok)
+    }
+
+    fn set_pin(&mut self, old: &[u8], new: &[u8]) -> Result<Response, ErrorCode> {
+        let role = self.login.unwrap_or(Role::User);
+        check_pin_length(new)?;
+        self.verify_pin(role, old)?;
+        let record = self.new_pin(role, new)?;
+        *self.state_mut()?.pin_mut(role).ok_or(ErrorCode::Device)? = record;
+        self.persist()?;
+        Ok(Response::Ok)
+    }
+
+    fn log_in(&mut self, role: Role, pin: &[u8]) -> Result<Response, ErrorCode> {
+        match self.login {
+            Some(current) if current == role => return Err(ErrorCode::AlreadyLoggedIn),
+            Some(_) => return Err(ErrorCode::AnotherRoleLoggedIn),
+            None => {}
+        }
+        self.verify_pin(role, pin)?;
+        self.login = Some(role);
+        Ok(Response::Ok)
+    }
+
+    fn log_out(&mut self) -> Result<Response, ErrorCode> {
+        self.login
+            .take()
+            .map(|_| Response::Ok)
+            .ok_or(ErrorCode::NotLoggedIn)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::String;
 
     struct TestPlatform {
         rng_ok: bool,
+        next: u8,
     }
 
     impl Platform for TestPlatform {
@@ -112,13 +279,70 @@ mod tests {
             if !self.rng_ok {
                 return Err(PlatformError);
             }
-            buf.fill(0x5A);
+            for byte in buf {
+                self.next = self.next.wrapping_add(1);
+                *byte = self.next;
+            }
             Ok(())
         }
     }
 
-    fn hsm() -> Hsm<TestPlatform> {
-        Hsm::new(TestPlatform { rng_ok: true })
+    type TestHsm = Hsm<TestPlatform, MemoryKeyStore>;
+
+    const SO_PIN: &[u8] = b"so-secret";
+    const USER_PIN: &[u8] = b"123456";
+
+    fn platform() -> TestPlatform {
+        TestPlatform {
+            rng_ok: true,
+            next: 0,
+        }
+    }
+
+    fn hsm() -> TestHsm {
+        Hsm::new(platform(), MemoryKeyStore::new())
+    }
+
+    fn error(code: ErrorCode) -> Response {
+        Response::Error(code)
+    }
+
+    fn login(hsm: &mut TestHsm, role: Role, pin: &[u8]) -> Response {
+        hsm.handle(Request::Login {
+            role,
+            pin: pin.to_vec(),
+        })
+    }
+
+    fn status(hsm: &mut TestHsm) -> StatusInfo {
+        match hsm.handle(Request::Status) {
+            Response::Status(info) => info,
+            other => panic!("expected status, got {other:?}"),
+        }
+    }
+
+    /// A token with both PINs set and nobody logged in.
+    fn ready() -> TestHsm {
+        let mut hsm = hsm();
+        let init = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: "test token".into(),
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: USER_PIN.to_vec()
+            }),
+            Response::Ok
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        hsm
+    }
+
+    /// Restarts the device, keeping its storage.
+    fn power_cycle(hsm: TestHsm) -> TestHsm {
+        Hsm::new(platform(), hsm.keystore)
     }
 
     #[test]
@@ -146,20 +370,26 @@ mod tests {
 
     #[test]
     fn random_respects_the_limit() {
-        assert_eq!(
-            hsm().handle(Request::GetRandom { len: 4 }),
-            Response::Random(vec![0x5A; 4])
-        );
+        let Response::Random(bytes) = hsm().handle(Request::GetRandom { len: 4 }) else {
+            panic!("expected random bytes");
+        };
+        assert_eq!(bytes.len(), 4);
         assert_eq!(
             hsm().handle(Request::GetRandom {
                 len: MAX_RANDOM + 1
             }),
-            Response::Error(ErrorCode::InvalidArgument)
+            error(ErrorCode::InvalidArgument)
         );
-        let mut broken = Hsm::new(TestPlatform { rng_ok: false });
+        let mut broken = Hsm::new(
+            TestPlatform {
+                rng_ok: false,
+                next: 0,
+            },
+            MemoryKeyStore::new(),
+        );
         assert_eq!(
             broken.handle(Request::GetRandom { len: 4 }),
-            Response::Error(ErrorCode::Device)
+            error(ErrorCode::Device)
         );
     }
 
@@ -168,7 +398,303 @@ mod tests {
         let reply = hsm().handle_bytes(&[0xFF, 0xFF]);
         assert_eq!(
             message::decode::<Response>(&reply),
-            Ok(Response::Error(ErrorCode::Malformed))
+            Ok(error(ErrorCode::Malformed))
         );
+    }
+
+    #[test]
+    fn a_fresh_token_is_uninitialised() {
+        let mut hsm = hsm();
+        let info = status(&mut hsm);
+        assert!(!info.initialized && !info.user_pin_set);
+        assert_eq!(info.login, None);
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::UserPinNotSet)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, SO_PIN),
+            error(ErrorCode::TokenNotInitialized)
+        );
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: USER_PIN.to_vec()
+            }),
+            error(ErrorCode::NotLoggedIn)
+        );
+    }
+
+    #[test]
+    fn setup_then_login() {
+        let mut hsm = ready();
+        let info = status(&mut hsm);
+        assert!(info.initialized && info.user_pin_set);
+        assert_eq!(info.label, "test token");
+        assert_eq!(
+            (info.user_tries_left, info.so_tries_left),
+            (USER_MAX_TRIES, SO_MAX_TRIES)
+        );
+
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(status(&mut hsm).login, Some(Role::User));
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::AlreadyLoggedIn)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, SO_PIN),
+            error(ErrorCode::AnotherRoleLoggedIn)
+        );
+        // The user may not set the user PIN the way the security officer does.
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: USER_PIN.to_vec()
+            }),
+            error(ErrorCode::NotLoggedIn)
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(hsm.handle(Request::Logout), error(ErrorCode::NotLoggedIn));
+    }
+
+    #[test]
+    fn pins_are_role_specific() {
+        let mut hsm = ready();
+        assert_eq!(
+            login(&mut hsm, Role::User, SO_PIN),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, b"123456"),
+            error(ErrorCode::PinIncorrect)
+        );
+    }
+
+    #[test]
+    fn pin_length_is_enforced_without_spending_a_try() {
+        let mut hsm = ready();
+        assert_eq!(
+            login(&mut hsm, Role::User, b"12345"),
+            error(ErrorCode::PinLength)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::User, &[b'1'; 65]),
+            error(ErrorCode::PinLength)
+        );
+        assert_eq!(status(&mut hsm).user_tries_left, USER_MAX_TRIES);
+
+        let mut fresh = self::hsm();
+        let short = Request::InitToken {
+            so_pin: b"short".to_vec(),
+            label: String::new(),
+        };
+        assert_eq!(fresh.handle(short), error(ErrorCode::PinLength));
+        let long_label = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: "x".repeat(33),
+        };
+        assert_eq!(fresh.handle(long_label), error(ErrorCode::InvalidArgument));
+        assert!(!status(&mut fresh).initialized);
+    }
+
+    #[test]
+    fn wrong_pins_lock_the_user_and_the_officer_unlocks() {
+        let mut hsm = ready();
+        for left in (0..USER_MAX_TRIES).rev() {
+            assert_eq!(
+                login(&mut hsm, Role::User, b"wrong-pin"),
+                error(ErrorCode::PinIncorrect)
+            );
+            assert_eq!(status(&mut hsm).user_tries_left, left);
+        }
+        // Locked: even the right PIN is refused.
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinLocked)
+        );
+
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: b"new-user-pin".to_vec()
+            }),
+            Response::Ok
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(login(&mut hsm, Role::User, b"new-user-pin"), Response::Ok);
+        assert_eq!(status(&mut hsm).user_tries_left, USER_MAX_TRIES);
+    }
+
+    #[test]
+    fn a_correct_pin_resets_the_count() {
+        let mut hsm = ready();
+        assert_eq!(
+            login(&mut hsm, Role::User, b"wrong-pin"),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(status(&mut hsm).user_tries_left, USER_MAX_TRIES);
+    }
+
+    #[test]
+    fn state_survives_a_power_cycle_and_login_does_not() {
+        let mut hsm = ready();
+        assert_eq!(
+            login(&mut hsm, Role::User, b"wrong-pin"),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::User, b"wrong-pin"),
+            error(ErrorCode::PinIncorrect)
+        );
+        let mut hsm = power_cycle(hsm);
+        let info = status(&mut hsm);
+        assert!(info.initialized && info.user_pin_set);
+        assert_eq!(info.label, "test token");
+        assert_eq!(info.user_tries_left, USER_MAX_TRIES - 2);
+
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(status(&mut hsm).login, None);
+    }
+
+    #[test]
+    fn closing_the_link_logs_out() {
+        let mut hsm = ready();
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        hsm.link_closed();
+        assert_eq!(status(&mut hsm).login, None);
+    }
+
+    #[test]
+    fn the_failed_attempt_is_stored_before_the_answer() {
+        // If storage cannot be written the PIN is not checked at all.
+        struct ReadOnly(MemoryKeyStore);
+        impl KeyStore for ReadOnly {
+            fn wrap(&mut self, d: &str, p: &[u8]) -> Result<Vec<u8>, PlatformError> {
+                self.0.wrap(d, p)
+            }
+            fn unwrap(&mut self, d: &str, w: &[u8]) -> Result<Vec<u8>, PlatformError> {
+                self.0.unwrap(d, w)
+            }
+            fn read_slot(&mut self, i: usize) -> Result<[u8; 32], PlatformError> {
+                self.0.read_slot(i)
+            }
+            fn write_slot(&mut self, _: usize, _: &[u8; 32]) -> Result<(), PlatformError> {
+                Err(PlatformError)
+            }
+            fn slot_count(&self) -> usize {
+                self.0.slot_count()
+            }
+            fn counter(&mut self, i: usize) -> Result<u32, PlatformError> {
+                self.0.counter(i)
+            }
+            fn increment_counter(&mut self, i: usize) -> Result<(), PlatformError> {
+                self.0.increment_counter(i)
+            }
+        }
+        let ready = ready();
+        let mut hsm = Hsm::new(platform(), ReadOnly(ready.keystore));
+        let reply = hsm.handle(Request::Login {
+            role: Role::User,
+            pin: USER_PIN.to_vec(),
+        });
+        assert_eq!(reply, error(ErrorCode::Device));
+        assert!(
+            matches!(hsm.handle(Request::Status), Response::Status(info) if info.login.is_none())
+        );
+    }
+
+    #[test]
+    fn changing_a_pin_needs_the_old_one() {
+        let mut hsm = ready();
+        let change = |old: &[u8], new: &[u8]| Request::SetPin {
+            old: old.to_vec(),
+            new: new.to_vec(),
+        };
+        // Nobody logged in: the user PIN is the one changed.
+        assert_eq!(
+            hsm.handle(change(b"wrong-pin", b"abcdef")),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(status(&mut hsm).user_tries_left, USER_MAX_TRIES - 1);
+        assert_eq!(
+            hsm.handle(change(USER_PIN, b"abc")),
+            error(ErrorCode::PinLength)
+        );
+        assert_eq!(hsm.handle(change(USER_PIN, b"abcdef")), Response::Ok);
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(login(&mut hsm, Role::User, b"abcdef"), Response::Ok);
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+
+        // Security officer logged in: their own PIN is the one changed.
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(hsm.handle(change(SO_PIN, b"new-so-pin")), Response::Ok);
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, SO_PIN),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, b"new-so-pin"),
+            Response::Ok
+        );
+    }
+
+    #[test]
+    fn reinitialising_needs_the_officer_pin_and_wipes_the_user_pin() {
+        let mut hsm = ready();
+        let init = |pin: &[u8]| Request::InitToken {
+            so_pin: pin.to_vec(),
+            label: "again".into(),
+        };
+        assert_eq!(
+            hsm.handle(init(b"not-the-pin")),
+            error(ErrorCode::PinIncorrect)
+        );
+        assert_eq!(status(&mut hsm).label, "test token");
+        assert_eq!(status(&mut hsm).so_tries_left, SO_MAX_TRIES - 1);
+
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(hsm.handle(init(SO_PIN)), Response::Ok);
+        let info = status(&mut hsm);
+        assert_eq!(info.label, "again");
+        assert!(info.initialized && !info.user_pin_set);
+        assert_eq!(info.login, None);
+        assert_eq!(info.so_tries_left, SO_MAX_TRIES);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+    }
+
+    #[test]
+    fn unreadable_storage_refuses_token_operations() {
+        let ready = ready();
+        let mut keystore = ready.keystore;
+        for slot in 0..SLOTS_USED {
+            let mut data = keystore.read_slot(slot).unwrap();
+            data[0] ^= 0xA5;
+            data[9] ^= 0x5A;
+            keystore.write_slot(slot, &data).unwrap();
+        }
+        let mut hsm = Hsm::new(platform(), keystore);
+        assert!(matches!(hsm.handle(Request::Hello), Response::Hello(_)));
+        assert_eq!(
+            hsm.handle(Request::Status),
+            error(ErrorCode::StorageCorrupt)
+        );
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::StorageCorrupt)
+        );
+        let init = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: String::new(),
+        };
+        assert_eq!(hsm.handle(init), error(ErrorCode::StorageCorrupt));
     }
 }

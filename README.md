@@ -3,9 +3,9 @@
 An open hardware security module for the Baochip-1x (Dabao board), with a
 PKCS#11 host module.
 
-Status: early scaffold. The wire protocol, an emulated device and a PKCS#11 module
-that reports token information exist. No key operations are implemented, and nothing
-is audited.
+Status: early. The wire protocol, an emulated device and a PKCS#11 module exist. The
+token can be initialised, PINs set and changed, and sessions opened and logged in. No
+key operations are implemented, and nothing is audited.
 
 ## Goal
 
@@ -31,7 +31,11 @@ post-quantum signatures as that software gains support.
 ```sh
 cargo test --workspace
 cargo run -p baohsm-emu &
-pkcs11-tool --module target/debug/libbaohsm_pkcs11.dylib -L   # .so on Linux
+M=target/debug/libbaohsm_pkcs11.dylib   # .so on Linux
+pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
+pkcs11-tool --module $M --init-pin --login --login-type so --so-pin so-secret --pin 123456
+pkcs11-tool --module $M -L
+pkcs11-tool --module $M --login --pin 123456 --generate-random 16 | xxd
 ```
 
 `docs/plan.md` has the plan and what we learned about the chip.

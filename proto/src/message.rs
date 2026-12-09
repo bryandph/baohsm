@@ -7,6 +7,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// Most random bytes one [`Request::GetRandom`] may ask for.
 pub const MAX_RANDOM: u16 = 1024;
+/// Shortest PIN the device accepts, in bytes.
+pub const MIN_PIN_LEN: usize = 6;
+/// Longest PIN the device accepts, in bytes.
+pub const MAX_PIN_LEN: usize = 64;
+/// Longest token label, in bytes. PKCS#11 fixes this at 32.
+pub const MAX_LABEL_LEN: usize = 32;
+
+/// Who is authenticating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Role {
+    /// The normal user, who may use keys.
+    User,
+    /// The security officer, who sets up the token and the user PIN.
+    SecurityOfficer,
+}
 
 /// A request from the host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,7 +31,34 @@ pub enum Request {
     /// Report token state.
     Status,
     /// Return `len` bytes from the device's random number generator.
-    GetRandom { len: u16 },
+    GetRandom {
+        len: u16,
+    },
+    /// Set up the token. On a fresh token this sets the security officer PIN.
+    /// On an initialised one the PIN must match, and the token is then wiped:
+    /// every object is destroyed and the user PIN is removed.
+    InitToken {
+        so_pin: Vec<u8>,
+        label: String,
+    },
+    /// Set the user PIN. Needs the security officer logged in. Also clears a
+    /// locked user PIN.
+    InitPin {
+        pin: Vec<u8>,
+    },
+    /// Change the PIN of the logged-in role, or the user PIN when nobody is
+    /// logged in.
+    SetPin {
+        old: Vec<u8>,
+        new: Vec<u8>,
+    },
+    /// Authenticate. The login lasts until `Logout` or until the link to the
+    /// host closes.
+    Login {
+        role: Role,
+        pin: Vec<u8>,
+    },
+    Logout,
 }
 
 /// The device's answer.
@@ -26,6 +68,8 @@ pub enum Response {
     Status(StatusInfo),
     Random(Vec<u8>),
     Error(ErrorCode),
+    /// The request succeeded and has nothing to return.
+    Ok,
 }
 
 /// A three-part version number.
@@ -51,11 +95,19 @@ pub struct HelloInfo {
 }
 
 /// Token state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusInfo {
-    /// A user PIN has been set.
+    /// The token has been initialised: a security officer PIN is set.
     pub initialized: bool,
-    pub logged_in: bool,
+    /// Label given at initialisation. Empty before that.
+    pub label: String,
+    pub user_pin_set: bool,
+    /// Who is logged in on this link, if anyone.
+    pub login: Option<Role>,
+    /// Attempts left before the user PIN locks. Zero means locked.
+    pub user_tries_left: u8,
+    /// Attempts left before the security officer PIN locks.
+    pub so_tries_left: u8,
     pub objects: u16,
 }
 
@@ -68,6 +120,24 @@ pub enum ErrorCode {
     InvalidArgument,
     /// The device hit an internal failure.
     Device,
+    /// The PIN was wrong. The failed attempt has been counted.
+    PinIncorrect,
+    /// Too many wrong attempts. The PIN no longer works.
+    PinLocked,
+    /// The PIN is shorter or longer than the device accepts.
+    PinLength,
+    /// The request needs a login, or a different role.
+    NotLoggedIn,
+    /// This role is already logged in.
+    AlreadyLoggedIn,
+    /// The other role is logged in.
+    AnotherRoleLoggedIn,
+    /// The token has not been initialised.
+    TokenNotInitialized,
+    /// No user PIN has been set.
+    UserPinNotSet,
+    /// The device's storage holds data it cannot read.
+    StorageCorrupt,
 }
 
 /// A message could not be serialised or parsed.
@@ -100,11 +170,28 @@ mod tests {
 
     #[test]
     fn round_trips() {
-        for request in [
+        let requests = [
             Request::Hello,
             Request::Status,
             Request::GetRandom { len: 32 },
-        ] {
+            Request::InitToken {
+                so_pin: b"so-pin".to_vec(),
+                label: "label".into(),
+            },
+            Request::InitPin {
+                pin: b"123456".to_vec(),
+            },
+            Request::SetPin {
+                old: b"123456".to_vec(),
+                new: b"654321".to_vec(),
+            },
+            Request::Login {
+                role: Role::SecurityOfficer,
+                pin: b"so-pin".to_vec(),
+            },
+            Request::Logout,
+        ];
+        for request in requests {
             assert_eq!(decode::<Request>(&encode(&request).unwrap()), Ok(request));
         }
         let responses = [
@@ -120,10 +207,15 @@ mod tests {
                 developer: true,
             }),
             Response::Status(StatusInfo {
-                initialized: false,
-                logged_in: false,
+                initialized: true,
+                label: "label".into(),
+                user_pin_set: true,
+                login: Some(Role::User),
+                user_tries_left: 3,
+                so_tries_left: 10,
                 objects: 0,
             }),
+            Response::Ok,
             Response::Random(vec![1, 2, 3]),
             Response::Error(ErrorCode::InvalidArgument),
         ];

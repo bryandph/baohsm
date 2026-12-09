@@ -26,9 +26,9 @@ pub trait Platform {
 
 /// Key wrapping, persistent slots and one-way counters.
 ///
-/// Three implementations are planned: a file on a workstation, the stock Xous
+/// Three implementations are planned: one for a workstation, the stock Xous
 /// keystore on a developer board, and a collateral-derived keystore for
-/// production. Nothing uses this trait yet; it is here to fix the seam.
+/// production.
 pub trait KeyStore {
     /// Wraps key material under the device root key, in a named domain.
     fn wrap(&mut self, domain: &str, plaintext: &[u8]) -> Result<Vec<u8>, PlatformError>;
@@ -53,4 +53,91 @@ pub trait KeyStore {
     /// Increments a one-way counter. It can never go back, and the chip's
     /// counters wear out near 10,000 increments.
     fn increment_counter(&mut self, index: usize) -> Result<(), PlatformError>;
+}
+
+/// A key store held in memory.
+///
+/// It keeps nothing secret: `wrap` adds a checksum and does not encrypt. The
+/// checksum is there so that altered or misplaced blobs are rejected, as a
+/// real key store would reject them.
+#[cfg(any(test, feature = "emulation"))]
+pub struct MemoryKeyStore {
+    slots: Vec<[u8; 32]>,
+    counters: Vec<u32>,
+}
+
+#[cfg(any(test, feature = "emulation"))]
+impl MemoryKeyStore {
+    /// As many slots and counters as the chip offers an application.
+    pub fn new() -> Self {
+        Self {
+            slots: alloc::vec![[0; 32]; 1536],
+            counters: alloc::vec![0; 128],
+        }
+    }
+
+    const TAG_LEN: usize = 8;
+
+    fn tag(domain: &str, data: &[u8]) -> [u8; Self::TAG_LEN] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"baohsm.emulation.wrap");
+        hasher.update((domain.len() as u32).to_le_bytes());
+        hasher.update(domain.as_bytes());
+        hasher.update(data);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let mut tag = [0; Self::TAG_LEN];
+        tag.copy_from_slice(&digest[..Self::TAG_LEN]);
+        tag
+    }
+}
+
+#[cfg(any(test, feature = "emulation"))]
+impl Default for MemoryKeyStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "emulation"))]
+impl KeyStore for MemoryKeyStore {
+    fn wrap(&mut self, domain: &str, plaintext: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        let mut wrapped = Self::tag(domain, plaintext).to_vec();
+        wrapped.extend_from_slice(plaintext);
+        Ok(wrapped)
+    }
+
+    fn unwrap(&mut self, domain: &str, wrapped: &[u8]) -> Result<Vec<u8>, PlatformError> {
+        if wrapped.len() < Self::TAG_LEN {
+            return Err(PlatformError);
+        }
+        let (tag, data) = wrapped.split_at(Self::TAG_LEN);
+        if tag != Self::tag(domain, data) {
+            return Err(PlatformError);
+        }
+        Ok(data.to_vec())
+    }
+
+    fn read_slot(&mut self, index: usize) -> Result<[u8; 32], PlatformError> {
+        self.slots.get(index).copied().ok_or(PlatformError)
+    }
+
+    fn write_slot(&mut self, index: usize, data: &[u8; 32]) -> Result<(), PlatformError> {
+        *self.slots.get_mut(index).ok_or(PlatformError)? = *data;
+        Ok(())
+    }
+
+    fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn counter(&mut self, index: usize) -> Result<u32, PlatformError> {
+        self.counters.get(index).copied().ok_or(PlatformError)
+    }
+
+    fn increment_counter(&mut self, index: usize) -> Result<(), PlatformError> {
+        let counter = self.counters.get_mut(index).ok_or(PlatformError)?;
+        *counter = counter.checked_add(1).ok_or(PlatformError)?;
+        Ok(())
+    }
 }

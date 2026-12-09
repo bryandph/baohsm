@@ -7,28 +7,115 @@ use std::os::unix::net::UnixListener;
 use std::ptr;
 use std::thread;
 
-use baohsm_core::Hsm;
-use baohsm_emu::{EmuPlatform, MODEL, SERIAL, serve};
+use baohsm_emu::{MODEL, SERIAL, new_hsm, serve};
 use baohsm_pkcs11::{C_GetFunctionList, SLOT_ID};
 use cryptoki_sys::*;
+
+const SO_PIN: &[u8] = b"so-secret";
+const USER_PIN: &[u8] = b"123456";
 
 fn text(field: &[u8]) -> &str {
     std::str::from_utf8(field).unwrap().trim_end()
 }
 
+/// The function list, with helpers for the calls the test repeats.
+struct Api(&'static CK_FUNCTION_LIST);
+
+impl Api {
+    fn open(&self, flags: CK_FLAGS) -> Result<CK_SESSION_HANDLE, CK_RV> {
+        let mut handle = 0;
+        let open = self.0.C_OpenSession.unwrap();
+        match unsafe { open(SLOT_ID, flags, ptr::null_mut(), None, &mut handle) } {
+            CKR_OK => Ok(handle),
+            code => Err(code),
+        }
+    }
+
+    fn login(&self, session: CK_SESSION_HANDLE, user: CK_USER_TYPE, pin: &[u8]) -> CK_RV {
+        let login = self.0.C_Login.unwrap();
+        unsafe {
+            login(
+                session,
+                user,
+                pin.as_ptr().cast_mut(),
+                pin.len() as CK_ULONG,
+            )
+        }
+    }
+
+    fn logout(&self, session: CK_SESSION_HANDLE) -> CK_RV {
+        unsafe { self.0.C_Logout.unwrap()(session) }
+    }
+
+    fn close(&self, session: CK_SESSION_HANDLE) -> CK_RV {
+        unsafe { self.0.C_CloseSession.unwrap()(session) }
+    }
+
+    fn state(&self, session: CK_SESSION_HANDLE) -> Result<CK_STATE, CK_RV> {
+        let mut info = CK_SESSION_INFO::default();
+        match unsafe { self.0.C_GetSessionInfo.unwrap()(session, &mut info) } {
+            CKR_OK => Ok(info.state),
+            code => Err(code),
+        }
+    }
+
+    fn token(&self) -> Result<CK_TOKEN_INFO, CK_RV> {
+        let mut info = CK_TOKEN_INFO::default();
+        match unsafe { self.0.C_GetTokenInfo.unwrap()(SLOT_ID, &mut info) } {
+            CKR_OK => Ok(info),
+            code => Err(code),
+        }
+    }
+
+    fn init_token(&self, pin: &[u8], label: &str) -> CK_RV {
+        let mut padded = [b' '; 32];
+        padded[..label.len()].copy_from_slice(label.as_bytes());
+        let init = self.0.C_InitToken.unwrap();
+        unsafe {
+            init(
+                SLOT_ID,
+                pin.as_ptr().cast_mut(),
+                pin.len() as CK_ULONG,
+                padded.as_mut_ptr(),
+            )
+        }
+    }
+
+    fn init_pin(&self, session: CK_SESSION_HANDLE, pin: &[u8]) -> CK_RV {
+        let init = self.0.C_InitPIN.unwrap();
+        unsafe { init(session, pin.as_ptr().cast_mut(), pin.len() as CK_ULONG) }
+    }
+
+    fn set_pin(&self, session: CK_SESSION_HANDLE, old: &[u8], new: &[u8]) -> CK_RV {
+        let set = self.0.C_SetPIN.unwrap();
+        unsafe {
+            set(
+                session,
+                old.as_ptr().cast_mut(),
+                old.len() as CK_ULONG,
+                new.as_ptr().cast_mut(),
+                new.len() as CK_ULONG,
+            )
+        }
+    }
+}
+
+const RO: CK_FLAGS = CKF_SERIAL_SESSION;
+const RW: CK_FLAGS = CKF_SERIAL_SESSION | CKF_RW_SESSION;
+
 #[test]
-fn reports_the_emulated_token() {
+fn drives_the_emulated_token() {
     let path = std::env::temp_dir().join(format!("baohsm-{}-pkcs11.sock", std::process::id()));
     let _ = std::fs::remove_file(&path);
     std::env::set_var("BAOHSM_SOCKET", &path);
 
     let mut list_ptr: *mut CK_FUNCTION_LIST = ptr::null_mut();
     assert_eq!(unsafe { C_GetFunctionList(&mut list_ptr) }, CKR_OK);
-    let list = unsafe { &*list_ptr };
+    let list: &'static CK_FUNCTION_LIST = unsafe { &*list_ptr };
     assert_eq!((list.version.major, list.version.minor), (2, 40));
+    let api = Api(list);
 
     let get_slot_list = list.C_GetSlotList.unwrap();
-    let get_token_info = list.C_GetTokenInfo.unwrap();
     let mut count: CK_ULONG = 0;
 
     // Nothing works before C_Initialize.
@@ -36,6 +123,7 @@ fn reports_the_emulated_token() {
         unsafe { get_slot_list(CK_TRUE, ptr::null_mut(), &mut count) },
         CKR_CRYPTOKI_NOT_INITIALIZED
     );
+    assert_eq!(api.open(RW), Err(CKR_CRYPTOKI_NOT_INITIALIZED));
     assert_eq!(
         unsafe { list.C_Initialize.unwrap()(ptr::null_mut()) },
         CKR_OK
@@ -56,16 +144,13 @@ fn reports_the_emulated_token() {
         CKR_OK
     );
     assert_eq!(count, 1);
-    let mut token = CK_TOKEN_INFO::default();
-    assert_eq!(
-        unsafe { get_token_info(SLOT_ID, &mut token) },
-        CKR_TOKEN_NOT_PRESENT
-    );
+    assert_eq!(api.token().err(), Some(CKR_TOKEN_NOT_PRESENT));
+    assert_eq!(api.open(RW), Err(CKR_TOKEN_NOT_PRESENT));
 
     // Start the emulated device.
     let listener = UnixListener::bind(&path).unwrap();
     thread::spawn(move || {
-        let mut hsm = Hsm::new(EmuPlatform::new().unwrap());
+        let mut hsm = new_hsm().unwrap();
         serve(&listener, &mut hsm).unwrap();
     });
 
@@ -99,12 +184,17 @@ fn reports_the_emulated_token() {
         CKR_SLOT_ID_INVALID
     );
 
-    assert_eq!(unsafe { get_token_info(SLOT_ID, &mut token) }, CKR_OK);
-    assert_eq!(text(&token.label), "baohsm (developer)");
+    // A fresh token: no label, nothing initialised, marked as a developer
+    // device.
+    let token = api.token().unwrap();
+    assert_eq!(text(&token.label), "");
     assert_eq!(text(&token.manufacturerID), "baohsm");
-    assert_eq!(text(&token.model), MODEL);
+    assert_eq!(text(&token.model), format!("{MODEL} (dev)"));
     assert_eq!(text(&token.serialNumber), SERIAL);
-    assert_eq!(token.flags & CKF_TOKEN_INITIALIZED, 0);
+    assert_eq!(
+        token.flags & (CKF_TOKEN_INITIALIZED | CKF_USER_PIN_INITIALIZED),
+        0
+    );
 
     let mut info = CK_INFO::default();
     assert_eq!(unsafe { list.C_GetInfo.unwrap()(&mut info) }, CKR_OK);
@@ -116,25 +206,130 @@ fn reports_the_emulated_token() {
     );
     assert_eq!(count, 0);
 
-    // Every function in the list is callable. Unimplemented ones say so.
-    let mut session: CK_SESSION_HANDLE = 0;
+    // Sessions work on a fresh token, but nobody can log in.
+    let session = api.open(RW).unwrap();
+    assert_eq!(api.state(session), Ok(CKS_RW_PUBLIC_SESSION));
     assert_eq!(
-        unsafe {
-            list.C_OpenSession.unwrap()(
-                SLOT_ID,
-                CKF_SERIAL_SESSION,
-                ptr::null_mut(),
-                None,
-                &mut session,
-            )
-        },
+        api.login(session, CKU_USER, USER_PIN),
+        CKR_USER_PIN_NOT_INITIALIZED
+    );
+    assert_eq!(
+        api.open(CKF_RW_SESSION),
+        Err(CKR_SESSION_PARALLEL_NOT_SUPPORTED)
+    );
+    // A token cannot be initialised under an open session.
+    assert_eq!(api.init_token(SO_PIN, "test token"), CKR_SESSION_EXISTS);
+    assert_eq!(api.close(session), CKR_OK);
+    assert_eq!(api.close(session), CKR_SESSION_HANDLE_INVALID);
+    assert_eq!(api.state(session), Err(CKR_SESSION_HANDLE_INVALID));
+
+    // Initialise the token.
+    assert_eq!(api.init_token(b"short", "test token"), CKR_PIN_LEN_RANGE);
+    assert_eq!(api.init_token(SO_PIN, "test token"), CKR_OK);
+    let token = api.token().unwrap();
+    assert_eq!(text(&token.label), "test token");
+    assert_ne!(token.flags & CKF_TOKEN_INITIALIZED, 0);
+    assert_eq!(token.flags & CKF_USER_PIN_INITIALIZED, 0);
+
+    // The security officer sets the user PIN. They need a read-write session
+    // with no read-only session beside it.
+    let read_only = api.open(RO).unwrap();
+    let session = api.open(RW).unwrap();
+    assert_eq!(
+        api.login(session, CKU_SO, SO_PIN),
+        CKR_SESSION_READ_ONLY_EXISTS
+    );
+    assert_eq!(api.close(read_only), CKR_OK);
+    assert_eq!(api.init_pin(session, USER_PIN), CKR_USER_NOT_LOGGED_IN);
+    assert_eq!(
+        api.login(session, CKU_SO, b"not-the-pin"),
+        CKR_PIN_INCORRECT
+    );
+    assert_eq!(api.login(session, CKU_SO, SO_PIN), CKR_OK);
+    assert_eq!(api.state(session), Ok(CKS_RW_SO_FUNCTIONS));
+    assert_eq!(api.open(RO), Err(CKR_SESSION_READ_WRITE_SO_EXISTS));
+    assert_eq!(
+        api.login(session, CKU_SO, SO_PIN),
+        CKR_USER_ALREADY_LOGGED_IN
+    );
+    assert_eq!(
+        api.login(session, CKU_USER, USER_PIN),
+        CKR_USER_ANOTHER_ALREADY_LOGGED_IN
+    );
+    assert_eq!(api.init_pin(session, b"123"), CKR_PIN_LEN_RANGE);
+    assert_eq!(api.init_pin(session, USER_PIN), CKR_OK);
+    assert_eq!(api.logout(session), CKR_OK);
+    assert_eq!(api.logout(session), CKR_USER_NOT_LOGGED_IN);
+    assert_ne!(api.token().unwrap().flags & CKF_USER_PIN_INITIALIZED, 0);
+
+    // The user logs in. The login covers every session of the application.
+    let second = api.open(RO).unwrap();
+    assert_eq!(api.login(session, 99, USER_PIN), CKR_USER_TYPE_INVALID);
+    assert_eq!(
+        api.login(session, CKU_USER, b"wrong-pin"),
+        CKR_PIN_INCORRECT
+    );
+    assert_eq!(api.login(session, CKU_USER, b"1"), CKR_PIN_INCORRECT);
+    assert_eq!(api.login(session, CKU_USER, USER_PIN), CKR_OK);
+    assert_eq!(api.state(session), Ok(CKS_RW_USER_FUNCTIONS));
+    assert_eq!(api.state(second), Ok(CKS_RO_USER_FUNCTIONS));
+    let token = api.token().unwrap();
+    assert_eq!((token.ulSessionCount, token.ulRwSessionCount), (2, 1));
+
+    // Random bytes, more than one device request can carry.
+    let mut random = [0u8; 3000];
+    let generate = list.C_GenerateRandom.unwrap();
+    assert_eq!(
+        unsafe { generate(session, random.as_mut_ptr(), 3000) },
+        CKR_OK
+    );
+    assert!(random[..1024].iter().any(|&b| b != 0));
+    assert!(random[2048..].iter().any(|&b| b != 0));
+    assert_eq!(
+        unsafe { generate(0, random.as_mut_ptr(), 16) },
+        CKR_SESSION_HANDLE_INVALID
+    );
+
+    // Changing the PIN needs a read-write session and the old PIN.
+    assert_eq!(
+        api.set_pin(second, USER_PIN, b"abcdef"),
+        CKR_SESSION_READ_ONLY
+    );
+    assert_eq!(
+        api.set_pin(session, b"wrong-pin", b"abcdef"),
+        CKR_PIN_INCORRECT
+    );
+    assert_eq!(api.set_pin(session, USER_PIN, b"abc"), CKR_PIN_LEN_RANGE);
+    assert_eq!(api.set_pin(session, USER_PIN, b"abcdef"), CKR_OK);
+
+    // Closing the last session logs out, on the device too.
+    assert_eq!(unsafe { list.C_CloseAllSessions.unwrap()(SLOT_ID) }, CKR_OK);
+    assert_eq!(api.state(session), Err(CKR_SESSION_HANDLE_INVALID));
+    let session = api.open(RO).unwrap();
+    assert_eq!(api.state(session), Ok(CKS_RO_PUBLIC_SESSION));
+    assert_eq!(api.login(session, CKU_USER, USER_PIN), CKR_PIN_INCORRECT);
+    assert_eq!(api.login(session, CKU_USER, b"abcdef"), CKR_OK);
+
+    // Every function in the list is callable. Unimplemented ones say so.
+    assert_eq!(
+        unsafe { list.C_SignInit.unwrap()(session, ptr::null_mut(), 0) },
         CKR_FUNCTION_NOT_SUPPORTED
     );
 
+    // Finalising with a session open and a user logged in leaves nothing
+    // behind on the device.
     assert_eq!(unsafe { list.C_Finalize.unwrap()(ptr::null_mut()) }, CKR_OK);
     assert_eq!(
         unsafe { list.C_Finalize.unwrap()(ptr::null_mut()) },
         CKR_CRYPTOKI_NOT_INITIALIZED
     );
+    assert_eq!(
+        unsafe { list.C_Initialize.unwrap()(ptr::null_mut()) },
+        CKR_OK
+    );
+    let session = api.open(RO).unwrap();
+    assert_eq!(api.state(session), Ok(CKS_RO_PUBLIC_SESSION));
+    assert_eq!(api.login(session, CKU_USER, b"abcdef"), CKR_OK);
+    assert_eq!(unsafe { list.C_Finalize.unwrap()(ptr::null_mut()) }, CKR_OK);
     let _ = std::fs::remove_file(&path);
 }

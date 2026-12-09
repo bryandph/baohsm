@@ -26,6 +26,8 @@ serde = { version = "1", default-features = false, features = [
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 crc32fast = { version = "1.5", default-features = false }
 cryptoki-sys = "0.5"
+sha2 = { version = "0.11", default-features = false }
+subtle = { version = "2", default-features = false }
 
 # The PKCS#11 module is loaded into other programs. A panic must not unwind
 # into the caller.

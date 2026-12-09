@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use baohsm_core::{Hsm, Platform, PlatformError};
+use baohsm_core::{Hsm, KeyStore, MemoryKeyStore, Platform, PlatformError};
 use baohsm_proto::frame::Direction;
 use baohsm_proto::stdio::{read_message, write_message};
 
@@ -47,8 +47,24 @@ impl Platform for EmuPlatform {
     }
 }
 
-/// Answers requests on one connection until the peer closes it.
-pub fn serve_connection<P: Platform>(stream: UnixStream, hsm: &mut Hsm<P>) -> io::Result<()> {
+/// An emulated device with empty storage. Its state lasts as long as the
+/// process.
+pub fn new_hsm() -> io::Result<Hsm<EmuPlatform, MemoryKeyStore>> {
+    Ok(Hsm::new(EmuPlatform::new()?, MemoryKeyStore::new()))
+}
+
+/// Answers requests on one connection until the peer closes it. Closing the
+/// connection ends any login, as unplugging the device would.
+pub fn serve_connection<P: Platform, K: KeyStore>(
+    stream: UnixStream,
+    hsm: &mut Hsm<P, K>,
+) -> io::Result<()> {
+    let result = answer(stream, hsm);
+    hsm.link_closed();
+    result
+}
+
+fn answer<P: Platform, K: KeyStore>(stream: UnixStream, hsm: &mut Hsm<P, K>) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     while let Some(message) = read_message(&mut reader)? {
@@ -67,7 +83,10 @@ pub fn serve_connection<P: Platform>(stream: UnixStream, hsm: &mut Hsm<P>) -> io
 /// Serves connections one at a time, forever. The device handles one request
 /// at a time, so the emulator does too. A failed connection is logged and the
 /// next one is served.
-pub fn serve<P: Platform>(listener: &UnixListener, hsm: &mut Hsm<P>) -> io::Result<()> {
+pub fn serve<P: Platform, K: KeyStore>(
+    listener: &UnixListener,
+    hsm: &mut Hsm<P, K>,
+) -> io::Result<()> {
     for stream in listener.incoming() {
         if let Err(err) = serve_connection(stream?, hsm) {
             eprintln!("baohsm-emu: connection ended with an error: {err}");

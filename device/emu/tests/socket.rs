@@ -3,10 +3,9 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::thread;
 
-use baohsm_core::Hsm;
-use baohsm_emu::{EmuPlatform, MODEL, SERIAL, serve};
+use baohsm_emu::{MODEL, SERIAL, new_hsm, serve};
 use baohsm_proto::frame::Direction;
-use baohsm_proto::message::{self, Request, Response};
+use baohsm_proto::message::{self, ErrorCode, Request, Response, Role};
 use baohsm_proto::stdio::{read_message, write_message};
 
 fn socket_path(name: &str) -> PathBuf {
@@ -34,7 +33,7 @@ fn answers_over_a_socket() {
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).unwrap();
     thread::spawn(move || {
-        let mut hsm = Hsm::new(EmuPlatform::new().unwrap());
+        let mut hsm = new_hsm().unwrap();
         serve(&listener, &mut hsm).unwrap();
     });
 
@@ -56,13 +55,31 @@ fn answers_over_a_socket() {
     assert_eq!(first.len(), 32);
     assert_ne!(first, second);
 
-    // A second connection is served after the first closes.
+    // Log in, then drop the connection.
+    let init = Request::InitToken {
+        so_pin: b"so-secret".to_vec(),
+        label: "emu".into(),
+    };
+    assert_eq!(call(&stream, 4, &init), Response::Ok);
+    let login = Request::Login {
+        role: Role::SecurityOfficer,
+        pin: b"so-secret".to_vec(),
+    };
+    assert_eq!(call(&stream, 5, &login), Response::Ok);
     drop(stream);
-    let stream = UnixStream::connect(&path).unwrap();
-    assert!(matches!(
-        call(&stream, 4, &Request::Status),
-        Response::Status(_)
-    ));
 
+    // A second connection is served after the first closes. The token state
+    // is still there; the login is not.
+    let stream = UnixStream::connect(&path).unwrap();
+    let Response::Status(status) = call(&stream, 6, &Request::Status) else {
+        panic!("expected status");
+    };
+    assert!(status.initialized);
+    assert_eq!(status.label, "emu");
+    assert_eq!(status.login, None);
+    assert_eq!(
+        call(&stream, 7, &Request::Logout),
+        Response::Error(ErrorCode::NotLoggedIn)
+    );
     let _ = std::fs::remove_file(&path);
 }

@@ -4,8 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 
-use baohsm_core::Hsm;
-use baohsm_emu::{EmuPlatform, serve};
+use baohsm_emu::{new_hsm, serve};
 use baohsm_proto::stdio::default_socket_path;
 
 fn main() -> io::Result<()> {
@@ -25,6 +24,6 @@ fn main() -> io::Result<()> {
     eprintln!("baohsm-emu: listening on {}", path.display());
     eprintln!("baohsm-emu: this emulator keeps nothing secret");
 
-    let mut hsm = Hsm::new(EmuPlatform::new()?);
+    let mut hsm = new_hsm()?;
     serve(&listener, &mut hsm)
 }

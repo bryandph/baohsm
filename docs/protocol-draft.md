@@ -127,14 +127,38 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 
 ## To decide
 
-- Whether the PIN travels in the clear over USB or the login uses a PAKE. A compromised
-  host sees the PIN either way when the user types it there, so a PAKE mainly defends the
-  cable. Probably not worth it for milestone 1.
+- Whether the login should use a PAKE. The PIN currently travels in the clear over USB.
+  A compromised host sees the PIN either way when the user types it there, so a PAKE
+  mainly defends the cable.
 
 ## Implemented so far
 
-`proto/` has the framing and the `Hello`, `Status` and `GetRandom` messages. The frame
-header and limits are as described above; the COBS layer is our own, about 60 lines.
+`proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
+`InitPin`, `SetPin`, `Login` and `Logout`. The frame header and limits are as described
+above; the COBS layer is our own, about 60 lines.
+
+`device/core` keeps the token label, the two PINs and their failure counts. The rules:
+
+- The user PIN locks after 5 wrong attempts and the security officer PIN after 10. The
+  officer clears a locked user PIN by setting a new one. Nothing clears a locked officer
+  PIN yet.
+- A failed attempt is written to storage before the PIN is compared, so cutting power
+  cannot buy a free guess.
+- A login lasts until `Logout` or until the link to the host closes.
+- Re-initialising the token needs the officer PIN and removes the user PIN.
+- The state is stored as two wrapped copies in the first 32 key slots. Each save
+  overwrites the older copy, so a torn write falls back to the previous state. Storage
+  that holds data but cannot be read is an error; the token does not fall back to
+  looking fresh.
+
 `host/pkcs11` implements `C_Initialize`, `C_Finalize`, `C_GetInfo`, `C_GetFunctionList`,
-`C_GetSlotList`, `C_GetSlotInfo`, `C_GetTokenInfo` and `C_GetMechanismList`. It reaches
-the emulator over a Unix socket; the serial transport is not written.
+`C_GetSlotList`, `C_GetSlotInfo`, `C_GetTokenInfo`, `C_GetMechanismList`, `C_InitToken`,
+`C_InitPIN`, `C_SetPIN`, `C_OpenSession`, `C_CloseSession`, `C_CloseAllSessions`,
+`C_GetSessionInfo`, `C_Login`, `C_Logout` and `C_GenerateRandom`. It keeps the session
+table and holds the link to the device open while any session exists. It reaches the
+emulator over a Unix socket; the serial transport is not written.
+
+Not done: a failed login costs two storage writes and a good one two more, which matters
+for the chip's write endurance and needs a design before real hardware. PINs are hashed
+with one round of salted SHA-256 inside the wrapped record, which is only as strong as
+the wrapping. Buffers that held a PIN are not zeroed.

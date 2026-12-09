@@ -11,57 +11,12 @@ pub unsafe extern "C" fn C_GetMechanismInfo(_arg1: CK_SLOT_ID, _arg2: CK_MECHANI
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_InitToken(_arg1: CK_SLOT_ID, _arg2: *mut CK_UTF8CHAR, _arg3: CK_ULONG, _arg4: *mut CK_UTF8CHAR) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_InitPIN(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_UTF8CHAR, _arg3: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_SetPIN(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_UTF8CHAR, _arg3: CK_ULONG, _arg4: *mut CK_UTF8CHAR, _arg5: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_OpenSession(_arg1: CK_SLOT_ID, _arg2: CK_FLAGS, _arg3: *mut ::std::os::raw::c_void, _arg4: CK_NOTIFY, _arg5: *mut CK_SESSION_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_CloseSession(_arg1: CK_SESSION_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_CloseAllSessions(_arg1: CK_SLOT_ID) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_GetSessionInfo(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_SESSION_INFO) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_GetOperationState(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: *mut CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_SetOperationState(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: CK_OBJECT_HANDLE, _arg5: CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_Login(_arg1: CK_SESSION_HANDLE, _arg2: CK_USER_TYPE, _arg3: *mut CK_UTF8CHAR, _arg4: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_Logout(_arg1: CK_SESSION_HANDLE) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
@@ -286,11 +241,6 @@ pub unsafe extern "C" fn C_SeedRandom(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_B
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_GenerateRandom(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_GetFunctionStatus(_arg1: CK_SESSION_HANDLE) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
@@ -317,17 +267,17 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_GetTokenInfo: Some(crate::C_GetTokenInfo),
     C_GetMechanismList: Some(crate::C_GetMechanismList),
     C_GetMechanismInfo: Some(C_GetMechanismInfo),
-    C_InitToken: Some(C_InitToken),
-    C_InitPIN: Some(C_InitPIN),
-    C_SetPIN: Some(C_SetPIN),
-    C_OpenSession: Some(C_OpenSession),
-    C_CloseSession: Some(C_CloseSession),
-    C_CloseAllSessions: Some(C_CloseAllSessions),
-    C_GetSessionInfo: Some(C_GetSessionInfo),
+    C_InitToken: Some(crate::C_InitToken),
+    C_InitPIN: Some(crate::C_InitPIN),
+    C_SetPIN: Some(crate::C_SetPIN),
+    C_OpenSession: Some(crate::C_OpenSession),
+    C_CloseSession: Some(crate::C_CloseSession),
+    C_CloseAllSessions: Some(crate::C_CloseAllSessions),
+    C_GetSessionInfo: Some(crate::C_GetSessionInfo),
     C_GetOperationState: Some(C_GetOperationState),
     C_SetOperationState: Some(C_SetOperationState),
-    C_Login: Some(C_Login),
-    C_Logout: Some(C_Logout),
+    C_Login: Some(crate::C_Login),
+    C_Logout: Some(crate::C_Logout),
     C_CreateObject: Some(C_CreateObject),
     C_CopyObject: Some(C_CopyObject),
     C_DestroyObject: Some(C_DestroyObject),
@@ -372,7 +322,7 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_UnwrapKey: Some(C_UnwrapKey),
     C_DeriveKey: Some(C_DeriveKey),
     C_SeedRandom: Some(C_SeedRandom),
-    C_GenerateRandom: Some(C_GenerateRandom),
+    C_GenerateRandom: Some(crate::C_GenerateRandom),
     C_GetFunctionStatus: Some(C_GetFunctionStatus),
     C_CancelFunction: Some(C_CancelFunction),
     C_WaitForSlotEvent: Some(C_WaitForSlotEvent),
