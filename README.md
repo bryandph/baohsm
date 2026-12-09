@@ -3,7 +3,9 @@
 An open hardware security module for the Baochip-1x (Dabao board), with a
 PKCS#11 host module.
 
-Status: planning. Nothing here is implemented or audited yet.
+Status: early scaffold. The wire protocol, an emulated device and a PKCS#11 module
+that reports token information exist. No key operations are implemented, and nothing
+is audited.
 
 ## Goal
 
@@ -13,10 +15,29 @@ post-quantum signatures as that software gains support.
 
 ## Shape
 
-- `device/`: a Xous application for the Dabao. It keeps keys in the chip's
-  keystore and answers a small framed protocol over USB.
-- `host/`: a Rust PKCS#11 module that translates Cryptoki calls into that
+- `proto/`: the framed wire protocol shared by both sides.
+- `device/core`: the HSM logic, independent of the platform it runs on.
+- `device/emu`: that logic on a Unix socket, for development and tests.
+- `host/pkcs11`: a Rust PKCS#11 module that translates Cryptoki calls into the
   protocol. An ssh-agent may follow, on the same protocol.
+- A Xous application for the Dabao will wrap `device/core`, keep keys in the
+  chip's keystore and speak the protocol over USB serial. It is not written yet.
+
+## Development
+
+`direnv allow` (or `nix develop --no-pure-eval`) gives a shell with Rust,
+`pkcs11-tool` and SoftHSM.
+
+```sh
+cargo test --workspace
+cargo run -p baohsm-emu &
+pkcs11-tool --module target/debug/libbaohsm_pkcs11.dylib -L   # .so on Linux
+```
+
+`docs/plan.md` has the plan and what we learned about the chip.
+`docs/protocol-draft.md` describes the protocol and the host module.
+
+Licensed under Apache-2.0.
 
 ## Milestones
 

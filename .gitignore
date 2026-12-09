@@ -1,0 +1,12 @@
+# Reference checkouts of other projects, for reading only.
+/reference/
+
+target
+result
+.direnv
+.devenv
+.pre-commit-config.yaml
+
+# Tracked: the shell entry point is shared (the global gitignore ignores it).
+!.envrc
+.envrc.local

@@ -1,0 +1,13 @@
+[package]
+name = "baohsm-core"
+description = "Device-side HSM logic, independent of the platform it runs on"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baohsm-proto.workspace = true
+
+[lints]
+workspace = true

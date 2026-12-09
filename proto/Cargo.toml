@@ -1,0 +1,20 @@
+[package]
+name = "baohsm-proto"
+description = "Wire protocol shared by the baohsm device and host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["std"]
+# Blocking helpers over std::io, for the host module and the emulator.
+std = []
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+crc32fast.workspace = true
+
+[lints]
+workspace = true

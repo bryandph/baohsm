@@ -1,0 +1,107 @@
+//! Consistent Overhead Byte Stuffing.
+//!
+//! Encoded data contains no zero byte, so zero can delimit frames.
+
+use alloc::vec::Vec;
+
+/// The input was not valid COBS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeError;
+
+/// Encodes `input`. The result has no zero byte and no trailing delimiter.
+pub fn encode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + input.len() / 254 + 2);
+    let mut code_index = 0;
+    let mut code = 1u8;
+    out.push(0);
+    for &byte in input {
+        if byte == 0 {
+            out[code_index] = code;
+            code_index = out.len();
+            out.push(0);
+            code = 1;
+        } else {
+            out.push(byte);
+            code += 1;
+            if code == 0xFF {
+                out[code_index] = code;
+                code_index = out.len();
+                out.push(0);
+                code = 1;
+            }
+        }
+    }
+    out[code_index] = code;
+    out
+}
+
+/// Decodes `input`, which must not include the trailing delimiter.
+pub fn decode(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        let code = input[i];
+        if code == 0 {
+            return Err(DecodeError);
+        }
+        i += 1;
+        let len = usize::from(code) - 1;
+        let block = input.get(i..i + len).ok_or(DecodeError)?;
+        if block.contains(&0) {
+            return Err(DecodeError);
+        }
+        out.extend_from_slice(block);
+        i += len;
+        if code != 0xFF && i < input.len() {
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn round_trip(input: &[u8]) {
+        let encoded = encode(input);
+        assert!(!encoded.contains(&0), "encoded data contains a zero");
+        assert_eq!(decode(&encoded).unwrap(), input);
+    }
+
+    #[test]
+    fn known_vectors() {
+        assert_eq!(encode(&[]), [0x01]);
+        assert_eq!(encode(&[0x00]), [0x01, 0x01]);
+        assert_eq!(
+            encode(&[0x11, 0x22, 0x00, 0x33]),
+            [0x03, 0x11, 0x22, 0x02, 0x33]
+        );
+        assert_eq!(
+            encode(&[0x11, 0x00, 0x00, 0x00]),
+            [0x02, 0x11, 0x01, 0x01, 0x01]
+        );
+    }
+
+    #[test]
+    fn round_trips() {
+        round_trip(&[]);
+        round_trip(&[0]);
+        round_trip(&[0, 0, 0]);
+        round_trip(&[1, 2, 3]);
+        round_trip(&[1, 0, 2, 0]);
+        for len in [253, 254, 255, 256, 508, 509, 1000] {
+            round_trip(&vec![0xAA; len]);
+            let mixed: Vec<u8> = (0..len).map(|i| (i % 7) as u8).collect();
+            round_trip(&mixed);
+        }
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert_eq!(decode(&[0x00]), Err(DecodeError));
+        assert_eq!(decode(&[0x05, 0x01]), Err(DecodeError));
+        assert_eq!(decode(&[0x03, 0x01, 0x00]), Err(DecodeError));
+    }
+}

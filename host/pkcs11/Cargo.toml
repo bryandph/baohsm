@@ -1,0 +1,23 @@
+[package]
+name = "baohsm-pkcs11"
+description = "PKCS#11 module that talks to a baohsm device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "baohsm_pkcs11"
+# cdylib is what applications load. rlib lets the integration tests link it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+baohsm-proto = { workspace = true, features = ["std"] }
+cryptoki-sys.workspace = true
+
+[dev-dependencies]
+baohsm-core.workspace = true
+baohsm-emu.workspace = true
+
+[lints]
+workspace = true
