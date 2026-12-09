@@ -13,6 +13,10 @@ use crate::{Hsm, KeyStore, Platform};
 /// report a bad frame to, so a frame that does not parse is dropped and the
 /// next one is read. The port does not say when the host closes it; the host
 /// sends `Reset` for that.
+///
+/// A reply that cannot be written is dropped for the same reason. The host
+/// may have gone away before reading it, and the device has to be there for
+/// the next one.
 pub fn serial<P, K, R, W>(reader: &mut R, writer: &mut W, hsm: &mut Hsm<P, K>) -> io::Result<()>
 where
     P: Platform,
@@ -29,6 +33,7 @@ where
             Err(err) => return Err(err),
         };
         let reply = hsm.handle_bytes(&message.body);
-        write_message(writer, Direction::Response, message.request_id, &reply)?;
+        // The host gives up on a request that gets no reply.
+        let _ = write_message(writer, Direction::Response, message.request_id, &reply);
     }
 }
