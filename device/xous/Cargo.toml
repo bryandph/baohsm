@@ -18,6 +18,7 @@ getrandom = "=0.2.12"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 log = "0.4.14"
+susres = { package = "xous-api-susres", version = "0.9.69", optional = true }
 xous = "0.9.71"
 xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
@@ -35,6 +36,11 @@ usb-bao1x = { git = "https://github.com/betrusted-io/xous-core", rev = "ce9a96e1
   "board-dabao",
   "bao1x",
 ] }
+
+[features]
+# For bring-up: send the log to the USB serial port in place of the protocol,
+# report each start-up step, then restart into the boot loader.
+usb-log = ["dep:susres"]
 
 # Xous supplies its own getrandom, which asks the chip's generator. The
 # version has to match the copy in xous-core for the patch to apply.

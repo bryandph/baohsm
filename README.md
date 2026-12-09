@@ -28,8 +28,8 @@ post-quantum signatures as that software gains support.
 - `host/pkcs11`: a Rust PKCS#11 module that translates Cryptoki calls into the
   protocol. An ssh-agent may follow, on the same protocol.
 - `device/xous`: a Xous application for the Dabao that binds `device/core` to the
-  chip's keystore, random number generator and USB serial port. It builds, and has not
-  run on a board yet.
+  chip's keystore, random number generator and USB serial port. It runs on the
+  developer board.
 
 ## Development
 
@@ -62,7 +62,26 @@ export BAOHSM_DEVICE=/dev/ttys014
 `build-xous`, in the dev shell, builds the Xous application for the chip. It is outside
 the Cargo workspace because it needs the Xous standard library, which the dev shell
 fetches for its exact Rust version, and because its Xous crates are pinned to one
-revision of xous-core. The image on the board has to be built from that revision.
+revision of xous-core. The image on the board has to be built from that revision,
+with `device/xous/patches` applied: without the patch the Xous USB service corrupts
+serial data that arrives in more than one packet.
+
+To put it on a developer board, in a checkout of xous-core at that revision:
+
+```sh
+git apply <baohsm>/device/xous/patches/usb-bao1x-serial-receive.patch
+cargo xtask dabao baohsm:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous --no-timestamp
+```
+
+Copy `loader.uf2`, `xous.uf2` and `apps.uf2` from `target/riscv32imac-unknown-xous-elf/release/`
+to the board's `BAOCHIP` drive, then type `boot` on its console or press PROG. The
+images are signed with the published developer key, and loading one turns the chip
+into a developer device for good. The board then appears as a serial device, which is
+what `BAOHSM_DEVICE` should name.
+
+`build-xous --features usb-log` builds a bring-up version. It runs the protocol for
+100 seconds while recording what the port received and sent, then puts the Xous log
+on the USB serial port, prints the record and restarts the chip into the boot loader.
 
 
 `docs/plan.md` has the plan and what we learned about the chip.

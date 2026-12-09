@@ -44,6 +44,7 @@ aes-gcm = { version = "0.11", default-features = false, features = [
   "alloc",
 ] }
 ml-dsa = { version = "0.1", default-features = false, features = [
+  "alloc",
   "rand_core",
   "zeroize",
 ] }

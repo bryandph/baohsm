@@ -37,7 +37,13 @@ impl Read for Port {
         // The USB service answers when data arrives. It can answer with
         // nothing, which here means "ask again", not the end of the stream.
         while self.pending.is_empty() {
-            self.pending.extend(self.usb.serial_wait_binary());
+            let received = self.usb.serial_wait_binary();
+            crate::trace!(
+                "received {} {:x?}",
+                received.len(),
+                &received[..received.len().min(12)]
+            );
+            self.pending.extend(received);
         }
         let count = buf.len().min(self.pending.len());
         for (slot, byte) in buf.iter_mut().zip(self.pending.drain(..count)) {
@@ -51,7 +57,9 @@ impl Write for Port {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut waited = Duration::ZERO;
         loop {
-            match self.usb.serial_send(buf) {
+            let result = self.usb.serial_send(buf);
+            crate::trace!("send {} -> {:?}", buf.len(), result);
+            match result {
                 Ok(0) if !buf.is_empty() => {
                     // Not configured, or its buffer is full.
                     if waited >= SEND_PATIENCE {

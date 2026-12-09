@@ -189,7 +189,7 @@ dependencies = [
  "xous",
  "xous-api-log",
  "xous-api-names",
- "xous-api-susres",
+ "xous-api-susres 0.9.69 (git+https://github.com/betrusted-io/xous-core?rev=ce9a96e16c18aaff69a3a17635c177c3e4026df6)",
  "xous-api-ticktimer",
  "xous-ipc",
 ]
@@ -236,6 +236,7 @@ dependencies = [
  "xous",
  "xous-api-log",
  "xous-api-names",
+ "xous-api-susres 0.9.69 (registry+https://github.com/rust-lang/crates.io-index)",
  "xous-api-ticktimer",
  "zeroize",
 ]
@@ -256,6 +257,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
+name = "base64ct"
+version = "1.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
+
+[[package]]
 name = "bio-lib"
 version = "0.1.0"
 source = "git+https://github.com/betrusted-io/xous-core?rev=ce9a96e16c18aaff69a3a17635c177c3e4026df6#ce9a96e16c18aaff69a3a17635c177c3e4026df6"
@@ -270,7 +277,7 @@ dependencies = [
  "utralib",
  "xous",
  "xous-api-names",
- "xous-api-susres",
+ "xous-api-susres 0.9.69 (git+https://github.com/betrusted-io/xous-core?rev=ce9a96e16c18aaff69a3a17635c177c3e4026df6)",
  "xous-api-ticktimer",
 ]
 
@@ -1070,6 +1077,7 @@ dependencies = [
  "ctutils",
  "hybrid-array",
  "module-lattice",
+ "pkcs8",
  "shake",
  "signature",
  "zeroize",
@@ -1247,6 +1255,16 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pkcs8"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
+dependencies = [
+ "der",
+ "spki",
+]
 
 [[package]]
 name = "polyval"
@@ -1671,6 +1689,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spki"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
+dependencies = [
+ "base64ct",
+ "der",
+]
+
+[[package]]
 name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1983,6 +2011,22 @@ dependencies = [
  "rkyv",
  "xous",
  "xous-api-log",
+ "xous-ipc",
+]
+
+[[package]]
+name = "xous-api-susres"
+version = "0.9.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75320b70ff0b54819167e43611b8ccf8b626cdd768be216fd002673ed9968eef"
+dependencies = [
+ "log",
+ "num-derive",
+ "num-traits",
+ "rkyv",
+ "xous",
+ "xous-api-log",
+ "xous-api-names",
  "xous-ipc",
 ]
 
