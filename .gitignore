@@ -10,3 +10,4 @@ result
 # Tracked: the shell entry point is shared (the global gitignore ignores it).
 !.envrc
 .envrc.local
+.serena/
