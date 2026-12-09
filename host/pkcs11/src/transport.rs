@@ -18,6 +18,10 @@ static NEXT_REQUEST_ID: AtomicU16 = AtomicU16::new(1);
 
 /// How long to wait for the device before giving up.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// How long to wait before the first prompt to the device, and the longest
+/// gap between later ones. See [`Serial`]'s `read`.
+const FIRST_PROMPT: Duration = Duration::from_millis(5);
+const LAST_PROMPT: Duration = Duration::from_millis(250);
 /// How long to wait for the answer to `Reset`, which the device gives at
 /// once.
 const RESET_TIMEOUT: Duration = Duration::from_secs(2);
@@ -127,17 +131,31 @@ impl Serial {
 }
 
 impl Read for &Serial {
+    /// Waits for the device, prompting it now and then.
+    ///
+    /// The chip's USB service hands serial data to the application only when
+    /// more data arrives. Bytes that come in while the application is busy
+    /// with earlier ones sit there until something follows them. So while
+    /// the module waits, it sends a frame delimiter from time to time, which
+    /// the device skips, to push through anything that is stuck.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let mut poll = libc::pollfd {
             fd: self.port.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
-        let millis = self.patience.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let deadline = Instant::now() + self.patience;
+        let mut wait = FIRST_PROMPT;
         loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let millis = wait.min(left).as_millis().max(1) as libc::c_int;
             // SAFETY: the pointer is to one valid pollfd.
             match unsafe { libc::poll(&mut poll, 1, millis) } {
-                0 => return Err(io::ErrorKind::TimedOut.into()),
+                0 if left.is_zero() => return Err(io::ErrorKind::TimedOut.into()),
+                0 => {
+                    (&self.port).write_all(&[0])?;
+                    wait = (wait * 2).min(LAST_PROMPT);
+                }
                 -1 => {
                     let err = io::Error::last_os_error();
                     if err.kind() != io::ErrorKind::Interrupted {

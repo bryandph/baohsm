@@ -47,6 +47,12 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
                 )
             });
         }
+        // A delimiter with nothing before it is not a frame. A host may send
+        // one to close off stray bytes, or to prompt a serial stack that has
+        // data waiting, so it is skipped wherever it turns up.
+        if wire.len() == 1 {
+            continue;
+        }
         started = true;
         let frame = Frame::from_wire(&wire).map_err(invalid)?;
         if let Some(message) = reassembler.push(frame).map_err(invalid)? {
@@ -110,5 +116,22 @@ mod tests {
         let stream = vec![0x55u8; MAX_WIRE * 4];
         let err = read_message(&mut Cursor::new(stream)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn skips_bare_delimiters() {
+        let mut wire = vec![0, 0];
+        write_message(&mut wire, Direction::Request, 3, &vec![7; MAX_PAYLOAD + 10]).unwrap();
+        // One between the two frames of the message as well.
+        let first_end = wire.iter().skip(2).position(|&b| b == 0).unwrap() + 2;
+        wire.insert(first_end + 1, 0);
+        wire.extend_from_slice(&[0, 0]);
+        let mut reader = io::BufReader::new(&wire[..]);
+        let message = read_message(&mut reader).unwrap().unwrap();
+        assert_eq!(
+            (message.request_id, message.body.len()),
+            (3, MAX_PAYLOAD + 10)
+        );
+        assert!(read_message(&mut reader).unwrap().is_none());
     }
 }

@@ -1,0 +1,52 @@
+[package]
+name = "baohsm-xous"
+description = "The baohsm device logic as a Xous application for the Baochip-1x Dabao board"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+# Built on its own, for the chip: `cargo build --release --target
+# riscv32imac-unknown-xous-elf`. The Xous crates are pinned to one revision
+# of xous-core, and the image on the board has to be built from the same one.
+[workspace]
+
+[dependencies]
+baohsm-core = { path = "../core", features = ["std"] }
+baohsm-proto = { path = "../../proto", features = ["std"] }
+getrandom = "=0.2.12"
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+log = "0.4.14"
+xous = "0.9.71"
+xous-names = { package = "xous-api-names", version = "0.9.73" }
+log-server = { package = "xous-api-log", version = "0.1.71" }
+ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
+utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
+bao1x-api = { git = "https://github.com/betrusted-io/xous-core", rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6" }
+bao1x-hal-service = { git = "https://github.com/betrusted-io/xous-core", rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6", features = [
+  "board-dabao",
+] }
+keystore = { git = "https://github.com/betrusted-io/xous-core", rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6", features = [
+  "board-dabao",
+  "bao1x",
+] }
+usb-bao1x = { git = "https://github.com/betrusted-io/xous-core", rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6", features = [
+  "board-dabao",
+  "bao1x",
+] }
+
+# Xous supplies its own getrandom, which asks the chip's generator. The
+# version has to match the copy in xous-core for the patch to apply.
+[patch.crates-io.getrandom]
+git = "https://github.com/betrusted-io/xous-core"
+rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6"
+
+[patch.crates-io.xous]
+git = "https://github.com/betrusted-io/xous-core"
+rev = "ce9a96e16c18aaff69a3a17635c177c3e4026df6"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

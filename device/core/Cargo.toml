@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # An in-memory key store that keeps nothing secret, for the emulator and tests.
 emulation = []
+# The loop that answers requests on a byte stream.
+std = ["baohsm-proto/std"]
 
 [dependencies]
 baohsm-proto.workspace = true

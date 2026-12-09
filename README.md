@@ -27,8 +27,9 @@ post-quantum signatures as that software gains support.
   tests.
 - `host/pkcs11`: a Rust PKCS#11 module that translates Cryptoki calls into the
   protocol. An ssh-agent may follow, on the same protocol.
-- A Xous application for the Dabao will wrap `device/core`, keep keys in the
-  chip's keystore and speak the protocol over USB serial. It is not written yet.
+- `device/xous`: a Xous application for the Dabao that binds `device/core` to the
+  chip's keystore, random number generator and USB serial port. It builds, and has not
+  run on a board yet.
 
 ## Development
 
@@ -57,6 +58,11 @@ default path. To run the emulator as a serial device instead of a socket:
 cargo run -p baohsm-emu -- --pty    # prints a path such as /dev/ttys014
 export BAOHSM_DEVICE=/dev/ttys014
 ```
+
+`build-xous`, in the dev shell, builds the Xous application for the chip. It is outside
+the Cargo workspace because it needs the Xous standard library, which the dev shell
+fetches for its exact Rust version, and because its Xous crates are pinned to one
+revision of xous-core. The image on the board has to be built from that revision.
 
 
 `docs/plan.md` has the plan and what we learned about the chip.

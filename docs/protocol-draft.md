@@ -263,6 +263,11 @@ The serial link:
 - On a serial port the device drops a frame that does not parse and reads the next. The
   host gets no answer to a damaged request and gives up after ten seconds, which ends
   its sessions. Nothing is retried.
+- A frame delimiter with nothing before it is not a frame, and the reader skips it
+  anywhere, also between the frames of one message. The host uses that: while it waits
+  for an answer on a serial port it sends a delimiter after 5 ms and then at growing
+  gaps up to 250 ms. The chip's USB service passes received bytes to the application
+  only when more bytes arrive, so without this a request could sit unseen.
 - The emulator stands in for the port with a pseudo-terminal (`baohsm-emu --pty`). It
   cannot see the host close the port either, so it behaves as the chip will. Baud rate
   and the other line settings mean nothing on USB serial and are left alone.

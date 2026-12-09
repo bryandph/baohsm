@@ -14,8 +14,6 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 use baohsm_core::{Hsm, KeyStore, Platform};
-use baohsm_proto::frame::Direction;
-use baohsm_proto::stdio::{read_message, write_message};
 
 /// A pseudo-terminal pair. The emulator serves on the device end; the host
 /// module opens [`Pty::path`] as it would a serial device.
@@ -95,20 +93,10 @@ impl Pty {
     }
 }
 
-/// Answers requests on a serial port until it fails. A frame that does not
-/// parse is dropped and the next one is read, as the device would do.
+/// Answers requests on the device end of a pseudo-terminal until it fails,
+/// with the same loop the chip runs.
 pub fn serve<P: Platform, K: KeyStore>(port: File, hsm: &mut Hsm<P, K>) -> io::Result<()> {
     let mut reader = BufReader::new(port.try_clone()?);
     let mut writer = port;
-    loop {
-        let message = match read_message(&mut reader) {
-            Ok(Some(message)) if message.direction == Direction::Request => message,
-            Ok(Some(_)) => continue,
-            Ok(None) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => continue,
-            Err(err) => return Err(err),
-        };
-        let reply = hsm.handle_bytes(&message.body);
-        write_message(&mut writer, Direction::Response, message.request_id, &reply)?;
-    }
+    baohsm_core::serve::serial(&mut reader, &mut writer, hsm)
 }

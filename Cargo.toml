@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["proto", "device/core", "device/emu", "host/pkcs11"]
+# The Xous application builds for the chip with its own toolchain and lock file.
+exclude = ["device/xous"]
 
 [workspace.package]
 version = "0.1.0"

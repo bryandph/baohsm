@@ -8,10 +8,14 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(feature = "std")]
+extern crate std;
 
 mod crypto;
 mod objects;
 mod platform;
+#[cfg(feature = "std")]
+pub mod serve;
 mod store;
 mod token;
 
