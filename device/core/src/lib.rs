@@ -21,8 +21,9 @@ use alloc::vec::Vec;
 
 use baohsm_proto::frame;
 use baohsm_proto::message::{
-    self, ErrorCode, HelloInfo, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN,
-    MAX_RANDOM, ObjectInfo, Request, Response, Role, StatusInfo, Usage, Version,
+    self, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_KEY_ID_LEN, MAX_LABEL_LEN,
+    MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
+    Version,
 };
 use zeroize::Zeroizing;
 
@@ -147,9 +148,18 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 .and_then(|(_, key)| crypto::aes_gcm_decrypt(&key, &nonce, &aad, &ciphertext))
                 .map(Response::Data),
             Request::EcdsaSign { handle, digest } => self
-                .key(handle, |kind| kind != KeyKind::Aes256, |usage| usage.sign)
+                .key(
+                    handle,
+                    |kind| kind.family() == KeyFamily::Ec,
+                    |usage| usage.sign,
+                )
                 .and_then(|(kind, key)| crypto::ecdsa_sign(kind, &key, &digest))
                 .map(Response::Data),
+            Request::MlDsaSign {
+                handle,
+                context,
+                message,
+            } => self.ml_dsa_sign(handle, &context, &message),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -334,9 +344,9 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         if label.len() > MAX_OBJECT_LABEL_LEN || key_id.len() > MAX_KEY_ID_LEN {
             return Err(ErrorCode::InvalidArgument);
         }
-        let usage_fits = match kind {
-            KeyKind::Aes256 => !(usage.sign || usage.verify),
-            KeyKind::EcP256 | KeyKind::EcP384 => {
+        let usage_fits = match kind.family() {
+            KeyFamily::Aes => !(usage.sign || usage.verify),
+            KeyFamily::Ec | KeyFamily::MlDsa => {
                 !(usage.encrypt || usage.decrypt || usage.wrap || usage.unwrap)
             }
         };
@@ -394,6 +404,27 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     fn get_object(&self, handle: u32) -> Result<Response, ErrorCode> {
         self.require_user()?;
         Ok(Response::Object(self.objects()?.get(handle)?.clone()))
+    }
+
+    fn ml_dsa_sign(
+        &mut self,
+        handle: u32,
+        context: &[u8],
+        message: &[u8],
+    ) -> Result<Response, ErrorCode> {
+        let (kind, seed) = self.key(
+            handle,
+            |kind| kind.family() == KeyFamily::MlDsa,
+            |usage| usage.sign,
+        )?;
+        // Fresh randomness in every signature, as the standard recommends.
+        // It also blunts attacks that make the device sign the same message
+        // twice while disturbing it.
+        let mut randomness = Zeroizing::new([0u8; 32]);
+        self.platform
+            .fill_random(&mut randomness[..])
+            .map_err(|_| ErrorCode::Device)?;
+        crypto::ml_dsa_sign(kind, &seed, context, message, &randomness).map(Response::Data)
     }
 
     /// Fetches a key for one operation, if the user is logged in, the key is
@@ -1221,6 +1252,75 @@ mod tests {
         assert_eq!(hsm.handle(short), error(ErrorCode::InvalidArgument));
         assert_eq!(hsm.handle(Request::Logout), Response::Ok);
         assert_eq!(sign(&mut hsm, ec.handle), error(ErrorCode::NotLoggedIn));
+    }
+
+    #[test]
+    fn ml_dsa_keys_sign_and_survive_a_restart() {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+        let mut hsm = unlocked();
+        let key = object(generate(&mut hsm, KeyKind::MlDsa65, "pq-ca"));
+        assert_eq!(key.public.len(), 1952);
+        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let sign = |hsm: &mut TestHsm, handle, message: &[u8]| {
+            hsm.handle(Request::MlDsaSign {
+                handle,
+                context: b"ctx".to_vec(),
+                message: message.to_vec(),
+            })
+        };
+        let verify = |signature: &[u8], message: &[u8]| {
+            let public = EncodedVerifyingKey::<MlDsa65>::try_from(key.public.as_slice()).unwrap();
+            let encoded = EncodedSignature::<MlDsa65>::try_from(signature).unwrap();
+            let signature = Signature::<MlDsa65>::decode(&encoded).unwrap();
+            VerifyingKey::<MlDsa65>::decode(&public)
+                .verify_with_context(message, b"ctx", &signature)
+        };
+
+        let Response::Data(first) = sign(&mut hsm, key.handle, b"message") else {
+            panic!("expected a signature");
+        };
+        assert_eq!(first.len(), 3309);
+        assert!(verify(&first, b"message"));
+        assert!(!verify(&first, b"another message"));
+        // Each signature uses fresh randomness.
+        let Response::Data(second) = sign(&mut hsm, key.handle, b"message") else {
+            panic!("expected a signature");
+        };
+        assert_ne!(first, second);
+        assert!(verify(&second, b"message"));
+
+        assert_eq!(
+            sign(&mut hsm, ec, b"message"),
+            error(ErrorCode::KeyTypeMismatch)
+        );
+        let ecdsa = Request::EcdsaSign {
+            handle: key.handle,
+            digest: vec![1; 32],
+        };
+        assert_eq!(hsm.handle(ecdsa), error(ErrorCode::KeyTypeMismatch));
+        let long_context = Request::MlDsaSign {
+            handle: key.handle,
+            context: vec![0; 256],
+            message: vec![],
+        };
+        assert_eq!(hsm.handle(long_context), error(ErrorCode::InvalidArgument));
+
+        // The same key comes back from its stored seed.
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            object(hsm.handle(Request::GetObject { handle: key.handle })),
+            key
+        );
+        let Response::Data(third) = sign(&mut hsm, key.handle, b"after restart") else {
+            panic!("expected a signature");
+        };
+        assert!(verify(&third, b"after restart"));
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            sign(&mut hsm, key.handle, b"m"),
+            error(ErrorCode::NotLoggedIn)
+        );
     }
 
     #[test]

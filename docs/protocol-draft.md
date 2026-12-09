@@ -135,7 +135,7 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 
 `proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
 `InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject`,
-`DestroyObject`, `AesGcmEncrypt`, `AesGcmDecrypt` and `EcdsaSign`. The frame header and limits are as described
+`DestroyObject`, `AesGcmEncrypt`, `AesGcmDecrypt`, `EcdsaSign` and `MlDsaSign`. The frame header and limits are as described
 above; the COBS layer is our own, about 60 lines.
 
 `device/core` keeps the token label, the two PINs and their failure counts. The rules:
@@ -154,8 +154,9 @@ above; the COBS layer is our own, about 60 lines.
 
 Keys:
 
-- The device generates AES-256 keys and P-256 and P-384 key pairs. AES keys encrypt and
-  decrypt with AES-GCM. Elliptic-curve keys sign with ECDSA.
+- The device generates AES-256 keys, P-256 and P-384 key pairs, and ML-DSA-44, ML-DSA-65
+  and ML-DSA-87 key pairs. AES keys encrypt and decrypt with AES-GCM. Elliptic-curve
+  keys sign with ECDSA. ML-DSA keys sign with ML-DSA.
 - Only the logged-in user can create, see or destroy keys. The security officer cannot.
 - A key never leaves the device. What the host can read is the label, the identifier,
   the usage flags and, for a pair, the public point.
@@ -189,6 +190,27 @@ ECDSA:
   sending the digest. Only single-call `C_Sign` is implemented.
 - There is no `C_Verify`. Verification needs only the public key and is done in software
   by whoever relies on the signature.
+
+ML-DSA (FIPS 204):
+
+- A key is stored as its 32-byte seed, so it takes one storage extent like any other key.
+  The full private key is expanded from the seed for each signature and the public key
+  is derived from it when the device starts.
+- The device signs the message itself, not a digest, so the whole message crosses the
+  link. It is limited to 12 KiB, the same as AES-GCM data. This is the pure form of
+  ML-DSA. The pre-hashed form (`CKM_HASH_ML_DSA`), which would lift the limit, is not
+  implemented.
+- Every signature mixes in 32 fresh bytes from the device's random number generator.
+  Deterministic signing is not offered, and a caller that requires it
+  (`CKH_DETERMINISTIC_REQUIRED`) is refused.
+- The context string of the standard, up to 255 bytes, is passed through. The module
+  reads it from `CK_SIGN_ADDITIONAL_CONTEXT`; with no mechanism parameter it is empty.
+- The module offers `CKM_ML_DSA_KEY_PAIR_GEN` and `CKM_ML_DSA`. The parameter set comes
+  from `CKA_PARAMETER_SET` in the generation template. The public key is the `CKA_VALUE`
+  of the public key object. `CKA_SEED` and the private `CKA_VALUE` cannot be read.
+- The arithmetic is the RustCrypto `ml-dsa` crate, version 0.1. It has not been
+  independently audited. Its speed, stack use and resistance to side channels on the
+  chip are not measured.
 
 The PKCS#11 module shows a pair as a private key object and a public key object, and an
 AES key as one secret key object. Every key is a token object, private, sensitive and
@@ -261,8 +283,15 @@ and the key `pkcs11:id=7001;object=root-ca`. A running `step-ca` has not been tr
 Signatures made through `pkcs11-tool` with `ECDSA` and `ECDSA-SHA384` also verify with
 OpenSSL against the exported public key.
 
+ML-DSA keys were made and used through the module by a short script calling the PKCS#11
+functions directly, for all three parameter sets, with and without a context string.
+OpenSSL 3.6 verifies every signature and rejects a changed message or context.
+`pkcs11-tool` from OpenSC 0.27 has no ML-DSA support, and no application has been tried:
+OpenBao's external keys would be the first.
+
 Not done: the device reads and unwraps every key record when it starts, to build its
-index, which will be slow on the chip. Slots that hold a damaged key record are reused
+index, which will be slow on the chip, more so for ML-DSA keys, whose public key has to
+be recomputed from the seed. Slots that hold a damaged key record are reused
 silently; nothing reports them. A failed login costs two storage writes and a good one two more, which matters
 for the chip's write endurance and needs a design before real hardware. PINs are hashed
 with one round of salted SHA-256 inside the wrapped record, which is only as strong as

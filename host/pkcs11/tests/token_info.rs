@@ -411,7 +411,7 @@ fn drives_the_emulated_token() {
         unsafe { list.C_GetMechanismList.unwrap()(SLOT_ID, ptr::null_mut(), &mut count) },
         CKR_OK
     );
-    assert_eq!(count, 7);
+    assert_eq!(count, 9);
 
     // Sessions work on a fresh token, but nobody can log in.
     let session = api.open(RW).unwrap();
@@ -740,6 +740,134 @@ fn drives_the_emulated_token() {
     assert_eq!(
         unsafe { list.C_Sign.unwrap()(second, ptr::null_mut(), 0, ptr::null_mut(), &mut len) },
         CKR_OPERATION_NOT_INITIALIZED
+    );
+
+    // ML-DSA: generate a pair, read the public key, sign, and verify in
+    // software.
+    let set = CKP_ML_DSA_65.to_ne_bytes();
+    let mut pq_public_template = [
+        attr(CKA_TOKEN, &[CK_TRUE]),
+        attr(CKA_PARAMETER_SET, &set),
+        attr(CKA_VERIFY, &[CK_TRUE]),
+    ];
+    let mut pq_private_template = [
+        attr(CKA_TOKEN, &[CK_TRUE]),
+        attr(CKA_SIGN, &[CK_TRUE]),
+        attr(CKA_LABEL, b"pq-ca"),
+    ];
+    let mut mechanism = CK_MECHANISM {
+        mechanism: CKM_ML_DSA_KEY_PAIR_GEN,
+        pParameter: ptr::null_mut(),
+        ulParameterLen: 0,
+    };
+    let (mut pq_public, mut pq_private) = (0, 0);
+    let rv = unsafe {
+        list.C_GenerateKeyPair.unwrap()(
+            session,
+            &mut mechanism,
+            pq_public_template.as_mut_ptr(),
+            3,
+            pq_private_template.as_mut_ptr(),
+            3,
+            &mut pq_public,
+            &mut pq_private,
+        )
+    };
+    assert_eq!(rv, CKR_OK);
+    let ml_dsa_type = CKK_ML_DSA.to_ne_bytes();
+    assert_eq!(
+        api.find(second, &mut [attr(CKA_KEY_TYPE, &ml_dsa_type)]),
+        [pq_private, pq_public]
+    );
+    assert_eq!(
+        api.get(second, pq_public, CKA_PARAMETER_SET),
+        Ok(set.to_vec())
+    );
+    assert_eq!(
+        api.get(second, pq_private, CKA_VALUE),
+        Err(CKR_ATTRIBUTE_SENSITIVE)
+    );
+    assert_eq!(
+        api.get(second, pq_private, CKA_SEED),
+        Err(CKR_ATTRIBUTE_SENSITIVE)
+    );
+    let pq_key = api.get(second, pq_public, CKA_VALUE).unwrap();
+    assert_eq!(pq_key.len(), 1952);
+    {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+        let encoded = EncodedVerifyingKey::<MlDsa65>::try_from(pq_key.as_slice()).unwrap();
+        let verifying = VerifyingKey::<MlDsa65>::decode(&encoded);
+        let parse = |signature: &[u8]| {
+            let encoded = EncodedSignature::<MlDsa65>::try_from(signature).unwrap();
+            Signature::<MlDsa65>::decode(&encoded).unwrap()
+        };
+        // No parameter: an empty context.
+        let signature = sign(second, CKM_ML_DSA, pq_private, b"a certificate").unwrap();
+        assert_eq!(signature.len(), 3309);
+        assert!(verifying.verify_with_context(b"a certificate", b"", &parse(&signature)));
+        assert!(!verifying.verify_with_context(b"another", b"", &parse(&signature)));
+
+        // With a context string.
+        let mut context = *b"issuer";
+        let mut params = CK_SIGN_ADDITIONAL_CONTEXT {
+            hedgeVariant: CKH_HEDGE_REQUIRED,
+            pContext: context.as_mut_ptr(),
+            ulContextLen: context.len() as CK_ULONG,
+        };
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_ML_DSA,
+            pParameter: ptr::addr_of_mut!(params).cast(),
+            ulParameterLen: size_of::<CK_SIGN_ADDITIONAL_CONTEXT>() as CK_ULONG,
+        };
+        let sign_init = list.C_SignInit.unwrap();
+        assert_eq!(
+            unsafe { sign_init(second, &mut mechanism, pq_private) },
+            CKR_OK
+        );
+        let mut signature = vec![0u8; 3309];
+        let mut len = signature.len() as CK_ULONG;
+        let mut message = *b"with context";
+        let rv = unsafe {
+            list.C_Sign.unwrap()(
+                second,
+                message.as_mut_ptr(),
+                12,
+                signature.as_mut_ptr(),
+                &mut len,
+            )
+        };
+        assert_eq!((rv, len), (CKR_OK, 3309));
+        assert!(verifying.verify_with_context(b"with context", b"issuer", &parse(&signature)));
+        assert!(!verifying.verify_with_context(b"with context", b"", &parse(&signature)));
+
+        // Deterministic signing is not offered.
+        let params = mechanism.pParameter.cast::<CK_SIGN_ADDITIONAL_CONTEXT>();
+        unsafe { (*params).hedgeVariant = CKH_DETERMINISTIC_REQUIRED };
+        assert_eq!(
+            unsafe { sign_init(second, &mut mechanism, pq_private) },
+            CKR_MECHANISM_PARAM_INVALID
+        );
+    }
+    // Each algorithm signs only with its own keys.
+    assert_eq!(
+        sign(second, CKM_ECDSA, pq_private, &[0; 48]),
+        Err(CKR_KEY_TYPE_INCONSISTENT)
+    );
+    assert_eq!(
+        sign(second, CKM_ML_DSA, private, b"m"),
+        Err(CKR_KEY_TYPE_INCONSISTENT)
+    );
+    assert_eq!(
+        sign(second, CKM_ML_DSA, pq_public, b"m"),
+        Err(CKR_KEY_TYPE_INCONSISTENT)
+    );
+    assert_eq!(
+        sign(second, CKM_ML_DSA, pq_private, &[0; 12 * 1024 + 1]),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    assert_eq!(
+        unsafe { list.C_DestroyObject.unwrap()(session, pq_private) },
+        CKR_OK
     );
 
     // Destroying goes through the private key and needs a read-write session.

@@ -19,6 +19,7 @@ subtle.workspace = true
 p256.workspace = true
 p384.workspace = true
 zeroize.workspace = true
+ml-dsa.workspace = true
 aes-gcm.workspace = true
 
 [lints]

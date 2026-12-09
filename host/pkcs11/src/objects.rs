@@ -16,7 +16,7 @@
 use std::mem::size_of;
 use std::slice;
 
-use baohsm_proto::message::{KeyKind, ObjectInfo, Usage};
+use baohsm_proto::message::{KeyFamily, KeyKind, ObjectInfo, Usage};
 use cryptoki_sys::*;
 
 /// DER encoding of the named-curve object identifiers.
@@ -64,7 +64,7 @@ pub fn objects_of(info: ObjectInfo) -> Vec<Object> {
             info,
             class: Class::Secret,
         }],
-        KeyKind::EcP256 | KeyKind::EcP384 => vec![
+        _ => vec![
             Object {
                 info: info.clone(),
                 class: Class::Private,
@@ -114,9 +114,28 @@ fn number(value: CK_ULONG) -> Value {
 
 fn curve_oid(kind: KeyKind) -> Option<&'static [u8]> {
     match kind {
-        KeyKind::Aes256 => None,
         KeyKind::EcP256 => Some(OID_P256),
         KeyKind::EcP384 => Some(OID_P384),
+        _ => None,
+    }
+}
+
+fn parameter_set(kind: KeyKind) -> Option<CK_ULONG> {
+    match kind {
+        KeyKind::MlDsa44 => Some(CKP_ML_DSA_44),
+        KeyKind::MlDsa65 => Some(CKP_ML_DSA_65),
+        KeyKind::MlDsa87 => Some(CKP_ML_DSA_87),
+        _ => None,
+    }
+}
+
+/// The ML-DSA variant a `CKA_PARAMETER_SET` value names.
+fn kind_from_parameter_set(set: CK_ULONG) -> Result<KeyKind, CK_RV> {
+    match set {
+        CKP_ML_DSA_44 => Ok(KeyKind::MlDsa44),
+        CKP_ML_DSA_65 => Ok(KeyKind::MlDsa65),
+        CKP_ML_DSA_87 => Ok(KeyKind::MlDsa87),
+        _ => Err(CKR_ATTRIBUTE_VALUE_INVALID),
     }
 }
 
@@ -149,18 +168,23 @@ impl Object {
             self.class == Class::Private,
             self.class == Class::Public,
         );
-        let elliptic = !secret;
+        let family = info.kind.family();
+        let (elliptic, lattice) = (family == KeyFamily::Ec, family == KeyFamily::MlDsa);
         match kind {
             CKA_CLASS => number(match self.class {
                 Class::Secret => CKO_SECRET_KEY,
                 Class::Private => CKO_PRIVATE_KEY,
                 Class::Public => CKO_PUBLIC_KEY,
             }),
-            CKA_KEY_TYPE => number(if secret { CKK_AES } else { CKK_EC }),
-            CKA_KEY_GEN_MECHANISM => number(if secret {
-                CKM_AES_KEY_GEN
-            } else {
-                CKM_EC_KEY_PAIR_GEN
+            CKA_KEY_TYPE => number(match family {
+                KeyFamily::Aes => CKK_AES,
+                KeyFamily::Ec => CKK_EC,
+                KeyFamily::MlDsa => CKK_ML_DSA,
+            }),
+            CKA_KEY_GEN_MECHANISM => number(match family {
+                KeyFamily::Aes => CKM_AES_KEY_GEN,
+                KeyFamily::Ec => CKM_EC_KEY_PAIR_GEN,
+                KeyFamily::MlDsa => CKM_ML_DSA_KEY_PAIR_GEN,
             }),
             CKA_LABEL => Value::Bytes(info.label.as_bytes().to_vec()),
             CKA_ID => Value::Bytes(info.key_id.clone()),
@@ -176,6 +200,10 @@ impl Object {
             }
             CKA_EXTRACTABLE | CKA_WRAP_WITH_TRUSTED if !public => boolean(false),
             CKA_VALUE if !public => Value::Sensitive,
+            // The value of an ML-DSA public key object is the public key.
+            CKA_VALUE if lattice => Value::Bytes(info.public.clone()),
+            CKA_SEED if private && lattice => Value::Sensitive,
+            CKA_PARAMETER_SET if lattice => parameter_set(info.kind).map_or(Value::Absent, number),
 
             CKA_ENCRYPT if !private => boolean(secret && usage.encrypt),
             CKA_WRAP if !private => boolean(secret && usage.wrap),
@@ -191,7 +219,7 @@ impl Object {
             CKA_EC_PARAMS if elliptic => {
                 curve_oid(info.kind).map_or(Value::Absent, |oid| Value::Bytes(oid.to_vec()))
             }
-            CKA_EC_POINT if public => ec_point(&info.public),
+            CKA_EC_POINT if public && elliptic => ec_point(&info.public),
             _ => Value::Absent,
         }
     }
@@ -251,6 +279,7 @@ pub struct Spec {
     pub unwrap: Option<bool>,
     pub value_len: Option<CK_ULONG>,
     pub ec_params: Option<Vec<u8>>,
+    pub parameter_set: Option<CK_ULONG>,
 }
 
 fn read_bool(value: &[u8]) -> Result<bool, CK_RV> {
@@ -322,6 +351,7 @@ impl Spec {
                 CKA_UNWRAP => spec.unwrap = Some(read_bool(value)?),
                 CKA_VALUE_LEN => spec.value_len = Some(read_number(value)?),
                 CKA_EC_PARAMS => spec.ec_params = Some(value.to_vec()),
+                CKA_PARAMETER_SET => spec.parameter_set = Some(read_number(value)?),
 
                 // Asking for less protection than the token gives is allowed.
                 // See the module comment.
@@ -353,7 +383,10 @@ impl Spec {
 
     /// The device request for an AES key.
     pub fn aes(self) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
-        if self.key_type.is_some_and(|kind| kind != CKK_AES) || self.ec_params.is_some() {
+        if self.key_type.is_some_and(|kind| kind != CKK_AES)
+            || self.ec_params.is_some()
+            || self.parameter_set.is_some()
+        {
             return Err(CKR_TEMPLATE_INCONSISTENT);
         }
         match self.value_len {
@@ -380,25 +413,25 @@ impl Spec {
         ))
     }
 
-    /// The device request for an elliptic-curve pair, from the public and
-    /// private templates. The pair is one key on the device, so it has one
-    /// label and one identifier.
-    pub fn ec_pair(
-        public: Self,
-        private: Self,
-    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
-        for spec in [&public, &private] {
-            if spec.key_type.is_some_and(|kind| kind != CKK_EC) || spec.value_len.is_some() {
+    /// What the two templates of a signing key pair agree on: the label,
+    /// the identifier and the usage. The pair is one key on the device, so
+    /// it has one label and one identifier.
+    fn pair(
+        public: &mut Self,
+        private: &mut Self,
+        key_type: CK_ULONG,
+    ) -> Result<(String, Vec<u8>, Usage), CK_RV> {
+        for spec in [&*public, &*private] {
+            if spec.key_type.is_some_and(|kind| kind != key_type) || spec.value_len.is_some() {
                 return Err(CKR_TEMPLATE_INCONSISTENT);
             }
             if Self::any(&[spec.encrypt, spec.decrypt, spec.wrap, spec.unwrap]) {
                 return Err(CKR_ATTRIBUTE_VALUE_INVALID);
             }
         }
-        if Self::any(&[public.sign, private.verify]) || private.ec_params.is_some() {
+        if Self::any(&[public.sign, private.verify]) {
             return Err(CKR_TEMPLATE_INCONSISTENT);
         }
-        let kind = curve_from_params(&public.ec_params.ok_or(CKR_TEMPLATE_INCOMPLETE)?)?;
         fn agreed<T: PartialEq + Default>(a: Option<T>, b: Option<T>) -> Result<T, CK_RV> {
             match (a, b) {
                 (Some(a), Some(b)) if a != b => Err(CKR_TEMPLATE_INCONSISTENT),
@@ -411,11 +444,45 @@ impl Spec {
             ..Usage::default()
         };
         Ok((
-            kind,
-            agreed(private.label, public.label)?,
-            agreed(private.key_id, public.key_id)?,
+            agreed(private.label.take(), public.label.take())?,
+            agreed(private.key_id.take(), public.key_id.take())?,
             usage,
         ))
+    }
+
+    /// The device request for an elliptic-curve pair, from the public and
+    /// private templates.
+    pub fn ec_pair(
+        mut public: Self,
+        mut private: Self,
+    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        let (label, key_id, usage) = Self::pair(&mut public, &mut private, CKK_EC)?;
+        if private.ec_params.is_some()
+            || public.parameter_set.is_some()
+            || private.parameter_set.is_some()
+        {
+            return Err(CKR_TEMPLATE_INCONSISTENT);
+        }
+        let kind = curve_from_params(&public.ec_params.ok_or(CKR_TEMPLATE_INCOMPLETE)?)?;
+        Ok((kind, label, key_id, usage))
+    }
+
+    /// The device request for an ML-DSA pair. The parameter set normally
+    /// comes in the public template; if both templates give one they must
+    /// agree.
+    pub fn ml_dsa_pair(
+        mut public: Self,
+        mut private: Self,
+    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        let (label, key_id, usage) = Self::pair(&mut public, &mut private, CKK_ML_DSA)?;
+        if public.ec_params.is_some() || private.ec_params.is_some() {
+            return Err(CKR_TEMPLATE_INCONSISTENT);
+        }
+        let set = match (public.parameter_set, private.parameter_set) {
+            (Some(a), Some(b)) if a != b => return Err(CKR_TEMPLATE_INCONSISTENT),
+            (a, b) => a.or(b).ok_or(CKR_TEMPLATE_INCOMPLETE)?,
+        };
+        Ok((kind_from_parameter_set(set)?, label, key_id, usage))
     }
 }
 
@@ -584,5 +651,77 @@ mod tests {
             pair(&[(CKA_EC_PARAMS, OID_P384), (CKA_ENCRYPT, TRUE)], private).err(),
             Some(CKR_ATTRIBUTE_VALUE_INVALID)
         );
+    }
+
+    #[test]
+    fn ml_dsa_objects_and_templates() {
+        let info = ObjectInfo {
+            handle: 6,
+            kind: KeyKind::MlDsa65,
+            label: "pq".into(),
+            key_id: vec![],
+            usage: Usage {
+                sign: true,
+                verify: true,
+                ..Usage::default()
+            },
+            public: vec![7; 1952],
+        };
+        let objects = objects_of(info);
+        let (private, public) = (&objects[0], &objects[1]);
+        assert_eq!(private.attribute(CKA_KEY_TYPE), number(CKK_ML_DSA));
+        assert_eq!(public.attribute(CKA_PARAMETER_SET), number(CKP_ML_DSA_65));
+        assert_eq!(public.attribute(CKA_VALUE), Value::Bytes(vec![7; 1952]));
+        assert_eq!(private.attribute(CKA_VALUE), Value::Sensitive);
+        assert_eq!(private.attribute(CKA_SEED), Value::Sensitive);
+        assert_eq!(public.attribute(CKA_SEED), Value::Absent);
+        assert_eq!(public.attribute(CKA_EC_POINT), Value::Absent);
+        assert_eq!(public.attribute(CKA_EC_PARAMS), Value::Absent);
+
+        let pair = |public: &[(CK_ATTRIBUTE_TYPE, &[u8])],
+                    private: &[(CK_ATTRIBUTE_TYPE, &[u8])]| {
+            Spec::ml_dsa_pair(
+                Spec::parse(public, Class::Public)?,
+                Spec::parse(private, Class::Private)?,
+            )
+        };
+        let (set87, set44) = (CKP_ML_DSA_87.to_ne_bytes(), CKP_ML_DSA_44.to_ne_bytes());
+        let private: &[(CK_ATTRIBUTE_TYPE, &[u8])] = &[(CKA_TOKEN, TRUE), (CKA_LABEL, b"pq")];
+        let (kind, label, _, usage) = pair(&[(CKA_PARAMETER_SET, &set87)], private).unwrap();
+        assert_eq!((kind, label.as_str()), (KeyKind::MlDsa87, "pq"));
+        assert!(usage.sign && usage.verify);
+        assert_eq!(pair(&[], private).err(), Some(CKR_TEMPLATE_INCOMPLETE));
+        let unknown = (99 as CK_ULONG).to_ne_bytes();
+        assert_eq!(
+            pair(&[(CKA_PARAMETER_SET, &unknown)], private).err(),
+            Some(CKR_ATTRIBUTE_VALUE_INVALID)
+        );
+        assert_eq!(
+            pair(
+                &[(CKA_PARAMETER_SET, &set87)],
+                &[(CKA_TOKEN, TRUE), (CKA_PARAMETER_SET, &set44)]
+            )
+            .err(),
+            Some(CKR_TEMPLATE_INCONSISTENT)
+        );
+        // A curve has no place in an ML-DSA template, nor a parameter set in
+        // an elliptic-curve one.
+        assert_eq!(
+            pair(
+                &[(CKA_PARAMETER_SET, &set87), (CKA_EC_PARAMS, OID_P256)],
+                private
+            )
+            .err(),
+            Some(CKR_TEMPLATE_INCONSISTENT)
+        );
+        let ec = Spec::ec_pair(
+            Spec::parse(
+                &[(CKA_EC_PARAMS, OID_P256), (CKA_PARAMETER_SET, &set87)],
+                Class::Public,
+            )
+            .unwrap(),
+            Spec::parse(private, Class::Private).unwrap(),
+        );
+        assert_eq!(ec.err(), Some(CKR_TEMPLATE_INCONSISTENT));
     }
 }

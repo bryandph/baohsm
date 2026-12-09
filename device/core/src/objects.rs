@@ -48,12 +48,15 @@ pub fn secret_len(kind: KeyKind) -> usize {
     match kind {
         KeyKind::Aes256 | KeyKind::EcP256 => 32,
         KeyKind::EcP384 => 48,
+        // An ML-DSA key is stored as the seed it is expanded from.
+        KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => 32,
     }
 }
 
 /// The public half of a key: the uncompressed SEC1 point for an
-/// elliptic-curve key, nothing for a symmetric one. `None` means the secret
-/// is not a valid private key for the curve.
+/// elliptic-curve key, the encoded public key for an ML-DSA key, nothing for
+/// a symmetric one. `None` means the secret is not a valid private key of
+/// that kind.
 pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
     match kind {
         KeyKind::Aes256 => (secret.len() == secret_len(kind)).then(Vec::new),
@@ -66,6 +69,9 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
             use p384::elliptic_curve::sec1::ToSec1Point;
             let key = p384::SecretKey::from_slice(secret).ok()?;
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
+        }
+        KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
+            crate::crypto::ml_dsa_public(kind, secret)
         }
     }
 }

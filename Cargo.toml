@@ -40,6 +40,7 @@ aes-gcm = { version = "0.11", default-features = false, features = [
   "aes",
   "alloc",
 ] }
+ml-dsa = { version = "0.1", default-features = false }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 # The PKCS#11 module is loaded into other programs. A panic must not unwind

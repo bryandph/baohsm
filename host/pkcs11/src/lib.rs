@@ -25,8 +25,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use baohsm_proto::message::{
     ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HelloInfo, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
-    MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN,
-    ObjectInfo, Request, Response, Role, StatusInfo, Usage,
+    MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_ML_DSA_CONTEXT_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN,
+    MAX_RANDOM, MIN_PIN_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
 };
 use baohsm_proto::stdio::default_socket_path;
 use cryptoki_sys::*;
@@ -53,8 +53,14 @@ struct Sign {
     key: u32,
     /// Length of the signature this key makes, in bytes.
     signature_len: usize,
-    /// The hash the mechanism applies to the data first, if any.
-    hash: Option<Hash>,
+    scheme: Scheme,
+}
+
+enum Scheme {
+    /// ECDSA, with the hash the mechanism applies to the data first, if any.
+    Ecdsa(Option<Hash>),
+    /// ML-DSA in its pure form, with the context string.
+    MlDsa(Vec<u8>),
 }
 
 #[derive(Clone, Copy)]
@@ -486,6 +492,8 @@ const MECHANISMS: &[CK_MECHANISM_TYPE] = &[
     CKM_ECDSA_SHA256,
     CKM_ECDSA_SHA384,
     CKM_ECDSA_SHA512,
+    CKM_ML_DSA_KEY_PAIR_GEN,
+    CKM_ML_DSA,
 ];
 
 /// The hash an ECDSA mechanism applies before signing. The outer `None`
@@ -522,6 +530,17 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
                 ulMinKeySize: objects::AES_KEY_LEN,
                 ulMaxKeySize: objects::AES_KEY_LEN,
                 flags: CKF_HW | CKF_ENCRYPT | CKF_DECRYPT,
+            },
+            // PKCS#11 does not use the key size fields for ML-DSA.
+            CKM_ML_DSA_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                ulMinKeySize: 0,
+                ulMaxKeySize: 0,
+                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+            },
+            CKM_ML_DSA => CK_MECHANISM_INFO {
+                ulMinKeySize: 0,
+                ulMaxKeySize: 0,
+                flags: CKF_HW | CKF_SIGN,
             },
             mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
                 ulMinKeySize: 256,
@@ -923,10 +942,12 @@ pub unsafe extern "C" fn C_GenerateKeyPair(
         if public_key.is_null() || private_key.is_null() {
             return Err(CKR_ARGUMENTS_BAD);
         }
-        if mechanism != CKM_EC_KEY_PAIR_GEN {
-            return Err(CKR_MECHANISM_INVALID);
-        }
-        let spec = objects::Spec::ec_pair(
+        let build = match mechanism {
+            CKM_EC_KEY_PAIR_GEN => objects::Spec::ec_pair,
+            CKM_ML_DSA_KEY_PAIR_GEN => objects::Spec::ml_dsa_pair,
+            _ => return Err(CKR_MECHANISM_INVALID),
+        };
+        let spec = build(
             objects::Spec::parse(&public, objects::Class::Public)?,
             objects::Spec::parse(&private, objects::Class::Private)?,
         )?;
@@ -1364,6 +1385,38 @@ pub unsafe extern "C" fn C_Decrypt(
     })
 }
 
+/// Reads the context string from an ML-DSA mechanism. The parameter is
+/// optional; without it the context is empty.
+unsafe fn ml_dsa_context(mechanism: &CK_MECHANISM) -> Result<Vec<u8>, CK_RV> {
+    let invalid = CKR_MECHANISM_PARAM_INVALID;
+    if mechanism.pParameter.is_null() {
+        return if mechanism.ulParameterLen == 0 {
+            Ok(Vec::new())
+        } else {
+            Err(invalid)
+        };
+    }
+    if mechanism.ulParameterLen as usize != std::mem::size_of::<CK_SIGN_ADDITIONAL_CONTEXT>() {
+        return Err(invalid);
+    }
+    // SAFETY: the caller passes a parameter of the size it states.
+    let params = unsafe { &*mechanism.pParameter.cast::<CK_SIGN_ADDITIONAL_CONTEXT>() };
+    // The device always mixes in fresh randomness. A caller that insists on
+    // deterministic signatures cannot have them.
+    if params.hedgeVariant != CKH_HEDGE_PREFERRED && params.hedgeVariant != CKH_HEDGE_REQUIRED {
+        return Err(invalid);
+    }
+    let len = params.ulContextLen as usize;
+    if len > MAX_ML_DSA_CONTEXT_LEN || (params.pContext.is_null() && len != 0) {
+        return Err(invalid);
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the caller passes a context of the length it states.
+    Ok(unsafe { slice::from_raw_parts(params.pContext, len).to_vec() })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn C_SignInit(
     session: CK_SESSION_HANDLE,
@@ -1374,9 +1427,17 @@ pub unsafe extern "C" fn C_SignInit(
         if module.session(session)?.sign.is_some() {
             return Err(CKR_OPERATION_ACTIVE);
         }
-        // SAFETY: forwarded from the caller.
-        let mechanism = unsafe { mechanism_type(mechanism)? };
-        let hash = ecdsa_hash(mechanism).ok_or(CKR_MECHANISM_INVALID)?;
+        if mechanism.is_null() {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        // SAFETY: the caller passes a valid mechanism.
+        let mechanism = unsafe { &*mechanism };
+        let scheme = match (mechanism.mechanism, ecdsa_hash(mechanism.mechanism)) {
+            (_, Some(hash)) => Scheme::Ecdsa(hash),
+            // SAFETY: forwarded from the caller.
+            (CKM_ML_DSA, None) => Scheme::MlDsa(unsafe { ml_dsa_context(mechanism)? }),
+            _ => return Err(CKR_MECHANISM_INVALID),
+        };
         if module.login != Some(Role::User) {
             return Err(CKR_USER_NOT_LOGGED_IN);
         }
@@ -1384,10 +1445,16 @@ pub unsafe extern "C" fn C_SignInit(
             CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
             code => code,
         })?;
-        // Only a private key signs. The public half and AES keys do not.
-        let signature_len = match (object.class, object.info.kind) {
-            (objects::Class::Private, KeyKind::EcP256) => 64,
-            (objects::Class::Private, KeyKind::EcP384) => 96,
+        // Only a private key signs, and only with its own algorithm.
+        if object.class != objects::Class::Private {
+            return Err(CKR_KEY_TYPE_INCONSISTENT);
+        }
+        let signature_len = match (&scheme, object.info.kind) {
+            (Scheme::Ecdsa(_), KeyKind::EcP256) => 64,
+            (Scheme::Ecdsa(_), KeyKind::EcP384) => 96,
+            (Scheme::MlDsa(_), KeyKind::MlDsa44) => 2420,
+            (Scheme::MlDsa(_), KeyKind::MlDsa65) => 3309,
+            (Scheme::MlDsa(_), KeyKind::MlDsa87) => 4627,
             _ => return Err(CKR_KEY_TYPE_INCONSISTENT),
         };
         if !object.info.usage.sign {
@@ -1402,7 +1469,7 @@ pub unsafe extern "C" fn C_SignInit(
             .sign = Some(Sign {
             key: object.info.handle,
             signature_len,
-            hash,
+            scheme,
         });
         Ok(())
     })
@@ -1443,7 +1510,7 @@ pub unsafe extern "C" fn C_Sign(
             }
         }
 
-        let Some(Sign { key, hash, .. }) = state.sign.take() else {
+        let Some(Sign { key, scheme, .. }) = state.sign.take() else {
             return Err(CKR_OPERATION_NOT_INITIALIZED);
         };
         if signature_len.is_null() || (data.is_null() && data_len != 0) {
@@ -1455,30 +1522,31 @@ pub unsafe extern "C" fn C_Sign(
             // SAFETY: the caller passes `data_len` readable bytes.
             unsafe { slice::from_raw_parts(data, data_len as usize) }
         };
-        let digest = match hash {
-            // With plain ECDSA the application has hashed already.
-            None => data.to_vec(),
-            Some(Hash::Sha256) => {
-                use sha2::Digest;
-                sha2::Sha256::digest(data).to_vec()
-            }
-            Some(Hash::Sha384) => {
-                use sha2::Digest;
-                sha2::Sha384::digest(data).to_vec()
-            }
-            Some(Hash::Sha512) => {
-                use sha2::Digest;
-                sha2::Sha512::digest(data).to_vec()
-            }
-        };
-        let request = Request::EcdsaSign {
-            handle: key,
-            digest,
+        use sha2::Digest;
+        let request = match scheme {
+            Scheme::Ecdsa(hash) => Request::EcdsaSign {
+                handle: key,
+                digest: match hash {
+                    // With plain ECDSA the application has hashed already.
+                    None => data.to_vec(),
+                    Some(Hash::Sha256) => sha2::Sha256::digest(data).to_vec(),
+                    Some(Hash::Sha384) => sha2::Sha384::digest(data).to_vec(),
+                    Some(Hash::Sha512) => sha2::Sha512::digest(data).to_vec(),
+                },
+            },
+            // ML-DSA signs the message itself, so all of it goes to the
+            // device.
+            Scheme::MlDsa(context) => Request::MlDsaSign {
+                handle: key,
+                context,
+                message: data.to_vec(),
+            },
         };
         let result = match module.call(&request) {
             Ok(Response::Data(result)) if result.len() == needed => result,
             Ok(_) => return Err(CKR_DEVICE_ERROR),
-            // The device refuses digests of a length no hash produces.
+            // The device refuses digests of a length no hash produces, and
+            // messages longer than one request carries.
             Err(CKR_ARGUMENTS_BAD) => return Err(CKR_DATA_LEN_RANGE),
             Err(code) => return Err(code),
         };

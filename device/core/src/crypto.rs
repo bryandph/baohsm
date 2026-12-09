@@ -4,8 +4,11 @@ use alloc::vec::Vec;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams};
+
 use baohsm_proto::message::{
     ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
+    MAX_ML_DSA_CONTEXT_LEN,
 };
 
 fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> {
@@ -76,7 +79,9 @@ pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, E
         return Err(ErrorCode::InvalidArgument);
     }
     match kind {
-        KeyKind::Aes256 => Err(ErrorCode::KeyTypeMismatch),
+        KeyKind::Aes256 | KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
+            Err(ErrorCode::KeyTypeMismatch)
+        }
         KeyKind::EcP256 => {
             use p256::ecdsa::signature::hazmat::PrehashSigner;
             let key = p256::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
@@ -93,6 +98,79 @@ pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, E
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             Ok(signature.to_bytes().to_vec())
         }
+    }
+}
+
+fn ml_dsa_public_for<P: MlDsaParams>(seed: &ml_dsa::Seed) -> Vec<u8> {
+    ml_dsa::SigningKey::<P>::from_seed(seed)
+        .expanded_key()
+        .verifying_key()
+        .encode()
+        .to_vec()
+}
+
+/// The encoded public key that goes with an ML-DSA seed.
+pub fn ml_dsa_public(kind: KeyKind, seed: &[u8]) -> Option<Vec<u8>> {
+    let seed = ml_dsa::Seed::try_from(seed).ok()?;
+    match kind {
+        KeyKind::MlDsa44 => Some(ml_dsa_public_for::<MlDsa44>(&seed)),
+        KeyKind::MlDsa65 => Some(ml_dsa_public_for::<MlDsa65>(&seed)),
+        KeyKind::MlDsa87 => Some(ml_dsa_public_for::<MlDsa87>(&seed)),
+        _ => None,
+    }
+}
+
+fn ml_dsa_sign_for<P: MlDsaParams>(
+    seed: &ml_dsa::Seed,
+    context: &[u8],
+    message: &[u8],
+    randomness: &ml_dsa::B32,
+) -> Vec<u8> {
+    // FIPS 204 algorithm 2: the message that is signed is a zero byte (the
+    // pure, not pre-hashed, form), the context's length, the context, then
+    // the message itself.
+    let prefix = [0u8, context.len() as u8];
+    ml_dsa::SigningKey::<P>::from_seed(seed)
+        .expanded_key()
+        .sign_internal(&[&prefix, context, message], randomness)
+        .encode()
+        .to_vec()
+}
+
+/// Signs a message with ML-DSA in its pure form. `randomness` must be fresh
+/// for every signature.
+pub fn ml_dsa_sign(
+    kind: KeyKind,
+    seed: &[u8],
+    context: &[u8],
+    message: &[u8],
+    randomness: &[u8; 32],
+) -> Result<Vec<u8>, ErrorCode> {
+    if context.len() > MAX_ML_DSA_CONTEXT_LEN || message.len() > MAX_CRYPT_LEN {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let seed = ml_dsa::Seed::try_from(seed).map_err(|_| ErrorCode::Device)?;
+    let randomness = ml_dsa::B32::from(*randomness);
+    match kind {
+        KeyKind::MlDsa44 => Ok(ml_dsa_sign_for::<MlDsa44>(
+            &seed,
+            context,
+            message,
+            &randomness,
+        )),
+        KeyKind::MlDsa65 => Ok(ml_dsa_sign_for::<MlDsa65>(
+            &seed,
+            context,
+            message,
+            &randomness,
+        )),
+        KeyKind::MlDsa87 => Ok(ml_dsa_sign_for::<MlDsa87>(
+            &seed,
+            context,
+            message,
+            &randomness,
+        )),
+        _ => Err(ErrorCode::KeyTypeMismatch),
     }
 }
 
@@ -189,7 +267,7 @@ mod tests {
                 };
                 key.verify_prehash(digest, &signature).is_ok()
             }
-            KeyKind::Aes256 => false,
+            _ => false,
         }
     }
 
@@ -243,5 +321,58 @@ mod tests {
         );
         // A longer digest than the curve is allowed, as PKCS#11 requires.
         assert!(ecdsa_sign(KeyKind::EcP256, &secret, &[1; 48]).is_ok());
+    }
+
+    /// Our construction of the signed message must be the standard one. With
+    /// all-zero randomness it has to equal the library's own deterministic
+    /// signing, and the library's verifier has to accept it.
+    #[test]
+    fn ml_dsa_matches_the_standard_construction() {
+        fn check<P: MlDsaParams>(kind: KeyKind, public_len: usize, signature_len: usize) {
+            let seed = [0x24u8; 32];
+            let public = ml_dsa_public(kind, &seed).unwrap();
+            assert_eq!(public.len(), public_len);
+            let key = ml_dsa::SigningKey::<P>::from_seed(&ml_dsa::Seed::from(seed));
+            let expanded = key.expanded_key();
+            assert_eq!(public, expanded.verifying_key().encode().to_vec());
+
+            let signature = ml_dsa_sign(kind, &seed, b"context", b"message", &[0; 32]).unwrap();
+            assert_eq!(signature.len(), signature_len);
+            let expected = expanded.sign_deterministic(b"message", b"context").unwrap();
+            assert_eq!(signature, expected.encode().to_vec());
+
+            let hedged = ml_dsa_sign(kind, &seed, b"context", b"message", &[9; 32]).unwrap();
+            assert_ne!(hedged, signature);
+            let encoded = ml_dsa::EncodedSignature::<P>::try_from(hedged.as_slice()).unwrap();
+            let parsed = ml_dsa::Signature::<P>::decode(&encoded).unwrap();
+            let verifying = expanded.verifying_key();
+            assert!(verifying.verify_with_context(b"message", b"context", &parsed));
+            assert!(!verifying.verify_with_context(b"message", b"other", &parsed));
+            assert!(!verifying.verify_with_context(b"massage", b"context", &parsed));
+        }
+        check::<MlDsa44>(KeyKind::MlDsa44, 1312, 2420);
+        check::<MlDsa65>(KeyKind::MlDsa65, 1952, 3309);
+        check::<MlDsa87>(KeyKind::MlDsa87, 2592, 4627);
+    }
+
+    #[test]
+    fn ml_dsa_checks_its_input() {
+        let seed = [1u8; 32];
+        let invalid = Err(ErrorCode::InvalidArgument);
+        assert_eq!(
+            ml_dsa_sign(KeyKind::MlDsa44, &seed, &[0; 256], b"m", &[0; 32]),
+            invalid
+        );
+        let long = vec![0; MAX_CRYPT_LEN + 1];
+        assert_eq!(
+            ml_dsa_sign(KeyKind::MlDsa44, &seed, &[], &long, &[0; 32]),
+            invalid
+        );
+        assert_eq!(
+            ml_dsa_sign(KeyKind::EcP256, &seed, &[], b"m", &[0; 32]),
+            Err(ErrorCode::KeyTypeMismatch)
+        );
+        assert!(ml_dsa_public(KeyKind::MlDsa44, &[0; 31]).is_none());
+        assert!(ml_dsa_public(KeyKind::Aes256, &seed).is_none());
     }
 }

@@ -25,6 +25,8 @@ pub const MAX_AAD_LEN: usize = 1024;
 pub const GCM_NONCE_LEN: usize = 12;
 /// Length of an AES-GCM tag, in bytes. The tag is never truncated.
 pub const GCM_TAG_LEN: usize = 16;
+/// Longest ML-DSA context string, in bytes. FIPS 204 fixes this.
+pub const MAX_ML_DSA_CONTEXT_LEN: usize = 255;
 
 /// Who is authenticating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +114,14 @@ pub enum Request {
         handle: u32,
         digest: Vec<u8>,
     },
+    /// Sign a message with ML-DSA (FIPS 204, the pure form). The device
+    /// mixes in fresh randomness. `context` is the standard's context
+    /// string, usually empty.
+    MlDsaSign {
+        handle: u32,
+        context: Vec<u8>,
+        message: Vec<u8>,
+    },
 }
 
 /// What kind of key an object is.
@@ -120,6 +130,28 @@ pub enum KeyKind {
     Aes256,
     EcP256,
     EcP384,
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+}
+
+/// The algorithm family a kind of key belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyFamily {
+    Aes,
+    /// Elliptic-curve keys, which sign with ECDSA.
+    Ec,
+    MlDsa,
+}
+
+impl KeyKind {
+    pub fn family(self) -> KeyFamily {
+        match self {
+            Self::Aes256 => KeyFamily::Aes,
+            Self::EcP256 | Self::EcP384 => KeyFamily::Ec,
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => KeyFamily::MlDsa,
+        }
+    }
 }
 
 /// What a key may be used for. Fixed when the key is generated.
@@ -144,7 +176,8 @@ pub struct ObjectInfo {
     pub key_id: Vec<u8>,
     pub usage: Usage,
     /// For an elliptic-curve key, the public point in uncompressed SEC1
-    /// form. Empty for a symmetric key.
+    /// form. For an ML-DSA key, the encoded public key. Empty for a
+    /// symmetric key.
     pub public: Vec<u8>,
 }
 
@@ -313,6 +346,11 @@ mod tests {
             Request::EcdsaSign {
                 handle: 7,
                 digest: vec![5; 48],
+            },
+            Request::MlDsaSign {
+                handle: 7,
+                context: vec![],
+                message: vec![6; 100],
             },
             Request::AesGcmDecrypt {
                 handle: 7,
