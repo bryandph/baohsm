@@ -81,16 +81,6 @@ pub unsafe extern "C" fn C_DigestFinal(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn C_SignInit(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_MECHANISM, _arg3: CK_OBJECT_HANDLE) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn C_Sign(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG, _arg4: *mut CK_BYTE, _arg5: *mut CK_ULONG) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn C_SignUpdate(_arg1: CK_SESSION_HANDLE, _arg2: *mut CK_BYTE, _arg3: CK_ULONG) -> CK_RV {
     CKR_FUNCTION_NOT_SUPPORTED
 }
@@ -240,8 +230,8 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_DigestUpdate: Some(C_DigestUpdate),
     C_DigestKey: Some(C_DigestKey),
     C_DigestFinal: Some(C_DigestFinal),
-    C_SignInit: Some(C_SignInit),
-    C_Sign: Some(C_Sign),
+    C_SignInit: Some(crate::C_SignInit),
+    C_Sign: Some(crate::C_Sign),
     C_SignUpdate: Some(C_SignUpdate),
     C_SignFinal: Some(C_SignFinal),
     C_SignRecoverInit: Some(C_SignRecoverInit),

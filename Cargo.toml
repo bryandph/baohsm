@@ -28,8 +28,14 @@ crc32fast = { version = "1.5", default-features = false }
 cryptoki-sys = "0.5"
 sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2", default-features = false }
-p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
-p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+p256 = { version = "0.14", default-features = false, features = [
+  "arithmetic",
+  "ecdsa",
+] }
+p384 = { version = "0.14", default-features = false, features = [
+  "arithmetic",
+  "ecdsa",
+] }
 aes-gcm = { version = "0.11", default-features = false, features = [
   "aes",
   "alloc",

@@ -6,7 +6,9 @@ PKCS#11 host module.
 Status: early. The wire protocol, an emulated device and a PKCS#11 module exist. The
 token can be initialised, PINs set and changed, sessions opened and logged in, and
 AES-256 and EC P-256/P-384 keys generated, listed and destroyed. AES keys encrypt and
-decrypt with AES-GCM. Signing is not implemented. Nothing is audited.
+decrypt with AES-GCM and EC keys sign with ECDSA. OpenBao auto-unseals through it and
+the Smallstep tools can create a key and sign a root certificate with it, both against
+the emulator. There is no firmware for the chip yet. Nothing is audited.
 
 ## Goal
 

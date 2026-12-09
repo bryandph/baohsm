@@ -135,7 +135,7 @@ for ideas, copy nothing from it. This project is Apache-2.0.
 
 `proto/` has the framing and these messages: `Hello`, `Status`, `GetRandom`, `InitToken`,
 `InitPin`, `SetPin`, `Login`, `Logout`, `GenerateKey`, `ListObjects`, `GetObject`,
-`DestroyObject`, `AesGcmEncrypt` and `AesGcmDecrypt`. The frame header and limits are as described
+`DestroyObject`, `AesGcmEncrypt`, `AesGcmDecrypt` and `EcdsaSign`. The frame header and limits are as described
 above; the COBS layer is our own, about 60 lines.
 
 `device/core` keeps the token label, the two PINs and their failure counts. The rules:
@@ -155,7 +155,7 @@ above; the COBS layer is our own, about 60 lines.
 Keys:
 
 - The device generates AES-256 keys and P-256 and P-384 key pairs. AES keys encrypt and
-  decrypt with AES-GCM. Nothing uses the elliptic-curve keys yet.
+  decrypt with AES-GCM. Elliptic-curve keys sign with ECDSA.
 - Only the logged-in user can create, see or destroy keys. The security officer cannot.
 - A key never leaves the device. What the host can read is the label, the identifier,
   the usage flags and, for a pair, the public point.
@@ -178,6 +178,18 @@ AES-GCM:
   each operation and wiped from memory afterwards.
 - The module accepts both layouts of `CK_GCM_PARAMS`, with and without `ulIvBits`.
 
+ECDSA:
+
+- The device signs a digest the host computed, of 20 to 64 bytes, and returns `r`
+  followed by `s`, each as wide as the curve's field. That is the PKCS#11 form, not DER.
+- The per-signature secret is derived from the key and the digest (RFC 6979), so signing
+  does not depend on the random number generator.
+- The module offers `CKM_ECDSA`, where the application hashes, and `CKM_ECDSA_SHA256`,
+  `CKM_ECDSA_SHA384` and `CKM_ECDSA_SHA512`, where the module hashes the message before
+  sending the digest. Only single-call `C_Sign` is implemented.
+- There is no `C_Verify`. Verification needs only the public key and is done in software
+  by whoever relies on the signature.
+
 The PKCS#11 module shows a pair as a private key object and a public key object, and an
 AES key as one secret key object. Every key is a token object, private, sensitive and
 not extractable. A generation template that asks for a capability the token lacks
@@ -192,8 +204,8 @@ refusal was about. Destroying a pair goes through its private key.
 `C_GetSessionInfo`, `C_Login`, `C_Logout`, `C_GenerateRandom`, `C_GetMechanismInfo`,
 `C_GenerateKey`, `C_GenerateKeyPair`, `C_DestroyObject`, `C_GetAttributeValue`,
 `C_FindObjectsInit`, `C_FindObjects`, `C_FindObjectsFinal`, `C_EncryptInit`, `C_Encrypt`,
-`C_DecryptInit` and `C_Decrypt`. The multi-part functions (`C_EncryptUpdate` and the
-rest) are not implemented. It keeps the session
+`C_DecryptInit`, `C_Decrypt`, `C_SignInit` and `C_Sign`. The multi-part functions
+(`C_EncryptUpdate`, `C_SignUpdate` and the rest) are not implemented. It keeps the session
 table and holds the link to the device open while any session exists. It reaches the
 emulator over a Unix socket; the serial transport is not written.
 
@@ -238,6 +250,16 @@ child process of OpenBao and loads the module itself, so `BAOHSM_SOCKET` has to 
 OpenBao's environment. Its library (`go-kms-wrapping/kms/pkcs11` v2.3.0) also has code
 for EC, Ed25519, RSA and ML-DSA keys, which OpenBao's external keys feature uses. None
 of that has been tried.
+
+Smallstep, on the emulator (2026-12-09): `step-kms-plugin` 0.17.0 created a P-384 key
+on the token and read its public key back, and `step certificate create --profile
+root-ca --kms ... --key ...` (step CLI 0.30.6) issued a self-signed root signed with
+`ecdsa-with-SHA384`. OpenSSL verifies the certificate. The KMS URI was
+`pkcs11:module-path=/path/to/libbaohsm_pkcs11.dylib;token=dev%20token?pin-value=123456`
+and the key `pkcs11:id=7001;object=root-ca`. A running `step-ca` has not been tried.
+
+Signatures made through `pkcs11-tool` with `ECDSA` and `ECDSA-SHA384` also verify with
+OpenSSL against the exported public key.
 
 Not done: the device reads and unwraps every key record when it starts, to build its
 index, which will be slow on the chip. Slots that hold a damaged key record are reused

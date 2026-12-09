@@ -411,7 +411,7 @@ fn drives_the_emulated_token() {
         unsafe { list.C_GetMechanismList.unwrap()(SLOT_ID, ptr::null_mut(), &mut count) },
         CKR_OK
     );
-    assert_eq!(count, 3);
+    assert_eq!(count, 7);
 
     // Sessions work on a fresh token, but nobody can log in.
     let session = api.open(RW).unwrap();
@@ -659,6 +659,89 @@ fn drives_the_emulated_token() {
     );
     assert_eq!(attribute.ulValueLen, CK_ULONG::MAX);
 
+    // Sign with the private key, and check the result the way a relying
+    // party would: in software, with the public key the token gave out.
+    let point = api.get(second, public, CKA_EC_POINT).unwrap();
+    let verifying = p384::ecdsa::VerifyingKey::from_sec1_bytes(&point[2..]).unwrap();
+    let sign = |session, mechanism, key, data: &[u8]| -> Result<Vec<u8>, CK_RV> {
+        let mut mechanism = CK_MECHANISM {
+            mechanism,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        match unsafe { list.C_SignInit.unwrap()(session, &mut mechanism, key) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let run = list.C_Sign.unwrap();
+        let (data_ptr, len) = (data.as_ptr().cast_mut(), data.len() as CK_ULONG);
+        let mut needed = 0;
+        match unsafe { run(session, data_ptr, len, ptr::null_mut(), &mut needed) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let mut signature = vec![0u8; needed as usize];
+        // One byte short first: the operation must survive that.
+        let mut available = needed - 1;
+        let rv = unsafe {
+            run(
+                session,
+                data_ptr,
+                len,
+                signature.as_mut_ptr(),
+                &mut available,
+            )
+        };
+        assert_eq!((rv, available), (CKR_BUFFER_TOO_SMALL, needed));
+        match unsafe { run(session, data_ptr, len, signature.as_mut_ptr(), &mut needed) } {
+            CKR_OK => Ok(signature),
+            code => Err(code),
+        }
+    };
+    {
+        use p384::ecdsa::signature::Verifier;
+        use p384::ecdsa::signature::hazmat::PrehashVerifier;
+        // Plain ECDSA: the application hashes. A read-only session is enough.
+        let digest = [0x5A; 48];
+        let signature = sign(second, CKM_ECDSA, private, &digest).unwrap();
+        assert_eq!(signature.len(), 96);
+        let parsed = p384::ecdsa::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify_prehash(&digest, &parsed).is_ok());
+        assert!(verifying.verify_prehash(&[0x5B; 48], &parsed).is_err());
+
+        // ECDSA with SHA-384: the module hashes the message.
+        let signature = sign(second, CKM_ECDSA_SHA384, private, b"a certificate").unwrap();
+        let parsed = p384::ecdsa::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify(b"a certificate", &parsed).is_ok());
+        assert!(verifying.verify(b"another certificate", &parsed).is_err());
+    }
+    assert_eq!(
+        sign(second, CKM_ECDSA, public, &[0; 48]),
+        Err(CKR_KEY_TYPE_INCONSISTENT)
+    );
+    assert_eq!(
+        sign(second, CKM_ECDSA, aes, &[0; 48]),
+        Err(CKR_KEY_TYPE_INCONSISTENT)
+    );
+    assert_eq!(
+        sign(second, CKM_ECDSA, 9999, &[0; 48]),
+        Err(CKR_KEY_HANDLE_INVALID)
+    );
+    assert_eq!(
+        sign(second, CKM_AES_GCM, private, &[0; 48]),
+        Err(CKR_MECHANISM_INVALID)
+    );
+    // Plain ECDSA signs digests, not messages of any length.
+    assert_eq!(
+        sign(second, CKM_ECDSA, private, &[0; 8]),
+        Err(CKR_DATA_LEN_RANGE)
+    );
+    let mut len = 0;
+    assert_eq!(
+        unsafe { list.C_Sign.unwrap()(second, ptr::null_mut(), 0, ptr::null_mut(), &mut len) },
+        CKR_OPERATION_NOT_INITIALIZED
+    );
+
     // Destroying goes through the private key and needs a read-write session.
     let destroy = list.C_DestroyObject.unwrap();
     assert_eq!(unsafe { destroy(second, private) }, CKR_SESSION_READ_ONLY);
@@ -691,7 +774,7 @@ fn drives_the_emulated_token() {
 
     // Every function in the list is callable. Unimplemented ones say so.
     assert_eq!(
-        unsafe { list.C_SignInit.unwrap()(session, ptr::null_mut(), 0) },
+        unsafe { list.C_VerifyInit.unwrap()(session, ptr::null_mut(), 0) },
         CKR_FUNCTION_NOT_SUPPORTED
     );
 

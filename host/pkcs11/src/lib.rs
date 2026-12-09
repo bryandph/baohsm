@@ -44,6 +44,24 @@ struct Session {
     found: Option<Vec<CK_OBJECT_HANDLE>>,
     /// An encryption or decryption that has been set up and not yet run.
     crypt: Option<Crypt>,
+    /// A signature that has been set up and not yet made.
+    sign: Option<Sign>,
+}
+
+struct Sign {
+    /// The device's handle for the key.
+    key: u32,
+    /// Length of the signature this key makes, in bytes.
+    signature_len: usize,
+    /// The hash the mechanism applies to the data first, if any.
+    hash: Option<Hash>,
+}
+
+#[derive(Clone, Copy)]
+enum Hash {
+    Sha256,
+    Sha384,
+    Sha512,
 }
 
 struct Crypt {
@@ -460,7 +478,27 @@ pub unsafe extern "C" fn C_GetMechanismList(
     })
 }
 
-const MECHANISMS: &[CK_MECHANISM_TYPE] = &[CKM_AES_KEY_GEN, CKM_AES_GCM, CKM_EC_KEY_PAIR_GEN];
+const MECHANISMS: &[CK_MECHANISM_TYPE] = &[
+    CKM_AES_KEY_GEN,
+    CKM_AES_GCM,
+    CKM_EC_KEY_PAIR_GEN,
+    CKM_ECDSA,
+    CKM_ECDSA_SHA256,
+    CKM_ECDSA_SHA384,
+    CKM_ECDSA_SHA512,
+];
+
+/// The hash an ECDSA mechanism applies before signing. The outer `None`
+/// means the mechanism is not an ECDSA one this module has.
+fn ecdsa_hash(mechanism: CK_MECHANISM_TYPE) -> Option<Option<Hash>> {
+    match mechanism {
+        CKM_ECDSA => Some(None),
+        CKM_ECDSA_SHA256 => Some(Some(Hash::Sha256)),
+        CKM_ECDSA_SHA384 => Some(Some(Hash::Sha384)),
+        CKM_ECDSA_SHA512 => Some(Some(Hash::Sha512)),
+        _ => None,
+    }
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetMechanismInfo(
@@ -484,6 +522,11 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
                 ulMinKeySize: objects::AES_KEY_LEN,
                 ulMaxKeySize: objects::AES_KEY_LEN,
                 flags: CKF_HW | CKF_ENCRYPT | CKF_DECRYPT,
+            },
+            mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
+                ulMinKeySize: 256,
+                ulMaxKeySize: 384,
+                flags: CKF_HW | CKF_SIGN | CKF_EC_F_P | CKF_EC_NAMEDCURVE | CKF_EC_UNCOMPRESS,
             },
             CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
                 ulMinKeySize: 256,
@@ -607,6 +650,7 @@ pub unsafe extern "C" fn C_OpenSession(
                 read_write,
                 found: None,
                 crypt: None,
+                sign: None,
             },
         );
         // SAFETY: the caller passes a valid pointer.
@@ -1317,6 +1361,133 @@ pub unsafe extern "C" fn C_Decrypt(
             data_len,
             true,
         )
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_SignInit(
+    session: CK_SESSION_HANDLE,
+    mechanism: *mut CK_MECHANISM,
+    key: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    run(|module| {
+        if module.session(session)?.sign.is_some() {
+            return Err(CKR_OPERATION_ACTIVE);
+        }
+        // SAFETY: forwarded from the caller.
+        let mechanism = unsafe { mechanism_type(mechanism)? };
+        let hash = ecdsa_hash(mechanism).ok_or(CKR_MECHANISM_INVALID)?;
+        if module.login != Some(Role::User) {
+            return Err(CKR_USER_NOT_LOGGED_IN);
+        }
+        let object = module.object(key).map_err(|code| match code {
+            CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
+            code => code,
+        })?;
+        // Only a private key signs. The public half and AES keys do not.
+        let signature_len = match (object.class, object.info.kind) {
+            (objects::Class::Private, KeyKind::EcP256) => 64,
+            (objects::Class::Private, KeyKind::EcP384) => 96,
+            _ => return Err(CKR_KEY_TYPE_INCONSISTENT),
+        };
+        if !object.info.usage.sign {
+            return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
+        }
+        // The device call can end every session if the link fails, so the
+        // session is looked up again.
+        module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?
+            .sign = Some(Sign {
+            key: object.info.handle,
+            signature_len,
+            hash,
+        });
+        Ok(())
+    })
+}
+
+/// Signs in one call. Asking for the signature length, or passing a buffer
+/// that is too small, leaves the operation in place for another try.
+/// Anything else ends it.
+#[no_mangle]
+pub unsafe extern "C" fn C_Sign(
+    session: CK_SESSION_HANDLE,
+    data: *mut CK_BYTE,
+    data_len: CK_ULONG,
+    signature: *mut CK_BYTE,
+    signature_len: *mut CK_ULONG,
+) -> CK_RV {
+    run(|module| {
+        let state = module
+            .sessions
+            .get_mut(&session)
+            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+        let needed = state
+            .sign
+            .as_ref()
+            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
+            .signature_len;
+        if !signature_len.is_null() {
+            // SAFETY: the caller passes a valid length pointer.
+            let available = unsafe { signature_len.read() } as usize;
+            if signature.is_null() || available < needed {
+                // SAFETY: as above.
+                unsafe { signature_len.write(needed as CK_ULONG) };
+                return if signature.is_null() {
+                    Ok(())
+                } else {
+                    Err(CKR_BUFFER_TOO_SMALL)
+                };
+            }
+        }
+
+        let Some(Sign { key, hash, .. }) = state.sign.take() else {
+            return Err(CKR_OPERATION_NOT_INITIALIZED);
+        };
+        if signature_len.is_null() || (data.is_null() && data_len != 0) {
+            return Err(CKR_ARGUMENTS_BAD);
+        }
+        let data: &[u8] = if data_len == 0 {
+            &[]
+        } else {
+            // SAFETY: the caller passes `data_len` readable bytes.
+            unsafe { slice::from_raw_parts(data, data_len as usize) }
+        };
+        let digest = match hash {
+            // With plain ECDSA the application has hashed already.
+            None => data.to_vec(),
+            Some(Hash::Sha256) => {
+                use sha2::Digest;
+                sha2::Sha256::digest(data).to_vec()
+            }
+            Some(Hash::Sha384) => {
+                use sha2::Digest;
+                sha2::Sha384::digest(data).to_vec()
+            }
+            Some(Hash::Sha512) => {
+                use sha2::Digest;
+                sha2::Sha512::digest(data).to_vec()
+            }
+        };
+        let request = Request::EcdsaSign {
+            handle: key,
+            digest,
+        };
+        let result = match module.call(&request) {
+            Ok(Response::Data(result)) if result.len() == needed => result,
+            Ok(_) => return Err(CKR_DEVICE_ERROR),
+            // The device refuses digests of a length no hash produces.
+            Err(CKR_ARGUMENTS_BAD) => return Err(CKR_DATA_LEN_RANGE),
+            Err(code) => return Err(code),
+        };
+        // SAFETY: the buffer was checked above to hold `needed` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
+            signature_len.write(needed as CK_ULONG);
+        }
+        Ok(())
     })
 }
 

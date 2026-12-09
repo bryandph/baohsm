@@ -106,6 +106,12 @@ pub enum Request {
         aad: Vec<u8>,
         ciphertext: Vec<u8>,
     },
+    /// Sign a digest with ECDSA. The host does the hashing. The answer is
+    /// `r` followed by `s`, each as wide as the curve's field.
+    EcdsaSign {
+        handle: u32,
+        digest: Vec<u8>,
+    },
 }
 
 /// What kind of key an object is.
@@ -303,6 +309,10 @@ mod tests {
                 nonce: vec![0; GCM_NONCE_LEN],
                 aad: vec![1],
                 plaintext: vec![2; 40],
+            },
+            Request::EcdsaSign {
+                handle: 7,
+                digest: vec![5; 48],
             },
             Request::AesGcmDecrypt {
                 handle: 7,

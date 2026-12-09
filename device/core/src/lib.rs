@@ -126,8 +126,12 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 aad,
                 plaintext,
             } => self
-                .aes_key(handle, |usage| usage.encrypt)
-                .and_then(|key| crypto::aes_gcm_encrypt(&key, &nonce, &aad, &plaintext))
+                .key(
+                    handle,
+                    |kind| kind == KeyKind::Aes256,
+                    |usage| usage.encrypt,
+                )
+                .and_then(|(_, key)| crypto::aes_gcm_encrypt(&key, &nonce, &aad, &plaintext))
                 .map(Response::Data),
             Request::AesGcmDecrypt {
                 handle,
@@ -135,8 +139,16 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 aad,
                 ciphertext,
             } => self
-                .aes_key(handle, |usage| usage.decrypt)
-                .and_then(|key| crypto::aes_gcm_decrypt(&key, &nonce, &aad, &ciphertext))
+                .key(
+                    handle,
+                    |kind| kind == KeyKind::Aes256,
+                    |usage| usage.decrypt,
+                )
+                .and_then(|(_, key)| crypto::aes_gcm_decrypt(&key, &nonce, &aad, &ciphertext))
+                .map(Response::Data),
+            Request::EcdsaSign { handle, digest } => self
+                .key(handle, |kind| kind != KeyKind::Aes256, |usage| usage.sign)
+                .and_then(|(kind, key)| crypto::ecdsa_sign(kind, &key, &digest))
                 .map(Response::Data),
         };
         result.unwrap_or_else(Response::Error)
@@ -384,17 +396,20 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         Ok(Response::Object(self.objects()?.get(handle)?.clone()))
     }
 
-    /// Fetches an AES key for one operation, if the user is logged in and
-    /// the key allows it. The key is read from storage for this use and
-    /// wiped from memory when the caller drops it.
-    fn aes_key(
+    /// Fetches a key for one operation, if the user is logged in, the key is
+    /// of the right kind and its usage flags allow the operation. The key is
+    /// read from storage for this use and wiped from memory when the caller
+    /// drops it.
+    fn key(
         &mut self,
         handle: u32,
+        right_kind: fn(KeyKind) -> bool,
         allowed: fn(&Usage) -> bool,
-    ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+    ) -> Result<(KeyKind, Zeroizing<Vec<u8>>), ErrorCode> {
         self.require_user()?;
         let info = self.objects()?.get(handle)?;
-        if info.kind != KeyKind::Aes256 {
+        let kind = info.kind;
+        if !right_kind(kind) {
             return Err(ErrorCode::KeyTypeMismatch);
         }
         if !allowed(&info.usage) {
@@ -403,10 +418,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         let Self {
             objects, keystore, ..
         } = self;
-        objects
+        let secret = objects
             .as_ref()
             .map_err(|&code| code)?
-            .secret(keystore, handle)
+            .secret(keystore, handle)?;
+        Ok((kind, secret))
     }
 
     fn destroy_object(&mut self, handle: u32) -> Result<Response, ErrorCode> {
@@ -1157,6 +1173,54 @@ mod tests {
         assert_eq!(open(&mut hsm, aes, &sealed), error(ErrorCode::NotLoggedIn));
         assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
         assert_eq!(seal(&mut hsm, aes, b"data"), error(ErrorCode::NotLoggedIn));
+    }
+
+    #[test]
+    fn signing_checks_login_key_kind_and_usage() {
+        let mut hsm = unlocked();
+        let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal")).handle;
+        let ec = object(generate(&mut hsm, KeyKind::EcP384, "ca"));
+        let verify_only = object(hsm.handle(Request::GenerateKey {
+            kind: KeyKind::EcP256,
+            label: "no signing".into(),
+            key_id: vec![],
+            usage: Usage {
+                verify: true,
+                ..Usage::default()
+            },
+        }))
+        .handle;
+        let sign = |hsm: &mut TestHsm, handle| {
+            hsm.handle(Request::EcdsaSign {
+                handle,
+                digest: vec![7; 48],
+            })
+        };
+
+        let Response::Data(signature) = sign(&mut hsm, ec.handle) else {
+            panic!("expected a signature");
+        };
+        assert_eq!(signature.len(), 96);
+        {
+            use p384::ecdsa::signature::hazmat::PrehashVerifier;
+            let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&ec.public).unwrap();
+            let signature = p384::ecdsa::Signature::from_slice(&signature).unwrap();
+            assert!(key.verify_prehash(&[7; 48], &signature).is_ok());
+        }
+
+        assert_eq!(sign(&mut hsm, aes), error(ErrorCode::KeyTypeMismatch));
+        assert_eq!(
+            sign(&mut hsm, verify_only),
+            error(ErrorCode::KeyNotPermitted)
+        );
+        assert_eq!(sign(&mut hsm, 99), error(ErrorCode::ObjectNotFound));
+        let short = Request::EcdsaSign {
+            handle: ec.handle,
+            digest: vec![7; 8],
+        };
+        assert_eq!(hsm.handle(short), error(ErrorCode::InvalidArgument));
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(sign(&mut hsm, ec.handle), error(ErrorCode::NotLoggedIn));
     }
 
     #[test]

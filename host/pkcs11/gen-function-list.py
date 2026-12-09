@@ -53,6 +53,8 @@ IMPLEMENTED = [
     "C_Encrypt",
     "C_DecryptInit",
     "C_Decrypt",
+    "C_SignInit",
+    "C_Sign",
 ]
 
 
