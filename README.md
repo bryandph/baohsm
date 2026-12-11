@@ -71,7 +71,10 @@ It is the `baohsm-dabao` branch of `github.com/bryandph/xous-core`: upstream `de
 three fixes to USB serial. Without the first two the service corrupts serial data that
 arrives in more than one packet; they are open upstream as pull requests 1031 and 1032.
 Without the third the driver can stop sending for good partway through a long reply;
-it is open as pull request 1034.
+it is open as pull request 1034. The branch also carries a keystore change, on its own
+branch `keystore-oem-collateral`, that mixes the chip's collateral keys into the master
+key when the chip is in OEM mode. It does nothing on a board that is not in OEM mode
+and has not yet run on one that is.
 
 To put it on a developer board, in a checkout of that branch:
 

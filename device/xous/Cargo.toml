@@ -27,15 +27,15 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
-bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e" }
-bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e", features = [
+bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb" }
+bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
   "board-dabao",
 ] }
-keystore = { git = "https://github.com/bryandph/xous-core", rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e", features = [
+keystore = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
   "board-dabao",
   "bao1x",
 ] }
-usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e", features = [
+usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
   "board-dabao",
   "bao1x",
 ] }
@@ -52,11 +52,11 @@ self-test = ["usb-log", "baohsm-core/emulation"]
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]
 git = "https://github.com/bryandph/xous-core"
-rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e"
+rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb"
 
 [patch.crates-io.xous]
 git = "https://github.com/bryandph/xous-core"
-rev = "734b5aa1a3b33b89eba268582b02bb8702a7db0e"
+rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb"
 
 [profile.release]
 opt-level = "s"
