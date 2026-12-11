@@ -11,6 +11,7 @@ direnv allow                    # or: nix develop --no-pure-eval
 cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
 build-xous [--features usb-log | self-test]
+xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
 ```
 
 ## SHELL
@@ -64,12 +65,32 @@ Build variants:
 - `build-xous --features self-test`: runs a fixed list of requests against keys held
   in memory and logs each one's time and free RAM.
 
+## BOARD IMAGES
+
+`cargo xtask` in xous-core builds the loader, the kernel and the services, signs them,
+and packs them with the application into UF2 files. Run it as `xous-xtask`, from the
+top of a xous-core checkout, inside this repository's shell. The shell's Rust has the
+`riscv32imac-unknown-none-elf` target the loader needs, but not the Xous standard
+library, and xtask does not take a `--sysroot` flag: it asks `rustc` for its sysroot
+and looks for each target's library there. `xous-xtask` therefore
+
+- lays the Xous library over a copy of the toolchain's sysroot made of links, in
+  `target/xous-sysroot`, the same one `build-xous` uses;
+- writes `target/xous-bin/rustc`, which runs the shell's `rustc` with
+  `--sysroot` pointing there, and puts it first on `PATH`;
+- sets `CARGO_HOME` to `~/.cargo` if it is unset, since xtask's last step compares
+  the Xous crates with cargo's download cache and panics without it;
+- runs `cargo xtask` with its arguments.
+
+That last step warns that `utralib` differs from its published source, and, for a
+test-key image, that the manifest holds fake third-party keys. Both are expected.
+
 ## FLASHING A DEVELOPER BOARD
 
 In a checkout of the fork branch:
 
 ```sh
-cargo xtask dabao baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous --no-timestamp
+xous-xtask dabao baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous --no-timestamp
 ```
 
 The name before the colon must match the file name. Otherwise the image tool copies
@@ -91,16 +112,19 @@ A board in OEM mode runs only images signed for its boot1's key manifest. Branch
 which builds the loader with the published test manifest:
 
 ```sh
-cargo xtask dabao baohsm-xous:<path> --no-timestamp --thirdparty-test \
+xous-xtask dabao baohsm-xous:<path> --no-timestamp --thirdparty-test \
   --lkey devkey/testing.key --kkey devkey/testing.key \
   --pq-key devkey/dev-test-pq.key --pq-cache devkey/dev-test-pq.cache
 ```
 
 Flash `loader.uf2` as well as `xous.uf2`: the loader carries the manifest the kernel
-and application are checked against.
+and application are checked against. Press RESET, copy `loader.uf2` to the
+`BAOCHIP` drive, wait for the drive to come back, copy `xous.uf2`, then type `boot`
+on the console (`/dev/cu.usbmodem<serial>1`). The application's port is
+`/dev/cu.usbmodem<serial>3`.
 
 The test boot1 that puts a board in OEM mode is built with
-`cargo xtask bao1x-boot1 --thirdparty-test --loader-feature thirdparty`. boot1 is
+`xous-xtask bao1x-boot1 --thirdparty-test --loader-feature thirdparty`. boot1 is
 replaced from the alternate slot: copy an alternate boot1 UF2 to the drive, type
 `altboot toggle` and `reset` on the console, copy the new boot1 UF2, then
 `altboot toggle` and `reset` again. Loading the third-party boot1 sets OEM mode and
