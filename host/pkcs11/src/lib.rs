@@ -18,6 +18,7 @@ mod objects;
 
 use baohsm_link as transport;
 use std::collections::BTreeMap;
+use std::panic::{self, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -354,6 +355,28 @@ fn module() -> MutexGuard<'static, Option<Module>> {
     MODULE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Runs an entry point, turning a panic into `CKR_GENERAL_ERROR`. A panic is
+/// a bug in the module; it must not unwind into the application, and must not
+/// take the application down with it. Every entry point goes through here.
+///
+/// The panic may have come in the middle of an exchange with the device, so
+/// the link and the sessions on it are dropped as if the link had failed;
+/// the next session opens the link again and resets the device.
+fn catch_panics(body: impl FnOnce() -> CK_RV) -> CK_RV {
+    match panic::catch_unwind(AssertUnwindSafe(body)) {
+        Ok(rv) => rv,
+        Err(_) => {
+            // Dropping the link sends `Reset`, which could fail in turn.
+            let _ = panic::catch_unwind(|| {
+                if let Some(module) = module().as_mut() {
+                    module.link_lost();
+                }
+            });
+            CKR_GENERAL_ERROR
+        }
+    }
+}
+
 /// Runs an entry point's body against the initialised module.
 fn run(body: impl FnOnce(&mut Module) -> Result<(), CK_RV>) -> CK_RV {
     match module().as_mut() {
@@ -531,84 +554,92 @@ unsafe fn write_list<T: Copy>(
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetFunctionList(list: *mut *mut CK_FUNCTION_LIST) -> CK_RV {
-    if list.is_null() {
-        return CKR_ARGUMENTS_BAD;
-    }
-    // SAFETY: the caller passes a valid pointer. The list is immutable; the
-    // mutable pointer type is what the C interface declares.
-    unsafe { *list = ptr::addr_of!(generated::FUNCTION_LIST).cast_mut() };
-    CKR_OK
+    catch_panics(|| {
+        if list.is_null() {
+            return CKR_ARGUMENTS_BAD;
+        }
+        // SAFETY: the caller passes a valid pointer. The list is immutable; the
+        // mutable pointer type is what the C interface declares.
+        unsafe { *list = ptr::addr_of!(generated::FUNCTION_LIST).cast_mut() };
+        CKR_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> CK_RV {
-    if !init_args.is_null() {
-        // SAFETY: a non-null argument points to a CK_C_INITIALIZE_ARGS.
-        let args = unsafe { &*init_args.cast::<CK_C_INITIALIZE_ARGS>() };
-        if !args.pReserved.is_null() {
-            return CKR_ARGUMENTS_BAD;
+    catch_panics(|| {
+        if !init_args.is_null() {
+            // SAFETY: a non-null argument points to a CK_C_INITIALIZE_ARGS.
+            let args = unsafe { &*init_args.cast::<CK_C_INITIALIZE_ARGS>() };
+            if !args.pReserved.is_null() {
+                return CKR_ARGUMENTS_BAD;
+            }
+            let callbacks = [
+                args.CreateMutex.is_some(),
+                args.DestroyMutex.is_some(),
+                args.LockMutex.is_some(),
+                args.UnlockMutex.is_some(),
+            ];
+            let any = callbacks.contains(&true);
+            if any && callbacks.contains(&false) {
+                return CKR_ARGUMENTS_BAD;
+            }
+            // This module locks with the operating system's primitives and
+            // cannot use mutex callbacks supplied by the application.
+            if any && args.flags & CKF_OS_LOCKING_OK == 0 {
+                return CKR_CANT_LOCK;
+            }
         }
-        let callbacks = [
-            args.CreateMutex.is_some(),
-            args.DestroyMutex.is_some(),
-            args.LockMutex.is_some(),
-            args.UnlockMutex.is_some(),
-        ];
-        let any = callbacks.contains(&true);
-        if any && callbacks.contains(&false) {
-            return CKR_ARGUMENTS_BAD;
+        let mut guard = module();
+        if guard.is_some() {
+            return CKR_CRYPTOKI_ALREADY_INITIALIZED;
         }
-        // This module locks with the operating system's primitives and
-        // cannot use mutex callbacks supplied by the application.
-        if any && args.flags & CKF_OS_LOCKING_OK == 0 {
-            return CKR_CANT_LOCK;
-        }
-    }
-    let mut guard = module();
-    if guard.is_some() {
-        return CKR_CRYPTOKI_ALREADY_INITIALIZED;
-    }
-    *guard = Some(Module {
-        target: transport::Target::from_env(),
-        link: None,
-        sessions: BTreeMap::new(),
-        next_handle: 1,
-        login: None,
-    });
-    CKR_OK
+        *guard = Some(Module {
+            target: transport::Target::from_env(),
+            link: None,
+            sessions: BTreeMap::new(),
+            next_handle: 1,
+            login: None,
+        });
+        CKR_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_Finalize(reserved: *mut std::os::raw::c_void) -> CK_RV {
-    if !reserved.is_null() {
-        return CKR_ARGUMENTS_BAD;
-    }
-    // Dropping the module closes the link, which logs out on the device.
-    match module().take() {
-        Some(_) => CKR_OK,
-        None => CKR_CRYPTOKI_NOT_INITIALIZED,
-    }
+    catch_panics(|| {
+        if !reserved.is_null() {
+            return CKR_ARGUMENTS_BAD;
+        }
+        // Dropping the module closes the link, which logs out on the device.
+        match module().take() {
+            Some(_) => CKR_OK,
+            None => CKR_CRYPTOKI_NOT_INITIALIZED,
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetInfo(info: *mut CK_INFO) -> CK_RV {
-    run(|_| {
-        if info.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let value = CK_INFO {
-            cryptokiVersion: generated::FUNCTION_LIST.version,
-            manufacturerID: padded(MANUFACTURER),
-            flags: 0,
-            libraryDescription: padded("baohsm PKCS#11 module"),
-            libraryVersion: CK_VERSION {
-                major: env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or(0),
-                minor: env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or(0),
-            },
-        };
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { info.write(value) };
-        Ok(())
+    catch_panics(|| {
+        run(|_| {
+            if info.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let value = CK_INFO {
+                cryptokiVersion: generated::FUNCTION_LIST.version,
+                manufacturerID: padded(MANUFACTURER),
+                flags: 0,
+                libraryDescription: padded("baohsm PKCS#11 module"),
+                libraryVersion: CK_VERSION {
+                    major: env!("CARGO_PKG_VERSION_MAJOR").parse().unwrap_or(0),
+                    minor: env!("CARGO_PKG_VERSION_MINOR").parse().unwrap_or(0),
+                },
+            };
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { info.write(value) };
+            Ok(())
+        })
     })
 }
 
@@ -618,39 +649,43 @@ pub unsafe extern "C" fn C_GetSlotList(
     slot_list: *mut CK_SLOT_ID,
     count: *mut CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        let present = module.hello().is_ok();
-        let slots: &[CK_SLOT_ID] = if present || token_present == CK_FALSE {
-            &[SLOT_ID]
-        } else {
-            &[]
-        };
-        // SAFETY: forwarded from the caller.
-        unsafe { write_list(slots, slot_list, count) }
+    catch_panics(|| {
+        run(|module| {
+            let present = module.hello().is_ok();
+            let slots: &[CK_SLOT_ID] = if present || token_present == CK_FALSE {
+                &[SLOT_ID]
+            } else {
+                &[]
+            };
+            // SAFETY: forwarded from the caller.
+            unsafe { write_list(slots, slot_list, count) }
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetSlotInfo(slot_id: CK_SLOT_ID, info: *mut CK_SLOT_INFO) -> CK_RV {
-    run(|module| {
-        check_slot(slot_id)?;
-        if info.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let mut flags = CKF_HW_SLOT | CKF_REMOVABLE_DEVICE;
-        if module.hello().is_ok() {
-            flags |= CKF_TOKEN_PRESENT;
-        }
-        let value = CK_SLOT_INFO {
-            slotDescription: padded("baohsm device"),
-            manufacturerID: padded(MANUFACTURER),
-            flags,
-            hardwareVersion: CK_VERSION { major: 0, minor: 0 },
-            firmwareVersion: CK_VERSION { major: 0, minor: 0 },
-        };
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { info.write(value) };
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            check_slot(slot_id)?;
+            if info.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let mut flags = CKF_HW_SLOT | CKF_REMOVABLE_DEVICE;
+            if module.hello().is_ok() {
+                flags |= CKF_TOKEN_PRESENT;
+            }
+            let value = CK_SLOT_INFO {
+                slotDescription: padded("baohsm device"),
+                manufacturerID: padded(MANUFACTURER),
+                flags,
+                hardwareVersion: CK_VERSION { major: 0, minor: 0 },
+                firmwareVersion: CK_VERSION { major: 0, minor: 0 },
+            };
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { info.write(value) };
+            Ok(())
+        })
     })
 }
 
@@ -666,89 +701,91 @@ fn pin_flags(set: bool, tries_left: u8, final_try: CK_FLAGS, locked: CK_FLAGS) -
 
 #[no_mangle]
 pub unsafe extern "C" fn C_GetTokenInfo(slot_id: CK_SLOT_ID, info: *mut CK_TOKEN_INFO) -> CK_RV {
-    run(|module| {
-        check_slot(slot_id)?;
-        if info.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let device = module.hello()?;
-        // A token whose storage cannot be read can do nothing until it is
-        // initialised again, which is what an uninitialised token looks
-        // like. Reporting an error here would stop tools from getting as
-        // far as initialising it.
-        let status = match module.exchange(&Request::Status)? {
-            Response::Status(info) => info,
-            Response::Error(ErrorCode::StorageCorrupt) => StatusInfo {
-                initialized: false,
-                label: String::new(),
-                user_pin_set: false,
-                login: None,
-                user_tries_left: 0,
-                so_tries_left: 0,
-                objects: 0,
-            },
-            Response::Error(code) => return Err(device_error(code)),
-            _ => return Err(CKR_DEVICE_ERROR),
-        };
+    catch_panics(|| {
+        run(|module| {
+            check_slot(slot_id)?;
+            if info.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let device = module.hello()?;
+            // A token whose storage cannot be read can do nothing until it is
+            // initialised again, which is what an uninitialised token looks
+            // like. Reporting an error here would stop tools from getting as
+            // far as initialising it.
+            let status = match module.exchange(&Request::Status)? {
+                Response::Status(info) => info,
+                Response::Error(ErrorCode::StorageCorrupt) => StatusInfo {
+                    initialized: false,
+                    label: String::new(),
+                    user_pin_set: false,
+                    login: None,
+                    user_tries_left: 0,
+                    so_tries_left: 0,
+                    objects: 0,
+                },
+                Response::Error(code) => return Err(device_error(code)),
+                _ => return Err(CKR_DEVICE_ERROR),
+            };
 
-        // A device that cannot keep a secret says so, so that it is never
-        // mistaken for a production token. The marker goes in the model and
-        // not the label, because applications find their token by label.
-        let model = if device.developer {
-            format!("{} (dev)", device.model)
-        } else {
-            device.model.clone()
-        };
-        let mut flags = CKF_RNG | CKF_LOGIN_REQUIRED;
-        if status.initialized {
-            flags |= CKF_TOKEN_INITIALIZED;
-        }
-        if status.user_pin_set {
-            flags |= CKF_USER_PIN_INITIALIZED;
-        }
-        flags |= pin_flags(
-            status.user_pin_set,
-            status.user_tries_left,
-            CKF_USER_PIN_FINAL_TRY,
-            CKF_USER_PIN_LOCKED,
-        );
-        flags |= pin_flags(
-            status.initialized,
-            status.so_tries_left,
-            CKF_SO_PIN_FINAL_TRY,
-            CKF_SO_PIN_LOCKED,
-        );
-        let read_write = module
-            .sessions
-            .values()
-            .filter(|session| session.read_write)
-            .count();
-        let value = CK_TOKEN_INFO {
-            label: padded(&status.label),
-            manufacturerID: padded(MANUFACTURER),
-            model: padded(&model),
-            serialNumber: padded(&device.serial),
-            flags,
-            ulMaxSessionCount: CK_EFFECTIVELY_INFINITE,
-            ulSessionCount: module.sessions.len() as CK_ULONG,
-            ulMaxRwSessionCount: CK_EFFECTIVELY_INFINITE,
-            ulRwSessionCount: read_write as CK_ULONG,
-            ulMaxPinLen: MAX_PIN_LEN as CK_ULONG,
-            ulMinPinLen: MIN_PIN_LEN as CK_ULONG,
-            ulTotalPublicMemory: UNAVAILABLE,
-            ulFreePublicMemory: UNAVAILABLE,
-            ulTotalPrivateMemory: UNAVAILABLE,
-            ulFreePrivateMemory: UNAVAILABLE,
-            hardwareVersion: CK_VERSION { major: 0, minor: 0 },
-            firmwareVersion: CK_VERSION {
-                major: device.firmware.major,
-                minor: device.firmware.minor,
-            },
-            utcTime: padded(""),
-        };
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { info.write(value) };
-        Ok(())
+            // A device that cannot keep a secret says so, so that it is never
+            // mistaken for a production token. The marker goes in the model and
+            // not the label, because applications find their token by label.
+            let model = if device.developer {
+                format!("{} (dev)", device.model)
+            } else {
+                device.model.clone()
+            };
+            let mut flags = CKF_RNG | CKF_LOGIN_REQUIRED;
+            if status.initialized {
+                flags |= CKF_TOKEN_INITIALIZED;
+            }
+            if status.user_pin_set {
+                flags |= CKF_USER_PIN_INITIALIZED;
+            }
+            flags |= pin_flags(
+                status.user_pin_set,
+                status.user_tries_left,
+                CKF_USER_PIN_FINAL_TRY,
+                CKF_USER_PIN_LOCKED,
+            );
+            flags |= pin_flags(
+                status.initialized,
+                status.so_tries_left,
+                CKF_SO_PIN_FINAL_TRY,
+                CKF_SO_PIN_LOCKED,
+            );
+            let read_write = module
+                .sessions
+                .values()
+                .filter(|session| session.read_write)
+                .count();
+            let value = CK_TOKEN_INFO {
+                label: padded(&status.label),
+                manufacturerID: padded(MANUFACTURER),
+                model: padded(&model),
+                serialNumber: padded(&device.serial),
+                flags,
+                ulMaxSessionCount: CK_EFFECTIVELY_INFINITE,
+                ulSessionCount: module.sessions.len() as CK_ULONG,
+                ulMaxRwSessionCount: CK_EFFECTIVELY_INFINITE,
+                ulRwSessionCount: read_write as CK_ULONG,
+                ulMaxPinLen: MAX_PIN_LEN as CK_ULONG,
+                ulMinPinLen: MIN_PIN_LEN as CK_ULONG,
+                ulTotalPublicMemory: UNAVAILABLE,
+                ulFreePublicMemory: UNAVAILABLE,
+                ulTotalPrivateMemory: UNAVAILABLE,
+                ulFreePrivateMemory: UNAVAILABLE,
+                hardwareVersion: CK_VERSION { major: 0, minor: 0 },
+                firmwareVersion: CK_VERSION {
+                    major: device.firmware.major,
+                    minor: device.firmware.minor,
+                },
+                utcTime: padded(""),
+            };
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { info.write(value) };
+            Ok(())
+        })
     })
 }
 
@@ -758,10 +795,12 @@ pub unsafe extern "C" fn C_GetMechanismList(
     mechanism_list: *mut CK_MECHANISM_TYPE,
     count: *mut CK_ULONG,
 ) -> CK_RV {
-    run(|_| {
-        check_slot(slot_id)?;
-        // SAFETY: forwarded from the caller.
-        unsafe { write_list(MECHANISMS, mechanism_list, count) }
+    catch_panics(|| {
+        run(|_| {
+            check_slot(slot_id)?;
+            // SAFETY: forwarded from the caller.
+            unsafe { write_list(MECHANISMS, mechanism_list, count) }
+        })
     })
 }
 
@@ -839,85 +878,87 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
     mechanism: CK_MECHANISM_TYPE,
     info: *mut CK_MECHANISM_INFO,
 ) -> CK_RV {
-    run(|_| {
-        check_slot(slot_id)?;
-        if info.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let value = match mechanism {
-            // Key sizes are in bytes for AES and in bits for the others.
-            CKM_AES_KEY_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: objects::AES_KEY_LEN,
-                ulMaxKeySize: objects::AES_KEY_LEN,
-                flags: CKF_HW | CKF_GENERATE,
-            },
-            CKM_AES_GCM => CK_MECHANISM_INFO {
-                ulMinKeySize: objects::AES_KEY_LEN,
-                ulMaxKeySize: objects::AES_KEY_LEN,
-                flags: CKF_HW | CKF_ENCRYPT | CKF_DECRYPT,
-            },
-            // PKCS#11 does not use the key size fields for ML-DSA.
-            CKM_ML_DSA_KEY_PAIR_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: 0,
-                ulMaxKeySize: 0,
-                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
-            },
-            CKM_ML_DSA => CK_MECHANISM_INFO {
-                ulMinKeySize: 0,
-                ulMaxKeySize: 0,
-                flags: CKF_HW | CKF_SIGN,
-            },
-            mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
-                ulMinKeySize: 384,
-                ulMaxKeySize: 521,
-                flags: CKF_HW | CKF_SIGN | CKF_EC_F_P | CKF_EC_NAMEDCURVE | CKF_EC_UNCOMPRESS,
-            },
-            CKM_RSA_PKCS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: RSA_MIN_BITS,
-                ulMaxKeySize: RSA_MAX_BITS,
-                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
-            },
-            // PKCS#1 v1.5 is for signatures only: its encryption padding
-            // cannot be decrypted safely.
-            mechanism
-                if rsa_pkcs1_hash(mechanism).is_some() || rsa_pss_hash(mechanism).is_some() =>
-            {
-                CK_MECHANISM_INFO {
+    catch_panics(|| {
+        run(|_| {
+            check_slot(slot_id)?;
+            if info.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let value = match mechanism {
+                // Key sizes are in bytes for AES and in bits for the others.
+                CKM_AES_KEY_GEN => CK_MECHANISM_INFO {
+                    ulMinKeySize: objects::AES_KEY_LEN,
+                    ulMaxKeySize: objects::AES_KEY_LEN,
+                    flags: CKF_HW | CKF_GENERATE,
+                },
+                CKM_AES_GCM => CK_MECHANISM_INFO {
+                    ulMinKeySize: objects::AES_KEY_LEN,
+                    ulMaxKeySize: objects::AES_KEY_LEN,
+                    flags: CKF_HW | CKF_ENCRYPT | CKF_DECRYPT,
+                },
+                // PKCS#11 does not use the key size fields for ML-DSA.
+                CKM_ML_DSA_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                    ulMinKeySize: 0,
+                    ulMaxKeySize: 0,
+                    flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+                },
+                CKM_ML_DSA => CK_MECHANISM_INFO {
+                    ulMinKeySize: 0,
+                    ulMaxKeySize: 0,
+                    flags: CKF_HW | CKF_SIGN,
+                },
+                mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
+                    ulMinKeySize: 384,
+                    ulMaxKeySize: 521,
+                    flags: CKF_HW | CKF_SIGN | CKF_EC_F_P | CKF_EC_NAMEDCURVE | CKF_EC_UNCOMPRESS,
+                },
+                CKM_RSA_PKCS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
                     ulMinKeySize: RSA_MIN_BITS,
                     ulMaxKeySize: RSA_MAX_BITS,
-                    flags: CKF_HW | CKF_SIGN,
+                    flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+                },
+                // PKCS#1 v1.5 is for signatures only: its encryption padding
+                // cannot be decrypted safely.
+                mechanism
+                    if rsa_pkcs1_hash(mechanism).is_some() || rsa_pss_hash(mechanism).is_some() =>
+                {
+                    CK_MECHANISM_INFO {
+                        ulMinKeySize: RSA_MIN_BITS,
+                        ulMaxKeySize: RSA_MAX_BITS,
+                        flags: CKF_HW | CKF_SIGN,
+                    }
                 }
-            }
-            // Encryption is a public-key operation, left to the application.
-            CKM_RSA_PKCS_OAEP => CK_MECHANISM_INFO {
-                ulMinKeySize: RSA_MIN_BITS,
-                ulMaxKeySize: RSA_MAX_BITS,
-                flags: CKF_HW | CKF_DECRYPT,
-            },
-            CKM_EC_EDWARDS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: 255,
-                ulMaxKeySize: 255,
-                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
-            },
-            CKM_EDDSA => CK_MECHANISM_INFO {
-                ulMinKeySize: 255,
-                ulMaxKeySize: 255,
-                flags: CKF_HW | CKF_SIGN,
-            },
-            CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: 384,
-                ulMaxKeySize: 521,
-                flags: CKF_HW
-                    | CKF_GENERATE_KEY_PAIR
-                    | CKF_EC_F_P
-                    | CKF_EC_NAMEDCURVE
-                    | CKF_EC_UNCOMPRESS,
-            },
-            _ => return Err(CKR_MECHANISM_INVALID),
-        };
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { info.write(value) };
-        Ok(())
+                // Encryption is a public-key operation, left to the application.
+                CKM_RSA_PKCS_OAEP => CK_MECHANISM_INFO {
+                    ulMinKeySize: RSA_MIN_BITS,
+                    ulMaxKeySize: RSA_MAX_BITS,
+                    flags: CKF_HW | CKF_DECRYPT,
+                },
+                CKM_EC_EDWARDS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                    ulMinKeySize: 255,
+                    ulMaxKeySize: 255,
+                    flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+                },
+                CKM_EDDSA => CK_MECHANISM_INFO {
+                    ulMinKeySize: 255,
+                    ulMaxKeySize: 255,
+                    flags: CKF_HW | CKF_SIGN,
+                },
+                CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                    ulMinKeySize: 384,
+                    ulMaxKeySize: 521,
+                    flags: CKF_HW
+                        | CKF_GENERATE_KEY_PAIR
+                        | CKF_EC_F_P
+                        | CKF_EC_NAMEDCURVE
+                        | CKF_EC_UNCOMPRESS,
+                },
+                _ => return Err(CKR_MECHANISM_INVALID),
+            };
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { info.write(value) };
+            Ok(())
+        })
     })
 }
 
@@ -928,25 +969,27 @@ pub unsafe extern "C" fn C_InitToken(
     pin_len: CK_ULONG,
     label: *mut CK_UTF8CHAR,
 ) -> CK_RV {
-    run(|module| {
-        check_slot(slot_id)?;
-        if !module.sessions.is_empty() {
-            return Err(CKR_SESSION_EXISTS);
-        }
-        // SAFETY: the caller passes the PIN, and a label of exactly 32 bytes
-        // padded with spaces.
-        let (so_pin, label) = unsafe {
-            (
-                bytes(pin, pin_len)?,
-                bytes(label, MAX_LABEL_LEN as CK_ULONG)?,
-            )
-        };
-        let label = std::str::from_utf8(label)
-            .map_err(|_| CKR_ARGUMENTS_BAD)?
-            .trim_end_matches(' ');
-        module.expect_ok(&Request::InitToken {
-            so_pin: so_pin.to_vec(),
-            label: label.into(),
+    catch_panics(|| {
+        run(|module| {
+            check_slot(slot_id)?;
+            if !module.sessions.is_empty() {
+                return Err(CKR_SESSION_EXISTS);
+            }
+            // SAFETY: the caller passes the PIN, and a label of exactly 32 bytes
+            // padded with spaces.
+            let (so_pin, label) = unsafe {
+                (
+                    bytes(pin, pin_len)?,
+                    bytes(label, MAX_LABEL_LEN as CK_ULONG)?,
+                )
+            };
+            let label = std::str::from_utf8(label)
+                .map_err(|_| CKR_ARGUMENTS_BAD)?
+                .trim_end_matches(' ');
+            module.expect_ok(&Request::InitToken {
+                so_pin: so_pin.to_vec(),
+                label: label.into(),
+            })
         })
     })
 }
@@ -957,14 +1000,16 @@ pub unsafe extern "C" fn C_InitPIN(
     pin: *mut CK_UTF8CHAR,
     pin_len: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        if module.login != Some(Role::SecurityOfficer) {
-            return Err(CKR_USER_NOT_LOGGED_IN);
-        }
-        // SAFETY: the caller passes the PIN.
-        let pin = unsafe { bytes(pin, pin_len)? };
-        module.expect_ok(&Request::InitPin { pin: pin.to_vec() })
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            if module.login != Some(Role::SecurityOfficer) {
+                return Err(CKR_USER_NOT_LOGGED_IN);
+            }
+            // SAFETY: the caller passes the PIN.
+            let pin = unsafe { bytes(pin, pin_len)? };
+            module.expect_ok(&Request::InitPin { pin: pin.to_vec() })
+        })
     })
 }
 
@@ -976,23 +1021,25 @@ pub unsafe extern "C" fn C_SetPIN(
     new_pin: *mut CK_UTF8CHAR,
     new_len: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        if !module.session(session)?.read_write {
-            return Err(CKR_SESSION_READ_ONLY);
-        }
-        // SAFETY: the caller passes both PINs.
-        let (old, new) = unsafe { (bytes(old_pin, old_len)?, bytes(new_pin, new_len)?) };
-        if !(MIN_PIN_LEN..=MAX_PIN_LEN).contains(&new.len()) {
-            return Err(CKR_PIN_LEN_RANGE);
-        }
-        // The new PIN's length is fine, so a length complaint from the device
-        // is about the old one.
-        module
-            .expect_ok(&Request::SetPin {
-                old: old.to_vec(),
-                new: new.to_vec(),
-            })
-            .map_err(wrong_length_is_incorrect)
+    catch_panics(|| {
+        run(|module| {
+            if !module.session(session)?.read_write {
+                return Err(CKR_SESSION_READ_ONLY);
+            }
+            // SAFETY: the caller passes both PINs.
+            let (old, new) = unsafe { (bytes(old_pin, old_len)?, bytes(new_pin, new_len)?) };
+            if !(MIN_PIN_LEN..=MAX_PIN_LEN).contains(&new.len()) {
+                return Err(CKR_PIN_LEN_RANGE);
+            }
+            // The new PIN's length is fine, so a length complaint from the device
+            // is about the old one.
+            module
+                .expect_ok(&Request::SetPin {
+                    old: old.to_vec(),
+                    new: new.to_vec(),
+                })
+                .map_err(wrong_length_is_incorrect)
+        })
     })
 }
 
@@ -1004,58 +1051,64 @@ pub unsafe extern "C" fn C_OpenSession(
     _notify: CK_NOTIFY,
     session: *mut CK_SESSION_HANDLE,
 ) -> CK_RV {
-    run(|module| {
-        check_slot(slot_id)?;
-        if session.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        if flags & CKF_SERIAL_SESSION == 0 {
-            return Err(CKR_SESSION_PARALLEL_NOT_SUPPORTED);
-        }
-        let read_write = flags & CKF_RW_SESSION != 0;
-        if !read_write && module.login == Some(Role::SecurityOfficer) {
-            return Err(CKR_SESSION_READ_WRITE_SO_EXISTS);
-        }
-        // Confirms a token is there before promising a session on it.
-        module.hello()?;
-        let handle = module.next_handle;
-        module.next_handle += 1;
-        module.sessions.insert(
-            handle,
-            Session {
-                read_write,
-                found: None,
-                crypt: None,
-                sign: None,
-            },
-        );
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { session.write(handle) };
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            check_slot(slot_id)?;
+            if session.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            if flags & CKF_SERIAL_SESSION == 0 {
+                return Err(CKR_SESSION_PARALLEL_NOT_SUPPORTED);
+            }
+            let read_write = flags & CKF_RW_SESSION != 0;
+            if !read_write && module.login == Some(Role::SecurityOfficer) {
+                return Err(CKR_SESSION_READ_WRITE_SO_EXISTS);
+            }
+            // Confirms a token is there before promising a session on it.
+            module.hello()?;
+            let handle = module.next_handle;
+            module.next_handle += 1;
+            module.sessions.insert(
+                handle,
+                Session {
+                    read_write,
+                    found: None,
+                    crypt: None,
+                    sign: None,
+                },
+            );
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { session.write(handle) };
+            Ok(())
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_CloseSession(session: CK_SESSION_HANDLE) -> CK_RV {
-    run(|module| {
-        module
-            .sessions
-            .remove(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-        if module.sessions.is_empty() {
-            module.sessions_ended();
-        }
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            module
+                .sessions
+                .remove(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            if module.sessions.is_empty() {
+                module.sessions_ended();
+            }
+            Ok(())
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_CloseAllSessions(slot_id: CK_SLOT_ID) -> CK_RV {
-    run(|module| {
-        check_slot(slot_id)?;
-        module.sessions.clear();
-        module.sessions_ended();
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            check_slot(slot_id)?;
+            module.sessions.clear();
+            module.sessions_ended();
+            Ok(())
+        })
     })
 }
 
@@ -1064,28 +1117,30 @@ pub unsafe extern "C" fn C_GetSessionInfo(
     session: CK_SESSION_HANDLE,
     info: *mut CK_SESSION_INFO,
 ) -> CK_RV {
-    run(|module| {
-        let read_write = module.session(session)?.read_write;
-        if info.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let state = match (module.login, read_write) {
-            (None, false) => CKS_RO_PUBLIC_SESSION,
-            (None, true) => CKS_RW_PUBLIC_SESSION,
-            (Some(Role::User), false) => CKS_RO_USER_FUNCTIONS,
-            (Some(Role::User), true) => CKS_RW_USER_FUNCTIONS,
-            // No read-only session can exist while the officer is logged in.
-            (Some(Role::SecurityOfficer), _) => CKS_RW_SO_FUNCTIONS,
-        };
-        let value = CK_SESSION_INFO {
-            slotID: SLOT_ID,
-            state,
-            flags: CKF_SERIAL_SESSION | if read_write { CKF_RW_SESSION } else { 0 },
-            ulDeviceError: 0,
-        };
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { info.write(value) };
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            let read_write = module.session(session)?.read_write;
+            if info.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let state = match (module.login, read_write) {
+                (None, false) => CKS_RO_PUBLIC_SESSION,
+                (None, true) => CKS_RW_PUBLIC_SESSION,
+                (Some(Role::User), false) => CKS_RO_USER_FUNCTIONS,
+                (Some(Role::User), true) => CKS_RW_USER_FUNCTIONS,
+                // No read-only session can exist while the officer is logged in.
+                (Some(Role::SecurityOfficer), _) => CKS_RW_SO_FUNCTIONS,
+            };
+            let value = CK_SESSION_INFO {
+                slotID: SLOT_ID,
+                state,
+                flags: CKF_SERIAL_SESSION | if read_write { CKF_RW_SESSION } else { 0 },
+                ulDeviceError: 0,
+            };
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { info.write(value) };
+            Ok(())
+        })
     })
 }
 
@@ -1096,54 +1151,58 @@ pub unsafe extern "C" fn C_Login(
     pin: *mut CK_UTF8CHAR,
     pin_len: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        let role = match user_type {
-            CKU_USER => Role::User,
-            CKU_SO => Role::SecurityOfficer,
-            // Re-authentication for a single operation. No operation exists
-            // yet that could ask for it.
-            CKU_CONTEXT_SPECIFIC => return Err(CKR_OPERATION_NOT_INITIALIZED),
-            _ => return Err(CKR_USER_TYPE_INVALID),
-        };
-        match module.login {
-            Some(current) if current == role => return Err(CKR_USER_ALREADY_LOGGED_IN),
-            Some(_) => return Err(CKR_USER_ANOTHER_ALREADY_LOGGED_IN),
-            None => {}
-        }
-        if role == Role::SecurityOfficer && module.sessions.values().any(|s| !s.read_write) {
-            return Err(CKR_SESSION_READ_ONLY_EXISTS);
-        }
-        // SAFETY: the caller passes the PIN.
-        let pin = unsafe { bytes(pin, pin_len)? };
-        module
-            .expect_ok(&Request::Login {
-                role,
-                pin: pin.to_vec(),
-            })
-            .map_err(wrong_length_is_incorrect)?;
-        module.login = Some(role);
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            let role = match user_type {
+                CKU_USER => Role::User,
+                CKU_SO => Role::SecurityOfficer,
+                // Re-authentication for a single operation. No operation exists
+                // yet that could ask for it.
+                CKU_CONTEXT_SPECIFIC => return Err(CKR_OPERATION_NOT_INITIALIZED),
+                _ => return Err(CKR_USER_TYPE_INVALID),
+            };
+            match module.login {
+                Some(current) if current == role => return Err(CKR_USER_ALREADY_LOGGED_IN),
+                Some(_) => return Err(CKR_USER_ANOTHER_ALREADY_LOGGED_IN),
+                None => {}
+            }
+            if role == Role::SecurityOfficer && module.sessions.values().any(|s| !s.read_write) {
+                return Err(CKR_SESSION_READ_ONLY_EXISTS);
+            }
+            // SAFETY: the caller passes the PIN.
+            let pin = unsafe { bytes(pin, pin_len)? };
+            module
+                .expect_ok(&Request::Login {
+                    role,
+                    pin: pin.to_vec(),
+                })
+                .map_err(wrong_length_is_incorrect)?;
+            module.login = Some(role);
+            Ok(())
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_Logout(session: CK_SESSION_HANDLE) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        if module.login.is_none() {
-            return Err(CKR_USER_NOT_LOGGED_IN);
-        }
-        // The login is the token's, so every session's operations end with
-        // it, along with anything they were holding.
-        for state in module.sessions.values_mut() {
-            state.found = None;
-            state.crypt = None;
-            state.sign = None;
-        }
-        module.expect_ok(&Request::Logout)?;
-        module.login = None;
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            if module.login.is_none() {
+                return Err(CKR_USER_NOT_LOGGED_IN);
+            }
+            // The login is the token's, so every session's operations end with
+            // it, along with anything they were holding.
+            for state in module.sessions.values_mut() {
+                state.found = None;
+                state.crypt = None;
+                state.sign = None;
+            }
+            module.expect_ok(&Request::Logout)?;
+            module.login = None;
+            Ok(())
+        })
     })
 }
 
@@ -1153,25 +1212,27 @@ pub unsafe extern "C" fn C_GenerateRandom(
     random_data: *mut CK_BYTE,
     random_len: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        if random_data.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        // SAFETY: the caller passes a buffer of `random_len` writable bytes.
-        let output = unsafe { slice::from_raw_parts_mut(random_data, random_len as usize) };
-        for chunk in output.chunks_mut(usize::from(MAX_RANDOM)) {
-            let request = Request::GetRandom {
-                len: chunk.len() as u16,
-            };
-            match module.call(&request)? {
-                Response::Random(bytes) if bytes.len() == chunk.len() => {
-                    chunk.copy_from_slice(&bytes)
-                }
-                _ => return Err(CKR_DEVICE_ERROR),
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            if random_data.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
             }
-        }
-        Ok(())
+            // SAFETY: the caller passes a buffer of `random_len` writable bytes.
+            let output = unsafe { slice::from_raw_parts_mut(random_data, random_len as usize) };
+            for chunk in output.chunks_mut(usize::from(MAX_RANDOM)) {
+                let request = Request::GetRandom {
+                    len: chunk.len() as u16,
+                };
+                match module.call(&request)? {
+                    Response::Random(bytes) if bytes.len() == chunk.len() => {
+                        chunk.copy_from_slice(&bytes)
+                    }
+                    _ => return Err(CKR_DEVICE_ERROR),
+                }
+            }
+            Ok(())
+        })
     })
 }
 
@@ -1258,27 +1319,29 @@ pub unsafe extern "C" fn C_GenerateKey(
     count: CK_ULONG,
     key: *mut CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        // SAFETY: forwarded from the caller.
-        let (mechanism, template) = unsafe {
-            (
-                mechanism_type(mechanism)?,
-                objects::template(template, count)?,
-            )
-        };
-        if key.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        if mechanism != CKM_AES_KEY_GEN {
-            return Err(CKR_MECHANISM_INVALID);
-        }
-        let spec = objects::Spec::parse(&template, objects::Class::Secret)?.aes()?;
-        module.check_can_change_keys(session)?;
-        let info = module.generate(spec)?;
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { key.write(objects::handle(info.handle, objects::Class::Secret)) };
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            // SAFETY: forwarded from the caller.
+            let (mechanism, template) = unsafe {
+                (
+                    mechanism_type(mechanism)?,
+                    objects::template(template, count)?,
+                )
+            };
+            if key.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            if mechanism != CKM_AES_KEY_GEN {
+                return Err(CKR_MECHANISM_INVALID);
+            }
+            let spec = objects::Spec::parse(&template, objects::Class::Secret)?.aes()?;
+            module.check_can_change_keys(session)?;
+            let info = module.generate(spec)?;
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { key.write(objects::handle(info.handle, objects::Class::Secret)) };
+            Ok(())
+        })
     })
 }
 
@@ -1293,38 +1356,40 @@ pub unsafe extern "C" fn C_GenerateKeyPair(
     public_key: *mut CK_OBJECT_HANDLE,
     private_key: *mut CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        // SAFETY: forwarded from the caller.
-        let (mechanism, public, private) = unsafe {
-            (
-                mechanism_type(mechanism)?,
-                objects::template(public_template, public_count)?,
-                objects::template(private_template, private_count)?,
-            )
-        };
-        if public_key.is_null() || private_key.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let build = match mechanism {
-            CKM_EC_KEY_PAIR_GEN => objects::Spec::ec_pair,
-            CKM_ML_DSA_KEY_PAIR_GEN => objects::Spec::ml_dsa_pair,
-            CKM_RSA_PKCS_KEY_PAIR_GEN => objects::Spec::rsa_pair,
-            CKM_EC_EDWARDS_KEY_PAIR_GEN => objects::Spec::ed25519_pair,
-            _ => return Err(CKR_MECHANISM_INVALID),
-        };
-        let spec = build(
-            objects::Spec::parse(&public, objects::Class::Public)?,
-            objects::Spec::parse(&private, objects::Class::Private)?,
-        )?;
-        module.check_can_change_keys(session)?;
-        let info = module.generate(spec)?;
-        // SAFETY: the caller passes valid pointers.
-        unsafe {
-            public_key.write(objects::handle(info.handle, objects::Class::Public));
-            private_key.write(objects::handle(info.handle, objects::Class::Private));
-        }
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            // SAFETY: forwarded from the caller.
+            let (mechanism, public, private) = unsafe {
+                (
+                    mechanism_type(mechanism)?,
+                    objects::template(public_template, public_count)?,
+                    objects::template(private_template, private_count)?,
+                )
+            };
+            if public_key.is_null() || private_key.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let build = match mechanism {
+                CKM_EC_KEY_PAIR_GEN => objects::Spec::ec_pair,
+                CKM_ML_DSA_KEY_PAIR_GEN => objects::Spec::ml_dsa_pair,
+                CKM_RSA_PKCS_KEY_PAIR_GEN => objects::Spec::rsa_pair,
+                CKM_EC_EDWARDS_KEY_PAIR_GEN => objects::Spec::ed25519_pair,
+                _ => return Err(CKR_MECHANISM_INVALID),
+            };
+            let spec = build(
+                objects::Spec::parse(&public, objects::Class::Public)?,
+                objects::Spec::parse(&private, objects::Class::Private)?,
+            )?;
+            module.check_can_change_keys(session)?;
+            let info = module.generate(spec)?;
+            // SAFETY: the caller passes valid pointers.
+            unsafe {
+                public_key.write(objects::handle(info.handle, objects::Class::Public));
+                private_key.write(objects::handle(info.handle, objects::Class::Private));
+            }
+            Ok(())
+        })
     })
 }
 
@@ -1333,18 +1398,20 @@ pub unsafe extern "C" fn C_DestroyObject(
     session: CK_SESSION_HANDLE,
     object: CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        let target = module.object(object)?;
-        module.check_can_change_keys(session)?;
-        // The public half is a view of the pair. Destroying it would destroy
-        // the private key with it, which nobody asking to delete a public
-        // key expects.
-        if target.class == objects::Class::Public {
-            return Err(CKR_ACTION_PROHIBITED);
-        }
-        module.expect_ok(&Request::DestroyObject {
-            handle: target.info.handle,
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            let target = module.object(object)?;
+            module.check_can_change_keys(session)?;
+            // The public half is a view of the pair. Destroying it would destroy
+            // the private key with it, which nobody asking to delete a public
+            // key expects.
+            if target.class == objects::Class::Public {
+                return Err(CKR_ACTION_PROHIBITED);
+            }
+            module.expect_ok(&Request::DestroyObject {
+                handle: target.info.handle,
+            })
         })
     })
 }
@@ -1356,46 +1423,52 @@ pub unsafe extern "C" fn C_GetAttributeValue(
     template: *mut CK_ATTRIBUTE,
     count: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        module.session(session)?;
-        let target = module.object(object)?;
-        if template.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        // SAFETY: the caller passes `count` attributes.
-        let attributes = unsafe { slice::from_raw_parts_mut(template, count as usize) };
-        // Every attribute is attempted. If any fails, one of the failures is
-        // reported and the failed entries have their length set to "unknown".
-        let mut result = Ok(());
-        for attribute in attributes {
-            let value = match target.attribute(attribute.type_) {
-                objects::Value::Bytes(value) => value,
-                objects::Value::Sensitive => {
-                    attribute.ulValueLen = UNAVAILABLE;
-                    result = Err(CKR_ATTRIBUTE_SENSITIVE);
-                    continue;
-                }
-                objects::Value::Absent => {
-                    attribute.ulValueLen = UNAVAILABLE;
-                    result = Err(CKR_ATTRIBUTE_TYPE_INVALID);
-                    continue;
-                }
-            };
-            if attribute.pValue.is_null() {
-                attribute.ulValueLen = value.len() as CK_ULONG;
-            } else if (attribute.ulValueLen as usize) < value.len() {
-                attribute.ulValueLen = UNAVAILABLE;
-                result = Err(CKR_BUFFER_TOO_SMALL);
-            } else {
-                // SAFETY: the caller's buffer holds at least `ulValueLen`
-                // bytes, which is enough.
-                unsafe {
-                    ptr::copy_nonoverlapping(value.as_ptr(), attribute.pValue.cast(), value.len())
-                };
-                attribute.ulValueLen = value.len() as CK_ULONG;
+    catch_panics(|| {
+        run(|module| {
+            module.session(session)?;
+            let target = module.object(object)?;
+            if template.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
             }
-        }
-        result
+            // SAFETY: the caller passes `count` attributes.
+            let attributes = unsafe { slice::from_raw_parts_mut(template, count as usize) };
+            // Every attribute is attempted. If any fails, one of the failures is
+            // reported and the failed entries have their length set to "unknown".
+            let mut result = Ok(());
+            for attribute in attributes {
+                let value = match target.attribute(attribute.type_) {
+                    objects::Value::Bytes(value) => value,
+                    objects::Value::Sensitive => {
+                        attribute.ulValueLen = UNAVAILABLE;
+                        result = Err(CKR_ATTRIBUTE_SENSITIVE);
+                        continue;
+                    }
+                    objects::Value::Absent => {
+                        attribute.ulValueLen = UNAVAILABLE;
+                        result = Err(CKR_ATTRIBUTE_TYPE_INVALID);
+                        continue;
+                    }
+                };
+                if attribute.pValue.is_null() {
+                    attribute.ulValueLen = value.len() as CK_ULONG;
+                } else if (attribute.ulValueLen as usize) < value.len() {
+                    attribute.ulValueLen = UNAVAILABLE;
+                    result = Err(CKR_BUFFER_TOO_SMALL);
+                } else {
+                    // SAFETY: the caller's buffer holds at least `ulValueLen`
+                    // bytes, which is enough.
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            value.as_ptr(),
+                            attribute.pValue.cast(),
+                            value.len(),
+                        )
+                    };
+                    attribute.ulValueLen = value.len() as CK_ULONG;
+                }
+            }
+            result
+        })
     })
 }
 
@@ -1405,28 +1478,30 @@ pub unsafe extern "C" fn C_FindObjectsInit(
     template: *mut CK_ATTRIBUTE,
     count: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        if module.session(session)?.found.is_some() {
-            return Err(CKR_OPERATION_ACTIVE);
-        }
-        // SAFETY: forwarded from the caller.
-        let template = unsafe { objects::template(template, count)? };
-        let mut found: Vec<CK_OBJECT_HANDLE> = module
-            .visible_objects()?
-            .iter()
-            .filter(|object| object.matches(&template))
-            .map(objects::Object::handle)
-            .collect();
-        // Handed out from the end.
-        found.reverse();
-        // The device call can end every session if the link fails, so the
-        // session is looked up again.
-        module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?
-            .found = Some(found);
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            if module.session(session)?.found.is_some() {
+                return Err(CKR_OPERATION_ACTIVE);
+            }
+            // SAFETY: forwarded from the caller.
+            let template = unsafe { objects::template(template, count)? };
+            let mut found: Vec<CK_OBJECT_HANDLE> = module
+                .visible_objects()?
+                .iter()
+                .filter(|object| object.matches(&template))
+                .map(objects::Object::handle)
+                .collect();
+            // Handed out from the end.
+            found.reverse();
+            // The device call can end every session if the link fails, so the
+            // session is looked up again.
+            module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?
+                .found = Some(found);
+            Ok(())
+        })
     })
 }
 
@@ -1437,42 +1512,46 @@ pub unsafe extern "C" fn C_FindObjects(
     max_count: CK_ULONG,
     count: *mut CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        let session = module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-        let found = session
-            .found
-            .as_mut()
-            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
-        if count.is_null() || (object.is_null() && max_count > 0) {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let mut written = 0;
-        while written < max_count as usize {
-            let Some(handle) = found.pop() else { break };
-            // SAFETY: the caller's buffer has room for `max_count` handles.
-            unsafe { object.add(written).write(handle) };
-            written += 1;
-        }
-        // SAFETY: the caller passes a valid pointer.
-        unsafe { count.write(written as CK_ULONG) };
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            let session = module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            let found = session
+                .found
+                .as_mut()
+                .ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
+            if count.is_null() || (object.is_null() && max_count > 0) {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let mut written = 0;
+            while written < max_count as usize {
+                let Some(handle) = found.pop() else { break };
+                // SAFETY: the caller's buffer has room for `max_count` handles.
+                unsafe { object.add(written).write(handle) };
+                written += 1;
+            }
+            // SAFETY: the caller passes a valid pointer.
+            unsafe { count.write(written as CK_ULONG) };
+            Ok(())
+        })
     })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn C_FindObjectsFinal(session: CK_SESSION_HANDLE) -> CK_RV {
-    run(|module| {
-        module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?
-            .found
-            .take()
-            .map(|_| ())
-            .ok_or(CKR_OPERATION_NOT_INITIALIZED)
+    catch_panics(|| {
+        run(|module| {
+            module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?
+                .found
+                .take()
+                .map(|_| ())
+                .ok_or(CKR_OPERATION_NOT_INITIALIZED)
+        })
     })
 }
 
@@ -1776,8 +1855,10 @@ pub unsafe extern "C" fn C_EncryptInit(
     mechanism: *mut CK_MECHANISM,
     key: CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe { crypt_init(module, session, mechanism, key, false) })
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe { crypt_init(module, session, mechanism, key, false) })
+    })
 }
 
 #[no_mangle]
@@ -1788,16 +1869,18 @@ pub unsafe extern "C" fn C_Encrypt(
     encrypted: *mut CK_BYTE,
     encrypted_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe {
-        crypt(
-            module,
-            session,
-            Some((data, data_len)),
-            encrypted,
-            encrypted_len,
-            false,
-        )
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe {
+            crypt(
+                module,
+                session,
+                Some((data, data_len)),
+                encrypted,
+                encrypted_len,
+                false,
+            )
+        })
     })
 }
 
@@ -1863,17 +1946,19 @@ pub unsafe extern "C" fn C_EncryptUpdate(
     encrypted: *mut CK_BYTE,
     encrypted_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe {
-        crypt_update(
-            module,
-            session,
-            part,
-            part_len,
-            encrypted,
-            encrypted_len,
-            false,
-        )
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe {
+            crypt_update(
+                module,
+                session,
+                part,
+                part_len,
+                encrypted,
+                encrypted_len,
+                false,
+            )
+        })
     })
 }
 
@@ -1885,8 +1970,10 @@ pub unsafe extern "C" fn C_EncryptFinal(
     encrypted: *mut CK_BYTE,
     encrypted_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe { crypt(module, session, None, encrypted, encrypted_len, false) })
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe { crypt(module, session, None, encrypted, encrypted_len, false) })
+    })
 }
 
 #[no_mangle]
@@ -1895,8 +1982,10 @@ pub unsafe extern "C" fn C_DecryptInit(
     mechanism: *mut CK_MECHANISM,
     key: CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe { crypt_init(module, session, mechanism, key, true) })
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe { crypt_init(module, session, mechanism, key, true) })
+    })
 }
 
 #[no_mangle]
@@ -1907,16 +1996,18 @@ pub unsafe extern "C" fn C_Decrypt(
     data: *mut CK_BYTE,
     data_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe {
-        crypt(
-            module,
-            session,
-            Some((encrypted, encrypted_len)),
-            data,
-            data_len,
-            true,
-        )
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe {
+            crypt(
+                module,
+                session,
+                Some((encrypted, encrypted_len)),
+                data,
+                data_len,
+                true,
+            )
+        })
     })
 }
 
@@ -1928,17 +2019,19 @@ pub unsafe extern "C" fn C_DecryptUpdate(
     part: *mut CK_BYTE,
     part_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe {
-        crypt_update(
-            module,
-            session,
-            encrypted,
-            encrypted_len,
-            part,
-            part_len,
-            true,
-        )
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe {
+            crypt_update(
+                module,
+                session,
+                encrypted,
+                encrypted_len,
+                part,
+                part_len,
+                true,
+            )
+        })
     })
 }
 
@@ -1950,8 +2043,10 @@ pub unsafe extern "C" fn C_DecryptFinal(
     data: *mut CK_BYTE,
     data_len: *mut CK_ULONG,
 ) -> CK_RV {
-    // SAFETY: forwarded from the caller.
-    run(|module| unsafe { crypt(module, session, None, data, data_len, true) })
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        run(|module| unsafe { crypt(module, session, None, data, data_len, true) })
+    })
 }
 
 /// Reads the context string from an ML-DSA mechanism. The parameter is
@@ -2088,58 +2183,60 @@ pub unsafe extern "C" fn C_SignInit(
     mechanism: *mut CK_MECHANISM,
     key: CK_OBJECT_HANDLE,
 ) -> CK_RV {
-    run(|module| {
-        if module.session(session)?.sign.is_some() {
-            return Err(CKR_OPERATION_ACTIVE);
-        }
-        if mechanism.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        // SAFETY: the caller passes a valid mechanism.
-        let mechanism = unsafe { &*mechanism };
-        // SAFETY: forwarded from the caller.
-        let (scheme, context) = unsafe { sign_scheme(mechanism)? };
-        if module.login != Some(Role::User) {
-            return Err(CKR_USER_NOT_LOGGED_IN);
-        }
-        let object = module.object(key).map_err(|code| match code {
-            CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
-            code => code,
-        })?;
-        // Only a private key signs, and only with its own algorithm.
-        if object.class != objects::Class::Private {
-            return Err(CKR_KEY_TYPE_INCONSISTENT);
-        }
-        if object.info.kind.family() != scheme.family() {
-            return Err(CKR_KEY_TYPE_INCONSISTENT);
-        }
-        let signature_len = signature_len(object.info.kind).ok_or(CKR_KEY_TYPE_INCONSISTENT)?;
-        // The salt has to fit beside the hash in the encoded message.
-        if let Scheme::RsaPss { hash, salt_len, .. } = scheme {
-            if usize::from(salt_len) + hash.alg().output_len() + 2 > signature_len {
-                return Err(CKR_MECHANISM_PARAM_INVALID);
+    catch_panics(|| {
+        run(|module| {
+            if module.session(session)?.sign.is_some() {
+                return Err(CKR_OPERATION_ACTIVE);
             }
-        }
-        if !object.info.usage.sign {
-            return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
-        }
-        let parts = match context {
-            Some(context) => Parts::Mu(MlDsaMu::new(&object.info.public, &context)),
-            None => Parts::None,
-        };
-        // The device call can end every session if the link fails, so the
-        // session is looked up again.
-        module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?
-            .sign = Some(Sign {
-            key: object.info.handle,
-            signature_len,
-            scheme,
-            parts,
-        });
-        Ok(())
+            if mechanism.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            // SAFETY: the caller passes a valid mechanism.
+            let mechanism = unsafe { &*mechanism };
+            // SAFETY: forwarded from the caller.
+            let (scheme, context) = unsafe { sign_scheme(mechanism)? };
+            if module.login != Some(Role::User) {
+                return Err(CKR_USER_NOT_LOGGED_IN);
+            }
+            let object = module.object(key).map_err(|code| match code {
+                CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
+                code => code,
+            })?;
+            // Only a private key signs, and only with its own algorithm.
+            if object.class != objects::Class::Private {
+                return Err(CKR_KEY_TYPE_INCONSISTENT);
+            }
+            if object.info.kind.family() != scheme.family() {
+                return Err(CKR_KEY_TYPE_INCONSISTENT);
+            }
+            let signature_len = signature_len(object.info.kind).ok_or(CKR_KEY_TYPE_INCONSISTENT)?;
+            // The salt has to fit beside the hash in the encoded message.
+            if let Scheme::RsaPss { hash, salt_len, .. } = scheme {
+                if usize::from(salt_len) + hash.alg().output_len() + 2 > signature_len {
+                    return Err(CKR_MECHANISM_PARAM_INVALID);
+                }
+            }
+            if !object.info.usage.sign {
+                return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
+            }
+            let parts = match context {
+                Some(context) => Parts::Mu(MlDsaMu::new(&object.info.public, &context)),
+                None => Parts::None,
+            };
+            // The device call can end every session if the link fails, so the
+            // session is looked up again.
+            module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?
+                .sign = Some(Sign {
+                key: object.info.handle,
+                signature_len,
+                scheme,
+                parts,
+            });
+            Ok(())
+        })
     })
 }
 
@@ -2248,45 +2345,47 @@ pub unsafe extern "C" fn C_Sign(
     signature: *mut CK_BYTE,
     signature_len: *mut CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        let state = module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-        let needed = state
-            .sign
-            .as_ref()
-            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
-            .signature_len;
-        // SAFETY: forwarded from the caller.
-        if !unsafe { room_for(signature, signature_len, needed)? } {
-            return Ok(());
-        }
+    catch_panics(|| {
+        run(|module| {
+            let state = module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            let needed = state
+                .sign
+                .as_ref()
+                .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
+                .signature_len;
+            // SAFETY: forwarded from the caller.
+            if !unsafe { room_for(signature, signature_len, needed)? } {
+                return Ok(());
+            }
 
-        let Some(mut sign) = state.sign.take() else {
-            return Err(CKR_OPERATION_NOT_INITIALIZED);
-        };
-        if signature_len.is_null() || (data.is_null() && data_len != 0) {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let data: &[u8] = if data_len == 0 {
-            &[]
-        } else {
-            // SAFETY: the caller passes `data_len` readable bytes.
-            unsafe { slice::from_raw_parts(data, data_len as usize) }
-        };
-        if sign.scheme.whole() {
-            sign.parts = Parts::Message(data.to_vec());
-        } else {
-            sign.absorb(data)?;
-        }
-        let result = module.finish_signature(sign)?;
-        // SAFETY: the buffer was checked above to hold `needed` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
-            signature_len.write(needed as CK_ULONG);
-        }
-        Ok(())
+            let Some(mut sign) = state.sign.take() else {
+                return Err(CKR_OPERATION_NOT_INITIALIZED);
+            };
+            if signature_len.is_null() || (data.is_null() && data_len != 0) {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let data: &[u8] = if data_len == 0 {
+                &[]
+            } else {
+                // SAFETY: the caller passes `data_len` readable bytes.
+                unsafe { slice::from_raw_parts(data, data_len as usize) }
+            };
+            if sign.scheme.whole() {
+                sign.parts = Parts::Message(data.to_vec());
+            } else {
+                sign.absorb(data)?;
+            }
+            let result = module.finish_signature(sign)?;
+            // SAFETY: the buffer was checked above to hold `needed` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
+                signature_len.write(needed as CK_ULONG);
+            }
+            Ok(())
+        })
     })
 }
 
@@ -2297,24 +2396,26 @@ pub unsafe extern "C" fn C_SignUpdate(
     part: *mut CK_BYTE,
     part_len: CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        let state = module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-        let sign = state.sign.as_mut().ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
-        let result = if part.is_null() && part_len != 0 {
-            Err(CKR_ARGUMENTS_BAD)
-        } else if part_len == 0 {
-            sign.absorb(&[])
-        } else {
-            // SAFETY: the caller passes `part_len` readable bytes.
-            sign.absorb(unsafe { slice::from_raw_parts(part, part_len as usize) })
-        };
-        if result.is_err() {
-            state.sign = None;
-        }
-        result
+    catch_panics(|| {
+        run(|module| {
+            let state = module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            let sign = state.sign.as_mut().ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
+            let result = if part.is_null() && part_len != 0 {
+                Err(CKR_ARGUMENTS_BAD)
+            } else if part_len == 0 {
+                sign.absorb(&[])
+            } else {
+                // SAFETY: the caller passes `part_len` readable bytes.
+                sign.absorb(unsafe { slice::from_raw_parts(part, part_len as usize) })
+            };
+            if result.is_err() {
+                state.sign = None;
+            }
+            result
+        })
     })
 }
 
@@ -2326,39 +2427,66 @@ pub unsafe extern "C" fn C_SignFinal(
     signature: *mut CK_BYTE,
     signature_len: *mut CK_ULONG,
 ) -> CK_RV {
-    run(|module| {
-        let state = module
-            .sessions
-            .get_mut(&session)
-            .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-        let needed = state
-            .sign
-            .as_ref()
-            .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
-            .signature_len;
-        // SAFETY: forwarded from the caller.
-        if !unsafe { room_for(signature, signature_len, needed)? } {
-            return Ok(());
-        }
-        let Some(sign) = state.sign.take() else {
-            return Err(CKR_OPERATION_NOT_INITIALIZED);
-        };
-        if signature_len.is_null() {
-            return Err(CKR_ARGUMENTS_BAD);
-        }
-        let result = module.finish_signature(sign)?;
-        // SAFETY: the buffer was checked above to hold `needed` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
-            signature_len.write(needed as CK_ULONG);
-        }
-        Ok(())
+    catch_panics(|| {
+        run(|module| {
+            let state = module
+                .sessions
+                .get_mut(&session)
+                .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            let needed = state
+                .sign
+                .as_ref()
+                .ok_or(CKR_OPERATION_NOT_INITIALIZED)?
+                .signature_len;
+            // SAFETY: forwarded from the caller.
+            if !unsafe { room_for(signature, signature_len, needed)? } {
+                return Ok(());
+            }
+            let Some(sign) = state.sign.take() else {
+                return Err(CKR_OPERATION_NOT_INITIALIZED);
+            };
+            if signature_len.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            let result = module.finish_signature(sign)?;
+            // SAFETY: the buffer was checked above to hold `needed` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(result.as_ptr(), signature, needed);
+                signature_len.write(needed as CK_ULONG);
+            }
+            Ok(())
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error_and_drops_the_link() {
+        *module() = Some(Module {
+            target: transport::Target::from_env(),
+            link: None,
+            sessions: BTreeMap::new(),
+            next_handle: 1,
+            login: Some(Role::User),
+        });
+        // A panic with the module locked, which poisons the lock.
+        let rv = catch_panics(|| {
+            let _held = module();
+            panic!("a bug in an entry point");
+        });
+        assert_eq!(rv, CKR_GENERAL_ERROR);
+        // The link went, and the login with it, and the module still works.
+        assert_eq!(module().as_ref().map(|m| m.login), Some(None));
+        assert_eq!(run(|_| Ok(())), CKR_OK);
+        assert_eq!(
+            catch_panics(|| CKR_SESSION_HANDLE_INVALID),
+            CKR_SESSION_HANDLE_INVALID
+        );
+        *module() = None;
+    }
 
     #[test]
     fn pads_and_truncates() {

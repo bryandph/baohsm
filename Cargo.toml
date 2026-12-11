@@ -75,13 +75,9 @@ argon2 = { version = "0.6", default-features = false, features = [
 ] }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
-# The PKCS#11 module is loaded into other programs. A panic must not unwind
-# into the caller.
-[profile.dev]
-panic = "abort"
-
-[profile.release]
-panic = "abort"
+# Panics unwind, the default. The PKCS#11 module is loaded into other
+# programs, so each of its entry points catches a panic and returns
+# CKR_GENERAL_ERROR rather than abort the program that loaded it.
 
 # Argon2 runs at the device's cost in tests and the emulator. Unoptimised it
 # takes many seconds.
