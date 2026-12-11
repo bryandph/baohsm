@@ -54,6 +54,20 @@ struct Sign {
     scheme: Scheme,
     /// What `C_SignUpdate` has taken in so far.
     parts: Parts,
+    /// Most bytes of message an ML-DSA signature will hold for.
+    max_message: usize,
+}
+
+/// Default for [`max_message`]: 16 MiB.
+const DEFAULT_MAX_MESSAGE: usize = 16 << 20;
+
+/// Longest ML-DSA message, in bytes, the module will keep until
+/// `C_SignFinal`. `$BAOHSM_MAX_MESSAGE` sets it.
+fn max_message() -> usize {
+    std::env::var("BAOHSM_MAX_MESSAGE")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(DEFAULT_MAX_MESSAGE)
 }
 
 /// The data of a signature made in several calls.
@@ -117,8 +131,18 @@ impl Sign {
                 hasher.update(data);
                 self.parts = Parts::Hash(hasher);
             }
-            (Scheme::MlDsa(_), Parts::Message(message)) => message.extend_from_slice(data),
-            (Scheme::MlDsa(_), _) => self.parts = Parts::Message(data.to_vec()),
+            (Scheme::MlDsa(_), Parts::Message(message)) => {
+                if message.len().saturating_add(data.len()) > self.max_message {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                message.extend_from_slice(data);
+            }
+            (Scheme::MlDsa(_), _) => {
+                if data.len() > self.max_message {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                self.parts = Parts::Message(data.to_vec());
+            }
         }
         Ok(())
     }
@@ -1692,6 +1716,7 @@ pub unsafe extern "C" fn C_SignInit(
             signature_len,
             scheme,
             parts: Parts::None,
+            max_message: max_message(),
         });
         Ok(())
     })
@@ -1735,6 +1760,7 @@ impl Module {
             signature_len,
             scheme,
             parts,
+            ..
         } = sign;
         let request = match (scheme, parts) {
             (Scheme::Ecdsa(_), Parts::Hash(hasher)) => Request::EcdsaSign {
@@ -1913,6 +1939,22 @@ pub unsafe extern "C" fn C_SignFinal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ml_dsa_message_stops_at_the_limit() {
+        let mut sign = Sign {
+            key: 1,
+            signature_len: 0,
+            scheme: Scheme::MlDsa(Vec::new()),
+            parts: Parts::None,
+            max_message: 10,
+        };
+        assert_eq!(sign.absorb(&[0; 11]), Err(CKR_DATA_LEN_RANGE));
+        assert_eq!(sign.absorb(&[0; 6]), Ok(()));
+        assert_eq!(sign.absorb(&[0; 4]), Ok(()));
+        assert_eq!(sign.absorb(&[0; 1]), Err(CKR_DATA_LEN_RANGE));
+        assert!(matches!(&sign.parts, Parts::Message(message) if message.len() == 10));
+    }
 
     #[test]
     fn pads_and_truncates() {

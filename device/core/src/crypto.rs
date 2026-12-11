@@ -404,6 +404,22 @@ mod tests {
         assert!(ecdsa_sign(KeyKind::EcP256, &secret, &[1; 48]).is_ok());
     }
 
+    /// p521 before 0.14.1 could reuse a nonce for prehashes of 66 bytes or
+    /// more (RUSTSEC-2026-0662). The digest bound keeps such input away from
+    /// it whatever the library version.
+    #[test]
+    fn p521_refuses_digests_past_64_bytes() {
+        let mut secret = [0x42; 66];
+        secret[0] = 1;
+        assert!(ecdsa_sign(KeyKind::EcP521, &secret, &[1; 64]).is_ok());
+        for len in [65, 66, 67, 132] {
+            assert_eq!(
+                ecdsa_sign(KeyKind::EcP521, &secret, &vec![1; len]),
+                Err(ErrorCode::InvalidArgument)
+            );
+        }
+    }
+
     fn sign_whole(
         kind: KeyKind,
         seed: &[u8],

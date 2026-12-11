@@ -39,7 +39,7 @@ p384 = { version = "0.14", default-features = false, features = [
   "arithmetic",
   "ecdsa",
 ] }
-p521 = { version = "0.14", default-features = false, features = [
+p521 = { version = "0.14.1", default-features = false, features = [
   "arithmetic",
   "ecdsa",
 ] }

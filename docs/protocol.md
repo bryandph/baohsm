@@ -279,8 +279,9 @@ Mechanisms:
   arrive in parts; `CKM_ECDSA` takes its digest in one piece.
 - `CKM_ML_DSA_KEY_PAIR_GEN`, `CKM_ML_DSA`. The parameter set comes from
   `CKA_PARAMETER_SET`. The context comes from `CK_SIGN_ADDITIONAL_CONTEXT`, and
-  `CKH_DETERMINISTIC_REQUIRED` is refused. `C_SignUpdate` collects the message and
-  `C_SignFinal` sends it, in parts if it is long.
+  `CKH_DETERMINISTIC_REQUIRED` is refused. `C_SignUpdate` collects the message in
+  memory, up to `BAOHSM_MAX_MESSAGE` bytes (default 16 MiB) and `CKR_DATA_LEN_RANGE`
+  past that, and `C_SignFinal` sends it, in parts if it is long.
 
 Objects: an AES key is one secret key object; a key pair is a private and a public key
 object, and destroying the private key destroys the pair. Every key is a token object
