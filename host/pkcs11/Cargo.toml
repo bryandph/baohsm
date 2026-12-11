@@ -16,6 +16,7 @@ baohsm-proto = { workspace = true, features = ["std"] }
 baohsm-link.workspace = true
 cryptoki-sys.workspace = true
 sha2.workspace = true
+shake.workspace = true
 
 [dev-dependencies]
 baohsm-core = { workspace = true, features = ["emulation"] }

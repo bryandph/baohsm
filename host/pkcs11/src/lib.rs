@@ -25,7 +25,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use baohsm_proto::message::{
     ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HelloInfo, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
     MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_ML_DSA_CONTEXT_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN,
-    MAX_RANDOM, MIN_PIN_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
+    MAX_RANDOM, MIN_PIN_LEN, ML_DSA_MU_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
 };
 use cryptoki_sys::*;
 
@@ -54,20 +54,6 @@ struct Sign {
     scheme: Scheme,
     /// What `C_SignUpdate` has taken in so far.
     parts: Parts,
-    /// Most bytes of message an ML-DSA signature will hold for.
-    max_message: usize,
-}
-
-/// Default for [`max_message`]: 16 MiB.
-const DEFAULT_MAX_MESSAGE: usize = 16 << 20;
-
-/// Longest ML-DSA message, in bytes, the module will keep until
-/// `C_SignFinal`. `$BAOHSM_MAX_MESSAGE` sets it.
-fn max_message() -> usize {
-    std::env::var("BAOHSM_MAX_MESSAGE")
-        .ok()
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(DEFAULT_MAX_MESSAGE)
 }
 
 /// The data of a signature made in several calls.
@@ -76,11 +62,47 @@ enum Parts {
     None,
     /// ECDSA with a hash: the hash of the parts so far.
     Hash(Hasher),
-    /// ML-DSA: the parts themselves. The device takes a long message in
-    /// pieces, but only one such message at a time and for whoever sends
-    /// next, so two sessions feeding it in turn would mix their messages.
-    /// Keeping the message here until the last call avoids that.
+    /// Plain ECDSA: the digest the application made.
     Message(Vec<u8>),
+    /// ML-DSA: the running hash that becomes mu.
+    Mu(MlDsaMu),
+}
+
+/// The value ML-DSA signs, mu in FIPS 204, worked out here as the message
+/// arrives. The device signs mu without seeing the message, so each session
+/// keeps only this hash however long its message is, and sessions can sign
+/// at the same time.
+struct MlDsaMu(shake::Shake256);
+
+impl MlDsaMu {
+    /// Starts the hash for the key with this encoded public key. `context`
+    /// is at most 255 bytes.
+    fn new(public: &[u8], context: &[u8]) -> Self {
+        use shake::{ExtendableOutput, Update, XofReader};
+        // A hash of the public key, a zero byte (the pure, not pre-hashed,
+        // form), the context's length and the context; the message follows.
+        let mut key_hash = [0u8; 64];
+        let mut hasher = shake::Shake256::default();
+        hasher.update(public);
+        hasher.finalize_xof().read(&mut key_hash);
+
+        let mut hasher = shake::Shake256::default();
+        hasher.update(&key_hash);
+        hasher.update(&[0, context.len() as u8]);
+        hasher.update(context);
+        Self(hasher)
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        shake::Update::update(&mut self.0, data);
+    }
+
+    fn finish(self) -> Vec<u8> {
+        use shake::{ExtendableOutput, XofReader};
+        let mut mu = vec![0u8; ML_DSA_MU_LEN];
+        self.0.finalize_xof().read(&mut mu);
+        mu
+    }
 }
 
 enum Hasher {
@@ -131,18 +153,9 @@ impl Sign {
                 hasher.update(data);
                 self.parts = Parts::Hash(hasher);
             }
-            (Scheme::MlDsa(_), Parts::Message(message)) => {
-                if message.len().saturating_add(data.len()) > self.max_message {
-                    return Err(CKR_DATA_LEN_RANGE);
-                }
-                message.extend_from_slice(data);
-            }
-            (Scheme::MlDsa(_), _) => {
-                if data.len() > self.max_message {
-                    return Err(CKR_DATA_LEN_RANGE);
-                }
-                self.parts = Parts::Message(data.to_vec());
-            }
+            (Scheme::MlDsa, Parts::Mu(mu)) => mu.update(data),
+            // The hash is started when the operation is.
+            (Scheme::MlDsa, _) => return Err(CKR_GENERAL_ERROR),
         }
         Ok(())
     }
@@ -151,8 +164,9 @@ impl Sign {
 enum Scheme {
     /// ECDSA, with the hash the mechanism applies to the data first, if any.
     Ecdsa(Option<Hash>),
-    /// ML-DSA in its pure form, with the context string.
-    MlDsa(Vec<u8>),
+    /// ML-DSA in its pure form. The context string goes into the hash at
+    /// the start.
+    MlDsa,
 }
 
 #[derive(Clone, Copy)]
@@ -1686,10 +1700,10 @@ pub unsafe extern "C" fn C_SignInit(
         }
         // SAFETY: the caller passes a valid mechanism.
         let mechanism = unsafe { &*mechanism };
-        let scheme = match (mechanism.mechanism, ecdsa_hash(mechanism.mechanism)) {
-            (_, Some(hash)) => Scheme::Ecdsa(hash),
+        let (scheme, context) = match (mechanism.mechanism, ecdsa_hash(mechanism.mechanism)) {
+            (_, Some(hash)) => (Scheme::Ecdsa(hash), None),
             // SAFETY: forwarded from the caller.
-            (CKM_ML_DSA, None) => Scheme::MlDsa(unsafe { ml_dsa_context(mechanism)? }),
+            (CKM_ML_DSA, None) => (Scheme::MlDsa, Some(unsafe { ml_dsa_context(mechanism)? })),
             _ => return Err(CKR_MECHANISM_INVALID),
         };
         if module.login != Some(Role::User) {
@@ -1707,14 +1721,18 @@ pub unsafe extern "C" fn C_SignInit(
             (Scheme::Ecdsa(_), KeyKind::EcP256) => 64,
             (Scheme::Ecdsa(_), KeyKind::EcP384) => 96,
             (Scheme::Ecdsa(_), KeyKind::EcP521) => 132,
-            (Scheme::MlDsa(_), KeyKind::MlDsa44) => 2420,
-            (Scheme::MlDsa(_), KeyKind::MlDsa65) => 3309,
-            (Scheme::MlDsa(_), KeyKind::MlDsa87) => 4627,
+            (Scheme::MlDsa, KeyKind::MlDsa44) => 2420,
+            (Scheme::MlDsa, KeyKind::MlDsa65) => 3309,
+            (Scheme::MlDsa, KeyKind::MlDsa87) => 4627,
             _ => return Err(CKR_KEY_TYPE_INCONSISTENT),
         };
         if !object.info.usage.sign {
             return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
         }
+        let parts = match context {
+            Some(context) => Parts::Mu(MlDsaMu::new(&object.info.public, &context)),
+            None => Parts::None,
+        };
         // The device call can end every session if the link fails, so the
         // session is looked up again.
         module
@@ -1725,8 +1743,7 @@ pub unsafe extern "C" fn C_SignInit(
             key: object.info.handle,
             signature_len,
             scheme,
-            parts: Parts::None,
-            max_message: max_message(),
+            parts,
         });
         Ok(())
     })
@@ -1788,35 +1805,11 @@ impl Module {
                 digest: Hasher::new(hash).finish(),
             },
             (Scheme::Ecdsa(None), _) => return Err(CKR_DATA_LEN_RANGE),
-            (Scheme::MlDsa(context), parts) => {
-                let message = match parts {
-                    Parts::Message(message) => message,
-                    _ => Vec::new(),
-                };
-                // ML-DSA signs the message itself, so all of it goes to the
-                // device. One that fits goes in a single request.
-                if message.len() <= MAX_CRYPT_LEN {
-                    Request::MlDsaSign {
-                        handle: key,
-                        context,
-                        message,
-                    }
-                } else {
-                    // A longer one is sent in parts, which the device hashes
-                    // as they arrive. The module lock is held throughout, so
-                    // no other session's request can come between the parts.
-                    self.expect_ok(&Request::MlDsaSignInit {
-                        handle: key,
-                        context,
-                    })?;
-                    for part in message.chunks(MAX_CRYPT_LEN) {
-                        self.expect_ok(&Request::MlDsaSignUpdate {
-                            data: part.to_vec(),
-                        })?;
-                    }
-                    Request::MlDsaSignFinal
-                }
-            }
+            (Scheme::MlDsa, Parts::Mu(mu)) => Request::MlDsaSignMu {
+                handle: key,
+                mu: mu.finish(),
+            },
+            (Scheme::MlDsa, _) => return Err(CKR_GENERAL_ERROR),
         };
         match self.call(&request) {
             Ok(Response::Data(result)) if result.len() == signature_len => Ok(result),
@@ -1949,22 +1942,6 @@ pub unsafe extern "C" fn C_SignFinal(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_ml_dsa_message_stops_at_the_limit() {
-        let mut sign = Sign {
-            key: 1,
-            signature_len: 0,
-            scheme: Scheme::MlDsa(Vec::new()),
-            parts: Parts::None,
-            max_message: 10,
-        };
-        assert_eq!(sign.absorb(&[0; 11]), Err(CKR_DATA_LEN_RANGE));
-        assert_eq!(sign.absorb(&[0; 6]), Ok(()));
-        assert_eq!(sign.absorb(&[0; 4]), Ok(()));
-        assert_eq!(sign.absorb(&[0; 1]), Err(CKR_DATA_LEN_RANGE));
-        assert!(matches!(&sign.parts, Parts::Message(message) if message.len() == 10));
-    }
 
     #[test]
     fn pads_and_truncates() {

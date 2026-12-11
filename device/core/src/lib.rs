@@ -28,8 +28,8 @@ use alloc::vec::Vec;
 use baohsm_proto::frame;
 use baohsm_proto::message::{
     self, BACKUP_CHUNK_LEN, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_BACKUP_LEN,
-    MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ObjectInfo,
-    Request, Response, Role, StatusInfo, Usage, Version,
+    MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ML_DSA_MU_LEN,
+    ObjectInfo, Request, Response, Role, StatusInfo, Usage, Version,
 };
 use zeroize::Zeroizing;
 
@@ -226,6 +226,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             Request::BackupRead { offset } => self.backup_read(offset),
             Request::RestoreWrite { offset, data } => self.restore_write(offset, data),
             Request::RestoreFinish { passphrase } => self.restore_finish(&passphrase),
+            Request::MlDsaSignMu { handle, mu } => self.ml_dsa_sign_mu(handle, &mu),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -586,6 +587,22 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             .fill_random(&mut randomness[..])
             .map_err(|_| ErrorCode::Device)?;
         crypto::ml_dsa_sign(kind, &seed, &signing.message.finish(), &randomness).map(Response::Data)
+    }
+
+    /// Signs a mu the host computed. The device cannot tell which message
+    /// it stands for, but the host could as well have sent the message.
+    fn ml_dsa_sign_mu(&mut self, handle: u32, mu: &[u8]) -> Result<Response, ErrorCode> {
+        let (kind, seed) = self.key(
+            handle,
+            |kind| kind.family() == KeyFamily::MlDsa,
+            |usage| usage.sign,
+        )?;
+        let mu: &[u8; ML_DSA_MU_LEN] = mu.try_into().map_err(|_| ErrorCode::InvalidArgument)?;
+        let mut randomness = Zeroizing::new([0u8; 32]);
+        self.platform
+            .fill_random(&mut randomness[..])
+            .map_err(|_| ErrorCode::Device)?;
+        crypto::ml_dsa_sign(kind, &seed, mu, &randomness).map(Response::Data)
     }
 
     /// Fetches a key for one operation, if the user is logged in, the key is
@@ -1771,6 +1788,46 @@ mod tests {
         assert_eq!(hsm.handle(Request::Logout), Response::Ok);
         assert_eq!(
             sign(&mut hsm, key.handle, b"m"),
+            error(ErrorCode::NotLoggedIn)
+        );
+    }
+
+    #[test]
+    fn ml_dsa_signs_a_mu_the_host_computed() {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa87, Signature, VerifyingKey};
+        let mut hsm = unlocked();
+        let key = object(generate(&mut hsm, KeyKind::MlDsa87, "pq"));
+        let ec = object(generate(&mut hsm, KeyKind::EcP384, "ec"));
+        let mut message = crypto::MlDsaMessage::new(&key.public, b"ctx").unwrap();
+        message.update(b"a long ");
+        message.update(b"message");
+        let mu = message.finish().to_vec();
+        let request = |handle, mu: &[u8]| Request::MlDsaSignMu {
+            handle,
+            mu: mu.to_vec(),
+        };
+
+        let Response::Data(signature) = hsm.handle(request(key.handle, &mu)) else {
+            panic!("expected a signature");
+        };
+        let public = EncodedVerifyingKey::<MlDsa87>::try_from(key.public.as_slice()).unwrap();
+        let verifying = VerifyingKey::<MlDsa87>::decode(&public);
+        let encoded = EncodedSignature::<MlDsa87>::try_from(signature.as_slice()).unwrap();
+        let signature = Signature::<MlDsa87>::decode(&encoded).unwrap();
+        assert!(verifying.verify_with_context(b"a long message", b"ctx", &signature));
+        assert!(!verifying.verify_with_context(b"a long message", b"", &signature));
+
+        assert_eq!(
+            hsm.handle(request(key.handle, &mu[..63])),
+            error(ErrorCode::InvalidArgument)
+        );
+        assert_eq!(
+            hsm.handle(request(ec.handle, &mu)),
+            error(ErrorCode::KeyTypeMismatch)
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            hsm.handle(request(key.handle, &mu)),
             error(ErrorCode::NotLoggedIn)
         );
     }

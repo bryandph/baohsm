@@ -78,6 +78,7 @@ the end.
 | 21 | `BackupRead` | `offset: u32` | officer |
 | 22 | `RestoreWrite` | `offset: u32`, `data: bytes` | officer |
 | 23 | `RestoreFinish` | `passphrase: bytes` | officer |
+| 24 | `MlDsaSignMu` | `handle: u32`, `mu: bytes` | user |
 
 `Reset` ends any login and any operation in progress, as closing the link would.
 
@@ -240,6 +241,19 @@ the first, and the operation ends with the login. The context string is up to 25
 bytes. Every signature mixes in 32 fresh random bytes; deterministic signing is not
 offered.
 
+`MlDsaSignMu` signs a value the host has already computed: mu, the 64-byte hash FIPS
+204 makes of the public key, the context and the message,
+
+```
+tr = SHAKE256(public key, 64 bytes)
+mu = SHAKE256(tr || 0x00 || len(context) || context || message, 64 bytes)
+```
+
+The signature is the one the device would make over the message, and verifies the
+same way. The device never sees the message, so it holds nothing between requests
+and any number of signatures can be under way at once. FIPS 204 allows mu to be
+computed outside the module that holds the key.
+
 No request returns a secret, except inside a backup sealed under the officer's
 passphrase (see BACKUP).
 
@@ -340,9 +354,9 @@ Mechanisms:
   arrive in parts; `CKM_ECDSA` takes its digest in one piece.
 - `CKM_ML_DSA_KEY_PAIR_GEN`, `CKM_ML_DSA`. The parameter set comes from
   `CKA_PARAMETER_SET`. The context comes from `CK_SIGN_ADDITIONAL_CONTEXT`, and
-  `CKH_DETERMINISTIC_REQUIRED` is refused. `C_SignUpdate` collects the message in
-  memory, up to `BAOHSM_MAX_MESSAGE` bytes (default 16 MiB) and `CKR_DATA_LEN_RANGE`
-  past that, and `C_SignFinal` sends it, in parts if it is long.
+  `CKH_DETERMINISTIC_REQUIRED` is refused. The module computes mu as the message
+  arrives and `C_SignFinal` sends it with `MlDsaSignMu`, so a session keeps only a
+  running hash, however long the message.
 
 Objects: an AES key is one secret key object; a key pair is a private and a public key
 object, and destroying the private key destroys the pair. Every key is a token object
@@ -364,6 +378,9 @@ a refusal was about.
 - The PIN key is one HKDF step with no work factor. A short PIN falls quickly to
   anyone who has the device secret.
 - The device does not detect AES-GCM nonce reuse.
+- With `MlDsaSignMu`, as with ECDSA, the device signs a hash it cannot check against a
+  message. A host that can ask for signatures can ask for one over any message, so
+  this gives the host nothing new, but the device cannot log or filter what it signs.
 - Each login attempt raises a one-way counter and each successful one writes the
   token state, which spends the chip's write endurance. See PIN ATTEMPTS for the
   counters' lifetime.

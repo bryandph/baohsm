@@ -47,9 +47,6 @@ Still to come: the lockdown and countersigning boot path on A1 silicon.
 
 - `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`.
 - `BAOHSM_SOCKET`: emulator socket, used when `BAOHSM_DEVICE` is unset.
-- `BAOHSM_MAX_MESSAGE`: longest ML-DSA message, in bytes, the module holds for a
-  multi-part signature. Default 16 MiB; past it `C_SignUpdate` returns
-  `CKR_DATA_LEN_RANGE`.
 
 ## FILES
 

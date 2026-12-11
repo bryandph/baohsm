@@ -27,6 +27,8 @@ pub const GCM_NONCE_LEN: usize = 12;
 pub const GCM_TAG_LEN: usize = 16;
 /// Longest ML-DSA context string, in bytes. FIPS 204 fixes this.
 pub const MAX_ML_DSA_CONTEXT_LEN: usize = 255;
+/// Length of the value ML-DSA signs, mu in FIPS 204, in bytes.
+pub const ML_DSA_MU_LEN: usize = 64;
 /// Shortest backup passphrase the device accepts, in bytes.
 pub const MIN_PASSPHRASE_LEN: usize = 16;
 /// Longest backup passphrase the device accepts, in bytes.
@@ -171,6 +173,13 @@ pub enum Request {
     /// must have had no key made since it was initialised.
     RestoreFinish {
         passphrase: Vec<u8>,
+    },
+    /// Sign with ML-DSA, given mu: the hash FIPS 204 makes of the public
+    /// key, the context and the message, which the host computed. The
+    /// signature is the one `MlDsaSign` would make over that message.
+    MlDsaSignMu {
+        handle: u32,
+        mu: Vec<u8>,
     },
 }
 
@@ -439,6 +448,10 @@ mod tests {
             },
             Request::RestoreFinish {
                 passphrase: vec![b'p'; MIN_PASSPHRASE_LEN],
+            },
+            Request::MlDsaSignMu {
+                handle: 7,
+                mu: vec![4; ML_DSA_MU_LEN],
             },
         ];
         for request in requests {

@@ -1009,6 +1009,42 @@ fn drives_the_emulated_token() {
         let signature = Signature::<MlDsa65>::decode(&encoded).unwrap();
         assert!(pq_verifying.verify_with_context(&message, b"", &signature));
 
+        // Two sessions can sign long messages at once: each keeps its own
+        // hash, and the device sees only the result.
+        let third = api.open(RO).unwrap();
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_ML_DSA,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        let other: Vec<u8> = (0..30_000).map(|i| (i % 241) as u8).collect();
+        for session in [second, third] {
+            assert_eq!(
+                unsafe { list.C_SignInit.unwrap()(session, &mut mechanism, pq_private) },
+                CKR_OK
+            );
+        }
+        for (mine, theirs) in message.chunks(7_000).zip(other.chunks(7_000)) {
+            for (session, part) in [(second, mine), (third, theirs)] {
+                let (data, len) = (part.as_ptr().cast_mut(), part.len() as CK_ULONG);
+                assert_eq!(
+                    unsafe { list.C_SignUpdate.unwrap()(session, data, len) },
+                    CKR_OK
+                );
+            }
+        }
+        for (session, signed) in [(third, &other), (second, &message)] {
+            let mut signature = vec![0u8; 3309];
+            let mut len = signature.len() as CK_ULONG;
+            let rv =
+                unsafe { list.C_SignFinal.unwrap()(session, signature.as_mut_ptr(), &mut len) };
+            assert_eq!(rv, CKR_OK);
+            let encoded = EncodedSignature::<MlDsa65>::try_from(signature.as_slice()).unwrap();
+            let signature = Signature::<MlDsa65>::decode(&encoded).unwrap();
+            assert!(pq_verifying.verify_with_context(signed, b"", &signature));
+        }
+        assert_eq!(api.close(third), CKR_OK);
+
         // Plain ECDSA takes a digest, in one piece. The refusal ends the
         // operation.
         assert_eq!(
