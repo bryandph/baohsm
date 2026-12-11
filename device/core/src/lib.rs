@@ -18,6 +18,7 @@ mod platform;
 pub mod serve;
 mod store;
 mod token;
+mod tries;
 
 use alloc::string::String;
 use alloc::vec;
@@ -39,6 +40,7 @@ pub use token::{SO_MAX_TRIES, USER_MAX_TRIES};
 
 use objects::ObjectStore;
 use token::{KEY_LEN, PinRecord, SALT_LEN, TokenKey, TokenState, check_pin_length, max_tries};
+use tries::Tally;
 
 const fn parse_u8(text: &str) -> u8 {
     let bytes = text.as_bytes();
@@ -240,15 +242,27 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         Ok(())
     }
 
-    fn status(&self) -> Result<StatusInfo, ErrorCode> {
+    /// Attempts left before the role's PIN locks. Zero when locked or unset.
+    fn tries_left(&mut self, role: Role) -> Result<u8, ErrorCode> {
+        let Some(tally) = self.state()?.pin(role).map(|pin| pin.tally) else {
+            return Ok(0);
+        };
+        let used = tries::used(&mut self.keystore, role, tally)?;
+        let left = u32::from(max_tries(role)).saturating_sub(used);
+        Ok(left as u8)
+    }
+
+    fn status(&mut self) -> Result<StatusInfo, ErrorCode> {
+        let user_tries_left = self.tries_left(Role::User)?;
+        let so_tries_left = self.tries_left(Role::SecurityOfficer)?;
         let state = self.state()?;
         Ok(StatusInfo {
             initialized: state.so.is_some(),
             label: state.label.clone(),
             user_pin_set: state.user.is_some(),
             login: self.login,
-            user_tries_left: state.tries_left(Role::User),
-            so_tries_left: state.tries_left(Role::SecurityOfficer),
+            user_tries_left,
+            so_tries_left,
             // The keys cannot be counted, or even told from damaged
             // storage, without the user's PIN.
             objects: if self.login == Some(Role::User) {
@@ -273,31 +287,36 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     /// Checks a PIN, counting the attempt, and returns the token key it
     /// opens.
     ///
-    /// The failure count is raised and written to storage before the PIN is
-    /// tried, and lowered again only after it works. Cutting power at any
-    /// point cannot buy a free guess.
+    /// The attempt is counted on a one-way counter before the PIN is tried,
+    /// and forgiven in storage only after it works. Neither cutting power
+    /// nor putting back an older copy of storage buys a free guess.
     fn verify_pin(&mut self, role: Role, pin: &[u8]) -> Result<TokenKey, ErrorCode> {
         let unset = match role {
             Role::User => ErrorCode::UserPinNotSet,
             Role::SecurityOfficer => ErrorCode::TokenNotInitialized,
         };
-        let record = self.state_mut()?.pin_mut(role).ok_or(unset)?;
-        if record.failures >= max_tries(role) {
+        let tally = self.state()?.pin(role).ok_or(unset)?.tally;
+        tries::settle(&mut self.keystore, role, tally)?;
+        if tries::used(&mut self.keystore, role, tally)? >= u32::from(max_tries(role)) {
             return Err(ErrorCode::PinLocked);
         }
         // A PIN of a length that could never have been set is not a guess.
         check_pin_length(pin)?;
-        record.failures += 1;
-        self.persist()?;
+        let value = tries::count(&mut self.keystore, role, tally)?;
 
-        let state = self.state_mut()?;
-        let device_secret = Zeroizing::new(state.device_secret);
-        let record = state.pin_mut(role).ok_or(ErrorCode::Device)?;
-        let token_key = record
-            .open(&device_secret, role, pin)
+        let state = self.state()?;
+        let token_key = state
+            .pin(role)
+            .ok_or(ErrorCode::Device)?
+            .open(&state.device_secret, role, pin)
             .ok_or(ErrorCode::PinIncorrect)?;
-        record.failures = 0;
+        let forgiven = tries::forgive(&mut self.keystore, role, tally, value)?;
+        self.state_mut()?
+            .pin_mut(role)
+            .ok_or(ErrorCode::Device)?
+            .tally = forgiven;
         self.persist()?;
+        tries::settle(&mut self.keystore, role, forgiven)?;
         Ok(token_key)
     }
 
@@ -309,20 +328,29 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         Ok(key)
     }
 
-    /// A record that gives `pin` access to `token_key`.
+    /// A record that gives `pin` access to `token_key`. Once it is stored,
+    /// [`Self::settle`] has to be called with the tally it returns, to lock
+    /// every older record of the role.
     fn new_pin(
         &mut self,
         device_secret: &[u8; KEY_LEN],
         role: Role,
         pin: &[u8],
         token_key: &TokenKey,
-    ) -> Result<PinRecord, ErrorCode> {
+    ) -> Result<(PinRecord, Tally), ErrorCode> {
         check_pin_length(pin)?;
         let mut salt = [0u8; SALT_LEN];
         self.platform
             .fill_random(&mut salt)
             .map_err(|_| ErrorCode::Device)?;
-        PinRecord::new(device_secret, role, pin, salt, token_key)
+        let tally = tries::fresh(&mut self.keystore, role)?;
+        let record = PinRecord::new(device_secret, role, pin, salt, token_key, tally)?;
+        Ok((record, tally))
+    }
+
+    /// Raises a role's counter to the baseline of its new record.
+    fn settle(&mut self, role: Role, tally: Tally) -> Result<(), ErrorCode> {
+        tries::settle(&mut self.keystore, role, tally)
     }
 
     fn init_token(&mut self, so_pin: &[u8], label: String) -> Result<Response, ErrorCode> {
@@ -351,7 +379,8 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         // is of no use with the PINs of the new token.
         let device_secret = self.random_key()?;
         let token_key = self.random_key()?;
-        let so = self.new_pin(&device_secret, Role::SecurityOfficer, so_pin, &token_key)?;
+        let (so, tally) =
+            self.new_pin(&device_secret, Role::SecurityOfficer, so_pin, &token_key)?;
         self.state = Ok(TokenState {
             label,
             so: Some(so),
@@ -360,6 +389,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             device_secret: *device_secret,
         });
         self.persist()?;
+        self.settle(Role::SecurityOfficer, tally)?;
+        // The old user PIN is gone from storage. Retire its counter too, so
+        // that putting the old storage back does not bring it back.
+        tries::retire(&mut self.keystore, Role::User)?;
         Ok(Response::Ok)
     }
 
@@ -372,9 +405,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         }
         let token_key = self.token_key.clone().ok_or(ErrorCode::NotLoggedIn)?;
         let device_secret = Zeroizing::new(self.state()?.device_secret);
-        let record = self.new_pin(&device_secret, Role::User, pin, &token_key)?;
+        let (record, tally) = self.new_pin(&device_secret, Role::User, pin, &token_key)?;
         self.state_mut()?.user = Some(record);
         self.persist()?;
+        self.settle(Role::User, tally)?;
         Ok(Response::Ok)
     }
 
@@ -383,9 +417,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         check_pin_length(new)?;
         let token_key = self.verify_pin(role, old)?;
         let device_secret = Zeroizing::new(self.state()?.device_secret);
-        let record = self.new_pin(&device_secret, role, new, &token_key)?;
+        let (record, tally) = self.new_pin(&device_secret, role, new, &token_key)?;
         *self.state_mut()?.pin_mut(role).ok_or(ErrorCode::Device)? = record;
         self.persist()?;
+        self.settle(role, tally)?;
         Ok(Response::Ok)
     }
 
@@ -886,10 +921,10 @@ mod tests {
     }
 
     #[test]
-    fn the_failed_attempt_is_stored_before_the_answer() {
-        // If storage cannot be written the PIN is not checked at all.
-        struct ReadOnly(MemoryKeyStore);
-        impl KeyStore for ReadOnly {
+    fn the_attempt_is_counted_before_the_answer() {
+        // If the counter cannot be raised the PIN is not checked at all.
+        struct Stuck(MemoryKeyStore);
+        impl KeyStore for Stuck {
             fn wrap(&mut self, d: &str, p: &[u8]) -> Result<Vec<u8>, PlatformError> {
                 self.0.wrap(d, p)
             }
@@ -899,8 +934,8 @@ mod tests {
             fn read_slot(&mut self, i: usize) -> Result<[u8; 32], PlatformError> {
                 self.0.read_slot(i)
             }
-            fn write_slot(&mut self, _: usize, _: &[u8; 32]) -> Result<(), PlatformError> {
-                Err(PlatformError)
+            fn write_slot(&mut self, i: usize, d: &[u8; 32]) -> Result<(), PlatformError> {
+                self.0.write_slot(i, d)
             }
             fn slot_count(&self) -> usize {
                 self.0.slot_count()
@@ -908,12 +943,12 @@ mod tests {
             fn counter(&mut self, i: usize) -> Result<u32, PlatformError> {
                 self.0.counter(i)
             }
-            fn increment_counter(&mut self, i: usize) -> Result<(), PlatformError> {
-                self.0.increment_counter(i)
+            fn increment_counter(&mut self, _: usize) -> Result<(), PlatformError> {
+                Err(PlatformError)
             }
         }
         let ready = ready();
-        let mut hsm = Hsm::new(platform(), ReadOnly(ready.keystore));
+        let mut hsm = Hsm::new(platform(), Stuck(ready.keystore));
         let reply = hsm.handle(Request::Login {
             role: Role::User,
             pin: USER_PIN.to_vec(),
@@ -921,6 +956,106 @@ mod tests {
         assert_eq!(reply, error(ErrorCode::Device));
         assert!(
             matches!(hsm.handle(Request::Status), Response::Status(info) if info.login.is_none())
+        );
+    }
+
+    /// The token's storage, to be put back later.
+    fn snapshot(hsm: &mut TestHsm) -> Vec<[u8; 32]> {
+        (0..SLOTS_USED)
+            .map(|slot| hsm.keystore.read_slot(slot).unwrap())
+            .collect()
+    }
+
+    /// Puts storage back as it was, as someone with the chip could. The
+    /// counters stay where they are.
+    fn roll_back(hsm: TestHsm, slots: &[[u8; 32]]) -> TestHsm {
+        let mut keystore = hsm.keystore;
+        for (slot, data) in slots.iter().enumerate() {
+            keystore.write_slot(slot, data).unwrap();
+        }
+        Hsm::new(platform(), keystore)
+    }
+
+    #[test]
+    fn rolling_storage_back_gives_no_more_guesses() {
+        let mut hsm = ready();
+        let before = snapshot(&mut hsm);
+        for _ in 0..USER_MAX_TRIES {
+            assert_eq!(
+                login(&mut hsm, Role::User, b"wrong-pin"),
+                error(ErrorCode::PinIncorrect)
+            );
+        }
+        let mut hsm = roll_back(hsm, &before);
+        assert_eq!(status(&mut hsm).user_tries_left, 0);
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinLocked)
+        );
+    }
+
+    #[test]
+    fn a_replaced_pin_cannot_be_rolled_back_in() {
+        let mut hsm = ready();
+        let before = snapshot(&mut hsm);
+        let change = Request::SetPin {
+            old: USER_PIN.to_vec(),
+            new: b"abcdef".to_vec(),
+        };
+        assert_eq!(hsm.handle(change), Response::Ok);
+        let mut hsm = roll_back(hsm, &before);
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinLocked)
+        );
+    }
+
+    #[test]
+    fn a_worn_counter_is_left_behind() {
+        let mut hsm = ready();
+        let counter = tries::bank(Role::User).start;
+        while hsm.keystore.counter(counter).unwrap() < tries::ROTATE_AT {
+            hsm.keystore.increment_counter(counter).unwrap();
+        }
+        // The raised counter shows as wrong attempts until the PIN works.
+        assert_eq!(status(&mut hsm).user_tries_left, 0);
+        let before = snapshot(&mut hsm);
+        // Locked, so put the old baseline in reach: log in as the officer
+        // and set the user PIN again.
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: USER_PIN.to_vec()
+            }),
+            Response::Ok
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.keystore.counter(counter + 1).unwrap(),
+            u32::from(USER_MAX_TRIES) + 1
+        );
+        assert_eq!(status(&mut hsm).user_tries_left, USER_MAX_TRIES);
+
+        let mut hsm = roll_back(hsm, &before);
+        assert_eq!(status(&mut hsm).user_tries_left, 0);
+    }
+
+    #[test]
+    fn a_wiped_token_cannot_be_rolled_back_in() {
+        let mut hsm = ready();
+        let before = snapshot(&mut hsm);
+        let init = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: "again".into(),
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        let mut hsm = roll_back(hsm, &before);
+        let info = status(&mut hsm);
+        assert_eq!((info.user_tries_left, info.so_tries_left), (0, 0));
+        assert_eq!(
+            login(&mut hsm, Role::User, USER_PIN),
+            error(ErrorCode::PinLocked)
         );
     }
 

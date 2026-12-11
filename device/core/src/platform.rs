@@ -137,7 +137,11 @@ impl KeyStore for MemoryKeyStore {
 
     fn increment_counter(&mut self, index: usize) -> Result<(), PlatformError> {
         let counter = self.counters.get_mut(index).ok_or(PlatformError)?;
-        *counter = counter.checked_add(1).ok_or(PlatformError)?;
+        // The chip's counters wear out here.
+        if *counter >= 10_000 {
+            return Err(PlatformError);
+        }
+        *counter += 1;
         Ok(())
     }
 }

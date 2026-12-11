@@ -148,8 +148,27 @@ refused every key operation. One login exists per link; it lasts until `Logout`,
 - `SetPin` changes the PIN of the role logged in, or the user PIN if nobody is.
 - The user PIN locks after 5 wrong attempts in a row and the officer PIN after 10.
   Nothing clears a locked officer PIN: re-initialising needs it too.
-- A failed attempt is counted in storage before the PIN is tried, so cutting power
-  does not buy a free guess.
+- Attempts are counted on the chip's one-way counters (see PIN ATTEMPTS), so neither
+  cutting power nor putting back an older copy of storage buys a free guess.
+
+## PIN ATTEMPTS
+
+- Each role has a bank of 16 one-way counters: application counters 0 to 15 for the
+  user, 16 to 31 for the officer. A PIN record names one counter and a baseline,
+  the counter's value when the PIN was set or last worked. Attempts used are the
+  counter less the baseline.
+- An attempt raises the counter before the PIN is tried. A PIN that works sets the
+  baseline to the counter and writes the token state once.
+- Setting a PIN sets its baseline 5 (user) or 10 (officer) past the counter, writes
+  the token state, then raises the counter to meet it. Every older record of the role,
+  including those holding the PINs replaced, then reads as locked. If power fails
+  before the counter is raised, the next attempt raises it first.
+- A counter wears out at 10,000. When a PIN works and its counter is at 9,000 or more,
+  the role moves to the next counter in its bank, set up as for a new PIN. A record
+  whose counter's successor has moved reads as locked, so the move retires the old
+  counter. The bank lasts about 144,000 attempts per role.
+- Counter values are not secret and are readable by other firmware on the chip, which
+  can also raise them. That can lock a PIN, never unlock one.
 
 ## KEY HIERARCHY
 
@@ -167,7 +186,8 @@ refused every key operation. One login exists per link; it lasts until `Logout`,
   replace a lost user PIN without losing keys. The two roles are separated by
   firmware policy, not by cryptography.
 - Changing a PIN re-encrypts one record. Initialising the token draws a new token key
-  and device secret, so old storage is useless afterwards.
+  and device secret and raises both roles' counters, so old storage is useless
+  afterwards.
 - On a Dabao the root key is the Xous keystore's master key. On a chip in OEM mode the
   patched keystore mixes the chip's collateral keys into it, and boot0 erases those
   keys when a boot1 not signed by the third party is loaded. On a chip in developer
@@ -179,7 +199,7 @@ The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
 
 - Slots 0 to 31 hold the token state as two copies of 16 slots. Each copy is a 2-byte
   length followed by the wrapped `sequence (u32, LE) | state`, in the domain
-  `baohsm.token-state.v2`. A save overwrites the older copy, so a write cut short
+  `baohsm.token-state.v3`. A save overwrites the older copy, so a write cut short
   leaves the previous state readable. If the slots hold data but neither copy can be
   read, the token reports `StorageCorrupt`; it never falls back to looking fresh.
 - Each key takes the next free run of 8 slots: a 2-byte length, a 12-byte random
@@ -281,8 +301,13 @@ a refusal was about.
 - The PIN key is one HKDF step with no work factor. A short PIN falls quickly to
   anyone who has the device secret.
 - The device does not detect AES-GCM nonce reuse.
-- Each login attempt writes the token state twice, which spends the chip's write
-  endurance.
+- Each login attempt raises a one-way counter and each successful one writes the
+  token state, which spends the chip's write endurance. See PIN ATTEMPTS for the
+  counters' lifetime.
+- Putting back an older copy of storage never gives back attempts, but it can bring
+  back destroyed keys for anyone who knows the PIN. If power fails between storing a
+  new PIN and raising its counter, the record it replaced keeps its remaining
+  attempts until the new PIN is next tried.
 - Damaged key records are reused silently, and buffers that held a PIN are not zeroed.
 - The cryptography is RustCrypto (`aes-gcm`, `p256`, `p384`, `p521`, `ml-dsa`). None of
   it has been audited for this use, and its timing and power behaviour on the chip

@@ -1,4 +1,4 @@
-//! Token state: label, PINs and their failure counts.
+//! Token state: label and PINs.
 //!
 //! Every key on the token is encrypted under one random token key. That key
 //! is never stored in the clear. Each PIN record holds a copy of it,
@@ -20,6 +20,8 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
+
+use crate::tries::Tally;
 
 /// Wrong user PIN attempts allowed before the PIN locks.
 pub const USER_MAX_TRIES: u8 = 5;
@@ -47,8 +49,8 @@ pub struct PinRecord {
     salt: [u8; SALT_LEN],
     /// The token key and its authentication tag.
     sealed: Vec<u8>,
-    /// Wrong attempts since the last correct one.
-    pub failures: u8,
+    /// Where attempts at this PIN are counted.
+    pub tally: Tally,
 }
 
 /// The cipher for one PIN record. Every record has a fresh salt, so each
@@ -74,6 +76,7 @@ impl PinRecord {
         pin: &[u8],
         salt: [u8; SALT_LEN],
         token_key: &TokenKey,
+        tally: Tally,
     ) -> Result<Self, ErrorCode> {
         let role_tag = [role_byte(role)];
         let sealed = pin_cipher(device_secret, role, &salt, pin)?
@@ -88,7 +91,7 @@ impl PinRecord {
         Ok(Self {
             salt,
             sealed,
-            failures: 0,
+            tally,
         })
     }
 
@@ -144,12 +147,6 @@ impl TokenState {
         }
     }
 
-    /// Attempts left before the role's PIN locks. Zero when locked or unset.
-    pub fn tries_left(&self, role: Role) -> u8 {
-        self.pin(role)
-            .map_or(0, |pin| max_tries(role).saturating_sub(pin.failures))
-    }
-
     pub fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
         postcard::to_allocvec(self).map_err(|_| ErrorCode::Device)
     }
@@ -179,10 +176,14 @@ mod tests {
     use super::*;
 
     const SECRET: [u8; KEY_LEN] = [7; KEY_LEN];
+    const TALLY: Tally = Tally {
+        counter: 0,
+        baseline: 0,
+    };
 
     fn record(role: Role, pin: &[u8]) -> (PinRecord, TokenKey) {
         let key = Zeroizing::new([9u8; KEY_LEN]);
-        let record = PinRecord::new(&SECRET, role, pin, [3; SALT_LEN], &key).unwrap();
+        let record = PinRecord::new(&SECRET, role, pin, [3; SALT_LEN], &key, TALLY).unwrap();
         (record, key)
     }
 

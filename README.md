@@ -36,8 +36,11 @@ The collateral hierarchy has been tested with Baochip's published test key: swap
 in a stock boot1 made the token unreadable. The board's A0 silicon lets boot0 itself
 be rewritten, so the device protects nothing yet. Nothing is audited.
 
-Still to come: wrapped key backup, PIN retry limiting on a one-way counter, and the
-lockdown and countersigning boot path on A1 silicon.
+PIN attempts are counted on the chip's one-way counters, so restoring an older copy
+of storage does not give back guesses.
+
+Still to come: wrapped key backup, and the lockdown and countersigning boot path on A1
+silicon.
 
 ## ENVIRONMENT
 
