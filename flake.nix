@@ -33,6 +33,7 @@
         inputs.devenv.flakeModule
         ./flake-parts/treefmt.nix
         ./flake-parts/devenv.nix
+        ./flake-parts/interop.nix
       ];
 
       perSystem = {system, ...}: {

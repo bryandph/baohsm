@@ -10,6 +10,7 @@ DEVELOPMENT - building baohsm, running the emulator and flashing a Dabao
 direnv allow                    # or: nix develop --no-pure-eval
 cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
+nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
 build-xous [--features usb-log | self-test]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
 ```
@@ -41,6 +42,32 @@ path, for testing the serial transport:
 cargo run -p baohsm-emu -- --pty    # prints e.g. /dev/ttys014
 export BAOHSM_DEVICE=/dev/ttys014
 ```
+
+## INTEROPERABILITY
+
+`nix run .#interop` drives the PKCS#11 module with the programs it has to work with
+and checks every result in OpenSSL. The flake supplies them all: OpenSSL, OpenSC,
+OpenBao 2.7.3 from its release with the PKCS#11 KMS plugin built from source, and
+the Smallstep CLI, CA and KMS plugin. It builds the module and the emulator from
+this checkout; `--module PATH` tests another build.
+
+- OpenSSL and OpenSC: random bytes, a wrong PIN, AES-256-GCM encryption round trip
+  and tampering, ECDSA on P-256, P-384 and P-521 with and without hashing, and
+  ML-DSA-44, 65 and 87 with and without a context and over 4 MiB in parts, each
+  signature verified by OpenSSL.
+- OpenBao: auto-unseal with the PKCS#11 seal across two restarts; a PKI root on
+  ML-DSA-87 and an intermediate on ML-DSA-65 as external keys, issuing leaf
+  certificates; a mount without a grant refused; transit signing on ML-DSA-44.
+- step-ca: keys made with `step-kms-plugin`, root and intermediate certificates,
+  the CA running on the token's key, issuing, renewing and restarting.
+
+Without `--device` it starts an emulator with a new token. With `--device` it uses
+the board's token, which must be initialised, and takes the user PIN from
+`BAOHSM_PIN` or asks for it. Every key it makes is labelled `interop-<run>` and is
+destroyed when it ends. OpenBao listens on port 18299 and step-ca on 19443; set
+`BAOHSM_INTEROP_BAO_PORT` and `BAOHSM_INTEROP_CA_PORT` to change them. On a board
+the whole run takes a few minutes, since every OpenBao and step-ca operation goes
+through the device.
 
 ## XOUS APPLICATION
 
