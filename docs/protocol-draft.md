@@ -143,14 +143,38 @@ above; the COBS layer is our own, about 60 lines.
 - The user PIN locks after 5 wrong attempts and the security officer PIN after 10. The
   officer clears a locked user PIN by setting a new one. Nothing clears a locked officer
   PIN yet.
-- A failed attempt is written to storage before the PIN is compared, so cutting power
+- A failed attempt is written to storage before the PIN is tried, so cutting power
   cannot buy a free guess.
 - A login lasts until `Logout` or until the link to the host closes.
 - Re-initialising the token needs the officer PIN and removes the user PIN.
 - The state is stored as two wrapped copies in the first 32 key slots. Each save
   overwrites the older copy, so a torn write falls back to the previous state. Storage
   that holds data but cannot be read is an error; the token does not fall back to
-  looking fresh.
+  looking fresh. The one request it accepts in that state is `InitToken`, which needs no
+  PIN because none can be checked. It destroys every key record and starts a new token.
+  The host module reports such a token as uninitialised, so that tools can get as far
+  as initialising it.
+
+The key hierarchy:
+
+- Every key record is encrypted with AES-256-GCM under one random 32-byte token key.
+  The token key is never stored in the clear and is in memory only during a login.
+- Each PIN record holds a copy of the token key, encrypted under a key derived from
+  the PIN. Checking a PIN means opening its copy, so there is no stored hash and no
+  comparison to skip: without a correct PIN the key records cannot be decrypted.
+- The PIN key is HKDF-SHA-256 with a 32-byte device secret as salt, the PIN as input
+  and the role and a per-record random salt as info. The device secret lives in the
+  token state, which the chip's keystore wraps. Guessing a PIN away from the device
+  therefore needs the chip's secrets as well as a copy of its storage, and a long
+  random PIN protects the keys even from someone who has both.
+- The officer's record holds a copy too. That is what lets the officer replace a lost
+  user PIN without losing the keys. The firmware still refuses the officer every key
+  operation, but the two roles are no longer separated by cryptography.
+- Changing a PIN re-encrypts one copy of the token key and touches no key record.
+- Initialising the token draws a new token key and device secret, so a copy of the old
+  storage is useless even with the same PINs.
+- Nothing about the keys can be read before the user logs in, not even how many there
+  are: `Status` reports zero objects unless the user is logged in.
 
 Keys:
 
@@ -160,10 +184,13 @@ Keys:
 - Only the logged-in user can create, see or destroy keys. The security officer cannot.
 - A key never leaves the device. What the host can read is the label, the identifier,
   the usage flags and, for a pair, the public point.
-- Each key is one wrapped record in its own 8 slots, after the token state. With the
+- Each key is one encrypted record in its own 8 slots, after the token state. With the
   chip's 1,536 slots that is room for 188 keys. A record is written once and destroyed
-  by overwriting, never changed in place, so slots that hold data which does not unwrap
-  are a write that power loss cut short and count as free.
+  by overwriting, never changed in place, so slots that hold data which does not
+  decrypt are a write that power loss cut short and count as free.
+- The index of keys is built at the first user login after power-up and kept until
+  power is lost. Building it recomputes each public key from its secret, which on the
+  chip takes about 90 ms a key.
 - Handles count up and are not reused until the token is initialised again.
 - Re-initialising the token destroys every key.
 
@@ -405,10 +432,10 @@ OpenSSL 3.6 verifies every signature and rejects a changed message or context.
 `pkcs11-tool` from OpenSC 0.27 has no ML-DSA support. OpenBao's external keys, above,
 are the one application that has used these keys.
 
-Not done: the device reads and unwraps every key record when it starts, to build its
-index, which will be slow on the chip, more so for ML-DSA keys, whose public key has to
-be recomputed from the seed. Slots that hold a damaged key record are reused
-silently; nothing reports them. A failed login costs two storage writes and a good one two more, which matters
-for the chip's write endurance and needs a design before real hardware. PINs are hashed
-with one round of salted SHA-256 inside the wrapped record, which is only as strong as
-the wrapping. Buffers that held a PIN are not zeroed.
+Not done: the device decrypts every key record at the first user login, to build its
+index, and recomputes each public key from its secret, which is slow with many keys.
+Slots that hold a damaged key record are reused silently; nothing reports them. A
+failed login costs two storage writes and a good one two more, which matters for the
+chip's write endurance and needs a design before real hardware. The PIN key is one
+HKDF step with no work factor, so a short PIN falls quickly to anyone who holds the
+device secret. Buffers that held a PIN are not zeroed.

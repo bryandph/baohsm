@@ -1,12 +1,25 @@
 //! Token state: label, PINs and their failure counts.
+//!
+//! Every key on the token is encrypted under one random token key. That key
+//! is never stored in the clear. Each PIN record holds a copy of it,
+//! encrypted under a key derived from the PIN, so a key is not readable
+//! until a correct PIN has been presented, and checking a PIN means opening
+//! its copy.
+//!
+//! The PIN key also takes in a device secret that is stored only under the
+//! device root key. Guessing a PIN away from the device therefore needs the
+//! chip's secrets as well as a copy of its storage.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use baohsm_proto::message::{ErrorCode, MAX_PIN_LEN, MIN_PIN_LEN, Role};
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
+use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Wrong user PIN attempts allowed before the PIN locks.
 pub const USER_MAX_TRIES: u8 = 5;
@@ -14,42 +27,92 @@ pub const USER_MAX_TRIES: u8 = 5;
 pub const SO_MAX_TRIES: u8 = 10;
 
 pub const SALT_LEN: usize = 16;
+pub const KEY_LEN: usize = 32;
 
-/// A PIN, as stored. The record is wrapped under the device root key before
-/// it reaches storage, so the hash is not exposed to offline guessing by
-/// anything that cannot already unwrap.
+/// The key every object on the token is encrypted under.
+pub type TokenKey = Zeroizing<[u8; KEY_LEN]>;
+
+const PIN_KEY_INFO: &[u8] = b"baohsm.pin.v2";
+
+fn role_byte(role: Role) -> u8 {
+    match role {
+        Role::User => 1,
+        Role::SecurityOfficer => 2,
+    }
+}
+
+/// A PIN, as stored: the token key encrypted under a key made from the PIN.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PinRecord {
     salt: [u8; SALT_LEN],
-    hash: [u8; 32],
+    /// The token key and its authentication tag.
+    sealed: Vec<u8>,
     /// Wrong attempts since the last correct one.
     pub failures: u8,
 }
 
-impl PinRecord {
-    pub fn new(role: Role, pin: &[u8], salt: [u8; SALT_LEN]) -> Self {
-        Self {
-            salt,
-            hash: hash_pin(role, &salt, pin),
-            failures: 0,
-        }
-    }
-
-    pub fn matches(&self, role: Role, pin: &[u8]) -> bool {
-        hash_pin(role, &self.salt, pin).ct_eq(&self.hash).into()
-    }
+/// The cipher for one PIN record. Every record has a fresh salt, so each
+/// derived key encrypts exactly one message and the nonce can be fixed.
+fn pin_cipher(
+    device_secret: &[u8; KEY_LEN],
+    role: Role,
+    salt: &[u8; SALT_LEN],
+    pin: &[u8],
+) -> Result<Aes256Gcm, ErrorCode> {
+    let mut key = Zeroizing::new([0u8; KEY_LEN]);
+    Hkdf::<Sha256>::new(Some(device_secret), pin)
+        .expand_multi_info(&[PIN_KEY_INFO, &[role_byte(role)], salt], &mut key[..])
+        .map_err(|_| ErrorCode::Device)?;
+    Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ErrorCode::Device)
 }
 
-fn hash_pin(role: Role, salt: &[u8; SALT_LEN], pin: &[u8]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"baohsm.pin.v1");
-    hasher.update([match role {
-        Role::User => 1u8,
-        Role::SecurityOfficer => 2,
-    }]);
-    hasher.update(salt);
-    hasher.update(pin);
-    hasher.finalize().into()
+impl PinRecord {
+    /// Seals `token_key` under `pin`.
+    pub fn new(
+        device_secret: &[u8; KEY_LEN],
+        role: Role,
+        pin: &[u8],
+        salt: [u8; SALT_LEN],
+        token_key: &TokenKey,
+    ) -> Result<Self, ErrorCode> {
+        let role_tag = [role_byte(role)];
+        let sealed = pin_cipher(device_secret, role, &salt, pin)?
+            .encrypt(
+                &Nonce::default(),
+                Payload {
+                    msg: &token_key[..],
+                    aad: &role_tag,
+                },
+            )
+            .map_err(|_| ErrorCode::Device)?;
+        Ok(Self {
+            salt,
+            sealed,
+            failures: 0,
+        })
+    }
+
+    /// The token key, if `pin` is the one this record was made with.
+    pub fn open(&self, device_secret: &[u8; KEY_LEN], role: Role, pin: &[u8]) -> Option<TokenKey> {
+        let role_tag = [role_byte(role)];
+        let mut plain = pin_cipher(device_secret, role, &self.salt, pin)
+            .ok()?
+            .decrypt(
+                &Nonce::default(),
+                Payload {
+                    msg: &self.sealed,
+                    aad: &role_tag,
+                },
+            )
+            .ok()?;
+        let mut key = Zeroizing::new([0u8; KEY_LEN]);
+        let fits = plain.len() == KEY_LEN;
+        if fits {
+            key.copy_from_slice(&plain);
+        }
+        plain.zeroize();
+        fits.then_some(key)
+    }
 }
 
 /// Everything about the token that outlives a power cycle.
@@ -61,6 +124,9 @@ pub struct TokenState {
     /// Handle given to the most recently created object. Handles count up
     /// and are not reused until the token is initialised again.
     pub last_handle: u32,
+    /// Mixed into every PIN key. Drawn afresh each time the token is
+    /// initialised.
+    pub device_secret: [u8; KEY_LEN],
 }
 
 impl TokenState {
@@ -105,5 +171,49 @@ pub fn check_pin_length(pin: &[u8]) -> Result<(), ErrorCode> {
         Ok(())
     } else {
         Err(ErrorCode::PinLength)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: [u8; KEY_LEN] = [7; KEY_LEN];
+
+    fn record(role: Role, pin: &[u8]) -> (PinRecord, TokenKey) {
+        let key = Zeroizing::new([9u8; KEY_LEN]);
+        let record = PinRecord::new(&SECRET, role, pin, [3; SALT_LEN], &key).unwrap();
+        (record, key)
+    }
+
+    #[test]
+    fn the_right_pin_opens_the_token_key() {
+        let (record, key) = record(Role::User, b"123456");
+        assert_eq!(record.open(&SECRET, Role::User, b"123456"), Some(key));
+    }
+
+    #[test]
+    fn anything_else_does_not() {
+        let (record, _) = record(Role::User, b"123456");
+        assert!(record.open(&SECRET, Role::User, b"123457").is_none());
+        assert!(
+            record
+                .open(&SECRET, Role::SecurityOfficer, b"123456")
+                .is_none()
+        );
+        assert!(record.open(&[8; KEY_LEN], Role::User, b"123456").is_none());
+
+        let mut altered = record.clone();
+        altered.salt[0] ^= 1;
+        assert!(altered.open(&SECRET, Role::User, b"123456").is_none());
+        let mut altered = record;
+        altered.sealed[0] ^= 1;
+        assert!(altered.open(&SECRET, Role::User, b"123456").is_none());
+    }
+
+    #[test]
+    fn the_token_key_is_not_stored_in_the_clear() {
+        let (record, key) = record(Role::User, b"123456");
+        assert!(!record.sealed.windows(KEY_LEN).any(|w| w == &key[..]));
     }
 }

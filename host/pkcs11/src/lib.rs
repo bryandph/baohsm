@@ -226,6 +226,15 @@ impl Module {
     /// Sends one request. A device-level refusal comes back as its PKCS#11
     /// code.
     fn call(&mut self, request: &Request) -> Result<Response, CK_RV> {
+        match self.exchange(request)? {
+            Response::Error(code) => Err(device_error(code)),
+            response => Ok(response),
+        }
+    }
+
+    /// Sends one request and returns the device's answer as it came, a
+    /// refusal included.
+    fn exchange(&mut self, request: &Request) -> Result<Response, CK_RV> {
         // A request too large to send is the caller's mistake, not a fault
         // on the link, so it must not cost the sessions and the login.
         let body = transport::encode(request).ok_or(CKR_DATA_LEN_RANGE)?;
@@ -245,10 +254,7 @@ impl Module {
         if !self.sessions.is_empty() {
             self.link = Some(link);
         }
-        match response {
-            Response::Error(code) => Err(device_error(code)),
-            response => Ok(response),
-        }
+        Ok(response)
     }
 
     fn expect_ok(&mut self, request: &Request) -> Result<(), CK_RV> {
@@ -261,13 +267,6 @@ impl Module {
     fn hello(&mut self) -> Result<HelloInfo, CK_RV> {
         match self.call(&Request::Hello)? {
             Response::Hello(info) => Ok(info),
-            _ => Err(CKR_DEVICE_ERROR),
-        }
-    }
-
-    fn status(&mut self) -> Result<StatusInfo, CK_RV> {
-        match self.call(&Request::Status)? {
-            Response::Status(info) => Ok(info),
             _ => Err(CKR_DEVICE_ERROR),
         }
     }
@@ -485,7 +484,24 @@ pub unsafe extern "C" fn C_GetTokenInfo(slot_id: CK_SLOT_ID, info: *mut CK_TOKEN
             return Err(CKR_ARGUMENTS_BAD);
         }
         let device = module.hello()?;
-        let status = module.status()?;
+        // A token whose storage cannot be read can do nothing until it is
+        // initialised again, which is what an uninitialised token looks
+        // like. Reporting an error here would stop tools from getting as
+        // far as initialising it.
+        let status = match module.exchange(&Request::Status)? {
+            Response::Status(info) => info,
+            Response::Error(ErrorCode::StorageCorrupt) => StatusInfo {
+                initialized: false,
+                label: String::new(),
+                user_pin_set: false,
+                login: None,
+                user_tries_left: 0,
+                so_tries_left: 0,
+                objects: 0,
+            },
+            Response::Error(code) => return Err(device_error(code)),
+            _ => return Err(CKR_DEVICE_ERROR),
+        };
 
         // A device that cannot keep a secret says so, so that it is never
         // mistaken for a production token. The marker goes in the model and

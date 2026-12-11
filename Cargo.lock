@@ -49,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "baohsm-proto",
+ "hkdf",
  "ml-dsa",
  "p256",
  "p384",
@@ -57,7 +58,6 @@ dependencies = [
  "serde",
  "sha2",
  "shake",
- "subtle",
  "zeroize",
 ]
 
@@ -332,6 +332,15 @@ dependencies = [
  "ff",
  "rand_core",
  "subtle",
+]
+
+[[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac",
 ]
 
 [[package]]

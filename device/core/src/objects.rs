@@ -1,30 +1,38 @@
 //! The keys the token holds.
 //!
-//! Each key is one wrapped record in its own run of storage slots. A record
-//! is written once and never changed in place: it is created whole and
-//! destroyed by overwriting its slots. A run of slots that holds data which
-//! does not unwrap is therefore a creation or destruction that power loss
-//! cut short, and is treated as free. In the first case the host never got
-//! an answer; in the second the key was meant to go.
+//! Each key is one record in its own run of storage slots, encrypted under
+//! the token key. A record is written once and never changed in place: it is
+//! created whole and destroyed by overwriting its slots. A run of slots that
+//! holds data which does not decrypt is therefore a creation or destruction
+//! that power loss cut short, and is treated as free. In the first case the
+//! host never got an answer; in the second the key was meant to go.
 //!
-//! Only what is needed to describe a key stays in memory. The secret is read
-//! from storage when an operation needs it.
+//! The token key is only available once a PIN has been given, so nothing
+//! here can be read, listed or counted before the first login. The index is
+//! built then. It holds only what describes a key, and is kept until power
+//! is lost. A secret is read from storage when an operation needs it.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
 use baohsm_proto::message::{ErrorCode, KeyKind, ObjectInfo, Usage};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::platform::KeyStore;
+use crate::token::TokenKey;
 
 /// Slots one key occupies.
 pub const OBJECT_SLOTS: usize = 8;
 const SLOT_LEN: usize = 32;
 const EXTENT_LEN: usize = OBJECT_SLOTS * SLOT_LEN;
 const LEN_PREFIX: usize = 2;
-const DOMAIN: &str = "baohsm.object.v1";
+pub const NONCE_LEN: usize = 12;
+/// Bound into every record, so that nothing else encrypted under the token
+/// key can be passed off as a key.
+const RECORD_AAD: &[u8] = b"baohsm.object.v2";
 
 /// A key as stored.
 #[derive(Serialize, Deserialize)]
@@ -94,6 +102,12 @@ pub struct ObjectStore {
     /// Number of key-sized runs of slots.
     extents: usize,
     entries: Vec<Entry>,
+    /// Whether `entries` has been read from storage.
+    indexed: bool,
+}
+
+fn cipher(key: &TokenKey) -> Result<Aes256Gcm, ErrorCode> {
+    Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ErrorCode::Device)
 }
 
 fn read_extent<K: KeyStore>(keystore: &mut K, first_slot: usize) -> Result<Vec<u8>, ErrorCode> {
@@ -111,37 +125,57 @@ fn is_blank(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == bytes[0])
 }
 
-fn decode_extent<K: KeyStore>(keystore: &mut K, bytes: &[u8]) -> Option<KeyRecord> {
+fn decode_extent(key: &TokenKey, bytes: &[u8]) -> Option<KeyRecord> {
     let len = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
-    let wrapped = bytes.get(LEN_PREFIX..LEN_PREFIX + len)?;
-    let mut plain = keystore.unwrap(DOMAIN, wrapped).ok()?;
+    let sealed = bytes.get(LEN_PREFIX..LEN_PREFIX + len)?;
+    let (nonce, ciphertext) = sealed.split_at_checked(NONCE_LEN)?;
+    let nonce = Nonce::try_from(nonce).ok()?;
+    let payload = Payload {
+        msg: ciphertext,
+        aad: RECORD_AAD,
+    };
+    let mut plain = cipher(key).ok()?.decrypt(&nonce, payload).ok()?;
     let record = postcard::from_bytes(&plain).ok();
     plain.zeroize();
     record
 }
 
 impl ObjectStore {
-    /// Reads the index from storage. `first_slot` is the first slot not used
-    /// by anything else.
-    pub fn load<K: KeyStore>(keystore: &mut K, first_slot: usize) -> Result<Self, ErrorCode> {
-        let extents = keystore.slot_count().saturating_sub(first_slot) / OBJECT_SLOTS;
-        let mut store = Self {
+    /// An empty index over the slots from `first_slot` on, the first slot
+    /// not used by anything else. Nothing is read until [`Self::unlock`].
+    pub fn new<K: KeyStore>(keystore: &K, first_slot: usize) -> Self {
+        Self {
             first_slot,
-            extents,
+            extents: keystore.slot_count().saturating_sub(first_slot) / OBJECT_SLOTS,
             entries: Vec::new(),
-        };
-        for extent in 0..extents {
-            let bytes = read_extent(keystore, store.slot_of(extent))?;
+            indexed: false,
+        }
+    }
+
+    /// Reads the index from storage, unless that has been done since power
+    /// came up. Working out each public key takes a while, so it is done
+    /// once and not at every login.
+    pub fn unlock<K: KeyStore>(
+        &mut self,
+        keystore: &mut K,
+        key: &TokenKey,
+    ) -> Result<(), ErrorCode> {
+        if self.indexed {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        for extent in 0..self.extents {
+            let bytes = read_extent(keystore, self.slot_of(extent))?;
             if is_blank(&bytes) {
                 continue;
             }
-            let Some(record) = decode_extent(keystore, &bytes) else {
+            let Some(record) = decode_extent(key, &bytes) else {
                 continue;
             };
             let Some(public) = public_part(record.kind, &record.secret) else {
                 continue;
             };
-            store.entries.push(Entry {
+            entries.push(Entry {
                 extent,
                 info: ObjectInfo {
                     handle: record.handle,
@@ -153,7 +187,9 @@ impl ObjectStore {
                 },
             });
         }
-        Ok(store)
+        self.entries = entries;
+        self.indexed = true;
+        Ok(())
     }
 
     fn slot_of(&self, extent: usize) -> usize {
@@ -184,6 +220,7 @@ impl ObjectStore {
     pub fn secret<K: KeyStore>(
         &self,
         keystore: &mut K,
+        key: &TokenKey,
         handle: u32,
     ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
         let entry = self
@@ -194,20 +231,27 @@ impl ObjectStore {
         let bytes = read_extent(keystore, self.slot_of(entry.extent))?;
         // The record was readable when the index was built. If it is not
         // now, the storage has changed underneath us.
-        let mut record = decode_extent(keystore, &bytes).ok_or(ErrorCode::StorageCorrupt)?;
+        let mut record = decode_extent(key, &bytes).ok_or(ErrorCode::StorageCorrupt)?;
         if record.handle != handle || record.kind != entry.info.kind {
             return Err(ErrorCode::StorageCorrupt);
         }
         Ok(Zeroizing::new(core::mem::take(&mut record.secret)))
     }
 
-    /// Stores a new key. `info.public` must be the public part of `secret`.
+    /// Stores a new key. `info.public` must be the public part of `secret`,
+    /// and `nonce` must be fresh random bytes.
     pub fn create<K: KeyStore>(
         &mut self,
         keystore: &mut K,
+        key: &TokenKey,
+        nonce: [u8; NONCE_LEN],
         info: ObjectInfo,
         secret: &[u8],
     ) -> Result<(), ErrorCode> {
+        // Without the index there is no telling which slots are free.
+        if !self.indexed {
+            return Err(ErrorCode::Device);
+        }
         let extent = (0..self.extents)
             .find(|extent| self.entries.iter().all(|entry| entry.extent != *extent))
             .ok_or(ErrorCode::StorageFull)?;
@@ -220,15 +264,25 @@ impl ObjectStore {
             secret: secret.to_vec(),
         };
         let mut plain = postcard::to_allocvec(&record).map_err(|_| ErrorCode::Device)?;
-        let wrapped = keystore.wrap(DOMAIN, &plain);
+        let payload = Payload {
+            msg: &plain,
+            aad: RECORD_AAD,
+        };
+        let sealed = cipher(key).and_then(|cipher| {
+            cipher
+                .encrypt(&Nonce::from(nonce), payload)
+                .map_err(|_| ErrorCode::Device)
+        });
         plain.zeroize();
-        let wrapped = wrapped.map_err(|_| ErrorCode::Device)?;
-        if LEN_PREFIX + wrapped.len() > EXTENT_LEN {
+        let sealed = sealed?;
+        let len = NONCE_LEN + sealed.len();
+        if LEN_PREFIX + len > EXTENT_LEN {
             return Err(ErrorCode::Device);
         }
         let mut bytes = Vec::with_capacity(EXTENT_LEN);
-        bytes.extend_from_slice(&(wrapped.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(&wrapped);
+        bytes.extend_from_slice(&(len as u16).to_le_bytes());
+        bytes.extend_from_slice(&nonce);
+        bytes.extend_from_slice(&sealed);
         bytes.resize(EXTENT_LEN, 0);
         self.write_extent(keystore, extent, &bytes)?;
         self.entries.push(Entry { extent, info });
@@ -262,13 +316,16 @@ impl ObjectStore {
         Ok(())
     }
 
-    /// Destroys every key, including any half-written ones.
+    /// Destroys every key, including any half-written ones. This needs no
+    /// token key.
     pub fn wipe<K: KeyStore>(&mut self, keystore: &mut K) -> Result<(), ErrorCode> {
+        // Whatever happens below, the index no longer describes the storage.
+        self.entries.clear();
+        self.indexed = false;
         for extent in 0..self.extents {
             if !is_blank(&read_extent(keystore, self.slot_of(extent))?) {
                 self.write_extent(keystore, extent, &[0; EXTENT_LEN])?;
             }
-            self.entries.retain(|entry| entry.extent != extent);
         }
         Ok(())
     }
