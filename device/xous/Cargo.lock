@@ -36,7 +36,7 @@ dependencies = [
 [[package]]
 name = "aes"
 version = "0.8.4"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "cipher 0.4.4",
 ]
@@ -136,7 +136,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "bao1x-api"
 version = "0.1.4"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "arbitrary-int",
  "bitbybit",
@@ -153,7 +153,7 @@ dependencies = [
 [[package]]
 name = "bao1x-hal"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "arbitrary-int",
  "bao1x-api",
@@ -179,7 +179,7 @@ dependencies = [
 [[package]]
 name = "bao1x-hal-service"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "arbitrary-int",
  "bao1x-api",
@@ -202,7 +202,7 @@ dependencies = [
  "xous",
  "xous-api-log",
  "xous-api-names",
- "xous-api-susres 0.9.69 (git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052)",
+ "xous-api-susres 0.9.69 (git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8)",
  "xous-api-ticktimer",
  "xous-ipc",
 ]
@@ -246,6 +246,7 @@ dependencies = [
  "bao1x-hal-service",
  "baohsm-core",
  "baohsm-proto",
+ "crypto-bigint",
  "getrandom",
  "keystore",
  "log",
@@ -283,7 +284,7 @@ checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 [[package]]
 name = "bio-lib"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "arbitrary-int",
  "bao1x-api",
@@ -295,7 +296,7 @@ dependencies = [
  "utralib",
  "xous",
  "xous-api-names",
- "xous-api-susres 0.9.69 (git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052)",
+ "xous-api-susres 0.9.69 (git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8)",
  "xous-api-ticktimer",
 ]
 
@@ -769,7 +770,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 [[package]]
 name = "flatipc"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "flatipc-derive",
  "xous",
@@ -778,7 +779,7 @@ dependencies = [
 [[package]]
 name = "flatipc-derive"
 version = "0.1.2"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -891,7 +892,7 @@ dependencies = [
 [[package]]
 name = "getrandom"
 version = "0.2.12"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "cfg-if",
  "flatipc",
@@ -1068,9 +1069,9 @@ dependencies = [
 [[package]]
 name = "keystore"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
- "aes 0.8.4 (git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052)",
+ "aes 0.8.4 (git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8)",
  "aes-gcm-siv",
  "aes-kw",
  "bao1x-api",
@@ -1103,7 +1104,7 @@ dependencies = [
 [[package]]
 name = "keystore-api"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "cipher 0.4.4",
  "locales",
@@ -1132,7 +1133,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "locales"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "glob",
  "lazy_static",
@@ -1429,7 +1430,7 @@ dependencies = [
 [[package]]
 name = "precursor-hal"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 
 [[package]]
 name = "primefield"
@@ -1983,7 +1984,7 @@ dependencies = [
 [[package]]
 name = "usb-bao1x"
 version = "0.1.0"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "bao1x-api",
  "bao1x-hal",
@@ -2136,7 +2137,7 @@ dependencies = [
 [[package]]
 name = "xous"
 version = "0.9.71"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "lazy_static",
 ]
@@ -2188,7 +2189,7 @@ dependencies = [
 [[package]]
 name = "xous-api-susres"
 version = "0.9.69"
-source = "git+https://github.com/bryandph/xous-core?rev=d753d350317f54871331931514bdaca5e9322052#d753d350317f54871331931514bdaca5e9322052"
+source = "git+https://github.com/bryandph/xous-core?rev=93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8#93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 dependencies = [
  "log",
  "num-derive",

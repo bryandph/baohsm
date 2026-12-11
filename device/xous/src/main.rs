@@ -21,6 +21,8 @@ macro_rules! trace {
 }
 
 mod keystore;
+#[cfg(feature = "pke-bench")]
+mod pke;
 mod platform;
 mod port;
 
@@ -161,7 +163,9 @@ fn bring_up() {
         log::info!("trace follows in {left} s");
         std::thread::sleep(Duration::from_secs(1));
     }
-    #[cfg(feature = "self-test")]
+    #[cfg(feature = "pke-bench")]
+    pke::bench::run();
+    #[cfg(all(feature = "self-test", not(feature = "pke-bench")))]
     self_test(&names);
     let trace = TRACE.lock().map(|trace| trace.clone()).unwrap_or_default();
     log::info!("{} trace lines", trace.len());

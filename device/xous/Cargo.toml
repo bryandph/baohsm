@@ -11,15 +11,18 @@ publish = false
 # of xous-core, and the image on the board has to be built from the same one.
 # That revision is on the `baohsm-dabao` branch of our fork: upstream `dev`
 # plus three fixes to the USB serial service, open upstream as pull requests
-# 1031, 1032 and 1034, a fix to getrandom's TRNG buffer, and the OEM
-# collateral keystore change. Go back to upstream once the fixes are merged;
-# the keystore change stays ours.
+# 1031, 1032 and 1034, a fix to getrandom's TRNG buffer, the OEM collateral
+# keystore change, and clock operations for the public-key engine. Go back to
+# upstream once the fixes are merged; the keystore change stays ours.
 [workspace]
 
 [dependencies]
 baohsm-core = { path = "../core", features = ["std"] }
 baohsm-proto = { path = "../../proto", features = ["std"] }
 getrandom = "=0.2.12"
+crypto-bigint = { version = "0.7.12", default-features = false, features = [
+  "alloc",
+], optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 log = "0.4.14"
@@ -29,15 +32,15 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
-bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052" }
-bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
+bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8" }
+bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
   "board-dabao",
 ] }
-keystore = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
+keystore = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
   "board-dabao",
   "bao1x",
 ] }
-usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
+usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
   "board-dabao",
   "bao1x",
 ] }
@@ -49,16 +52,19 @@ usb-log = ["dep:susres"]
 # For bring-up: run a fixed list of requests against keys held in memory,
 # logging each to the USB serial port, then restart into the boot loader.
 self-test = ["usb-log", "baohsm-core/emulation"]
+# Measurement only: in place of the self-test, time modular exponentiation on
+# the chip's public-key engine against crypto-bigint, checking every result.
+pke-bench = ["self-test", "dep:crypto-bigint"]
 
 # Xous supplies its own getrandom, which asks the chip's generator. The
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]
 git = "https://github.com/bryandph/xous-core"
-rev = "d753d350317f54871331931514bdaca5e9322052"
+rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 
 [patch.crates-io.xous]
 git = "https://github.com/bryandph/xous-core"
-rev = "d753d350317f54871331931514bdaca5e9322052"
+rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
 
 [profile.release]
 opt-level = "s"

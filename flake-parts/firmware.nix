@@ -6,6 +6,8 @@
 #   nix build .#uf2               images for a developer board
 #   nix build .#uf2-oem-test      images for a board in OEM mode with
 #                                 Baochip's published test keys
+#   nix build .#uf2-oem-test-pke-bench  the same, running the public-key
+#                                 engine benchmark in place of the token
 #
 # Each image set is loader.uf2, xous.uf2 and apps.uf2; see DEVELOPMENT.md for
 # flashing them. The keys that sign them are the test and developer keys in
@@ -47,7 +49,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-eO3dzel8mZF7JXDv+543BkOeLyOr4EK3Ejak+3YDczQ=";
+          hash = "sha256-tmDGE2X/y+/MtU4Y4iKKKUcPL0h1Mwu1buigErU6glU=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to
@@ -78,7 +80,7 @@
     # images. The source has no git history to run it on.
     xousDescribe = "v0.10.2-255-g${builtins.substring 0 9 inputs.xous-core.rev}";
 
-    mkImages = name: flags:
+    mkImages = name: app: flags:
       pkgs.stdenv.mkDerivation {
         inherit name;
         src = inputs.xous-core;
@@ -97,7 +99,7 @@
         buildPhase = ''
           runHook preBuild
           export PATH=${xous.rustcShim}/bin:$PATH
-          cargo xtask dabao baohsm-xous:${firmware}/bin/baohsm-xous \
+          cargo xtask dabao baohsm-xous:${app}/bin/baohsm-xous \
             --no-timestamp --offline --no-verify --git-describe ${xousDescribe} ${lib.escapeShellArgs flags}
           runHook postBuild
         '';
@@ -108,22 +110,25 @@
           runHook postInstall
         '';
       };
+    oemTest = [
+      "--thirdparty-test"
+      "--lkey"
+      "devkey/testing.key"
+      "--kkey"
+      "devkey/testing.key"
+      "--pq-key"
+      "devkey/dev-test-pq.key"
+      "--pq-cache"
+      "devkey/dev-test-pq.cache"
+    ];
   in {
     packages = {
       inherit firmware;
       firmware-self-test = mkFirmware ["self-test"];
-      uf2 = mkImages "baohsm-uf2" [];
-      uf2-oem-test = mkImages "baohsm-uf2-oem-test" [
-        "--thirdparty-test"
-        "--lkey"
-        "devkey/testing.key"
-        "--kkey"
-        "devkey/testing.key"
-        "--pq-key"
-        "devkey/dev-test-pq.key"
-        "--pq-cache"
-        "devkey/dev-test-pq.cache"
-      ];
+      uf2 = mkImages "baohsm-uf2" firmware [];
+      uf2-oem-test = mkImages "baohsm-uf2-oem-test" firmware oemTest;
+      uf2-oem-test-pke-bench =
+        mkImages "baohsm-uf2-oem-test-pke-bench" (mkFirmware ["pke-bench"]) oemTest;
     };
   };
 }
