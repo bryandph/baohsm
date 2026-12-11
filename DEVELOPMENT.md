@@ -107,4 +107,4 @@ provisions the collateral; both are permanent.
 
 ## SEE ALSO
 
-[README.md](README.md), [docs/protocol-draft.md](docs/protocol-draft.md).
+[README.md](README.md), [docs/protocol.md](docs/protocol.md).

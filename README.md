@@ -52,16 +52,36 @@ lockdown and countersigning boot path on A1 silicon.
 - `device/xous/`: the Xous application for the Dabao.
 - `host/pkcs11/`: the PKCS#11 module.
 
+## TRANSPARENCY
+
+This project has been primarily authored through the use of AI tools. A human has reviewed the code and directed the design.
+
+I am a solo developer and this code has not been verified or certified by any external entity.
+
 ## SECURITY
 
 The device is meant to stop a compromised host from copying keys. It makes no claim
-against an attacker with physical access and lab equipment: the Baochip-1x is
-uncertified and its side-channel hardening is unproven.
+against an attacker with physical access and lab equipment.
+
+The code has been reviewed with frontier security models from Anthropic and OpenAI for bugs and issues.
+
+No warranty or guarantee of security is given for this project. You should consider it research-grade and inappropriate for any use case outside a lab.
+
+## Inspiration
+
+This work is built on the shoulders of giants. With all respect to the authors of the work I drew on to develop this project:
+* [nethsm-pkcs11](https://github.com/Nitrokey/nethsm-pkcs11): structure of the PKCS#11
+  module.
+* [kryoptic](https://github.com/latchset/kryoptic): PKCS#11 object model and ML-DSA
+  interfaces.
+* [trussed](https://github.com/trussed-dev/trussed): separation of key handles from key
+  material.
+* [tkey-libs](https://github.com/tillitis/tkey-libs): framing over USB serial.
 
 ## SEE ALSO
 
 - [DEVELOPMENT.md](DEVELOPMENT.md): building, the emulator and flashing a board.
-- [docs/protocol-draft.md](docs/protocol-draft.md): the protocol, host module and key hierarchy.
+- [docs/protocol.md](docs/protocol.md): the wire protocol, token model and PKCS#11 module.
 
 ## LICENSE
 
