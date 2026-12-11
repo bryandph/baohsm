@@ -1,8 +1,8 @@
 //! How the device's keys appear as PKCS#11 objects.
 //!
-//! The device stores one record per key. PKCS#11 wants an elliptic-curve key
-//! pair to be two objects, so each such record is presented as a private key
-//! object and a public key object. A symmetric key is one secret key object.
+//! The device stores one record per key. PKCS#11 wants a key pair to be two
+//! objects, so each such record is presented as a private key object and a
+//! public key object. A symmetric key is one secret key object.
 //!
 //! Every key is a token object, private, sensitive and not extractable. A
 //! template that asks for a capability the token lacks, such as an
@@ -17,13 +17,17 @@
 use std::mem::size_of;
 use std::slice;
 
-use baohsm_proto::message::{KeyFamily, KeyKind, ObjectInfo, Usage};
+use baohsm_proto::message::{KeyFamily, KeyKind, ObjectInfo, RSA_PUBLIC_EXPONENT, Usage};
 use cryptoki_sys::*;
 
 /// DER encoding of the named-curve object identifiers.
-const OID_P256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
 const OID_P384: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x22];
 const OID_P521: &[u8] = &[0x06, 0x05, 0x2B, 0x81, 0x04, 0x00, 0x23];
+/// Ed25519's object identifier, 1.3.101.112, which is what this token reports.
+const OID_ED25519: &[u8] = &[0x06, 0x03, 0x2B, 0x65, 0x70];
+/// The curve name PKCS#11 3.0 also allows for Ed25519, as a DER printable
+/// string; some applications send it bare.
+const NAME_ED25519: &[u8] = b"\x13\x0cedwards25519";
 
 /// AES key length this token generates, in bytes.
 pub const AES_KEY_LEN: CK_ULONG = 32;
@@ -116,11 +120,25 @@ fn number(value: CK_ULONG) -> Value {
 
 fn curve_oid(kind: KeyKind) -> Option<&'static [u8]> {
     match kind {
-        KeyKind::EcP256 => Some(OID_P256),
         KeyKind::EcP384 => Some(OID_P384),
         KeyKind::EcP521 => Some(OID_P521),
+        KeyKind::Ed25519 => Some(OID_ED25519),
         _ => None,
     }
+}
+
+/// Whether a `CKA_EC_PARAMS` value names Ed25519, in any of the ways
+/// PKCS#11 allows.
+fn is_ed25519(params: &[u8]) -> bool {
+    params == OID_ED25519 || params == NAME_ED25519 || params == &NAME_ED25519[2..]
+}
+
+/// The public exponent as PKCS#11 gives it: big-endian, without leading
+/// zeros.
+fn public_exponent() -> Vec<u8> {
+    let bytes = RSA_PUBLIC_EXPONENT.to_be_bytes();
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+    bytes[start..].to_vec()
 }
 
 fn parameter_set(kind: KeyKind) -> Option<CK_ULONG> {
@@ -142,10 +160,9 @@ fn kind_from_parameter_set(set: CK_ULONG) -> Result<KeyKind, CK_RV> {
     }
 }
 
-/// The curve a `CKA_EC_PARAMS` value names.
+/// The curve a `CKA_EC_PARAMS` value names. P-256 is no longer supported.
 pub fn curve_from_params(params: &[u8]) -> Result<KeyKind, CK_RV> {
     match params {
-        OID_P256 => Ok(KeyKind::EcP256),
         OID_P384 => Ok(KeyKind::EcP384),
         OID_P521 => Ok(KeyKind::EcP521),
         _ => Err(CKR_CURVE_NOT_SUPPORTED),
@@ -178,21 +195,27 @@ impl Object {
         );
         let family = info.kind.family();
         let (elliptic, lattice) = (family == KeyFamily::Ec, family == KeyFamily::MlDsa);
+        let (rsa, edwards) = (family == KeyFamily::Rsa, family == KeyFamily::Ed25519);
         match kind {
             CKA_CLASS => number(match self.class {
                 Class::Secret => CKO_SECRET_KEY,
                 Class::Private => CKO_PRIVATE_KEY,
                 Class::Public => CKO_PUBLIC_KEY,
             }),
+            // The device does not report keys of a retired kind.
             CKA_KEY_TYPE => number(match family {
                 KeyFamily::Aes => CKK_AES,
-                KeyFamily::Ec => CKK_EC,
+                KeyFamily::Ec | KeyFamily::Retired => CKK_EC,
                 KeyFamily::MlDsa => CKK_ML_DSA,
+                KeyFamily::Rsa => CKK_RSA,
+                KeyFamily::Ed25519 => CKK_EC_EDWARDS,
             }),
             CKA_KEY_GEN_MECHANISM => number(match family {
                 KeyFamily::Aes => CKM_AES_KEY_GEN,
-                KeyFamily::Ec => CKM_EC_KEY_PAIR_GEN,
+                KeyFamily::Ec | KeyFamily::Retired => CKM_EC_KEY_PAIR_GEN,
                 KeyFamily::MlDsa => CKM_ML_DSA_KEY_PAIR_GEN,
+                KeyFamily::Rsa => CKM_RSA_PKCS_KEY_PAIR_GEN,
+                KeyFamily::Ed25519 => CKM_EC_EDWARDS_KEY_PAIR_GEN,
             }),
             CKA_LABEL => Value::Bytes(info.label.as_bytes().to_vec()),
             CKA_ID => Value::Bytes(info.key_id.clone()),
@@ -213,10 +236,12 @@ impl Object {
             CKA_SEED if private && lattice => Value::Sensitive,
             CKA_PARAMETER_SET if lattice => parameter_set(info.kind).map_or(Value::Absent, number),
 
-            CKA_ENCRYPT if !private => boolean(secret && usage.encrypt),
+            // An RSA key pair encrypts with its public half and decrypts
+            // with its private one.
+            CKA_ENCRYPT if !private => boolean((secret || rsa) && usage.encrypt),
             CKA_WRAP if !private => boolean(secret && usage.wrap),
             CKA_VERIFY if !private => boolean(public && usage.verify),
-            CKA_DECRYPT if !public => boolean(secret && usage.decrypt),
+            CKA_DECRYPT if !public => boolean((secret || rsa) && usage.decrypt),
             CKA_UNWRAP if !public => boolean(secret && usage.unwrap),
             CKA_SIGN if !public => boolean(private && usage.sign),
             CKA_SIGN_RECOVER | CKA_ALWAYS_AUTHENTICATE if private => boolean(false),
@@ -224,10 +249,24 @@ impl Object {
             CKA_TRUSTED if !private => boolean(false),
 
             CKA_VALUE_LEN if secret => number(AES_KEY_LEN),
-            CKA_EC_PARAMS if elliptic => {
+            CKA_EC_PARAMS if elliptic || edwards => {
                 curve_oid(info.kind).map_or(Value::Absent, |oid| Value::Bytes(oid.to_vec()))
             }
-            CKA_EC_POINT if public && elliptic => ec_point(&info.public),
+            CKA_EC_POINT if public && (elliptic || edwards) => ec_point(&info.public),
+
+            // Both halves of an RSA pair show the public values.
+            CKA_MODULUS if rsa => Value::Bytes(info.public.clone()),
+            CKA_MODULUS_BITS if rsa => info
+                .kind
+                .rsa_bits()
+                .map_or(Value::Absent, |bits| number(bits as CK_ULONG)),
+            CKA_PUBLIC_EXPONENT if rsa => Value::Bytes(public_exponent()),
+            CKA_PRIVATE_EXPONENT | CKA_PRIME_1 | CKA_PRIME_2 | CKA_EXPONENT_1 | CKA_EXPONENT_2
+            | CKA_COEFFICIENT
+                if private && rsa =>
+            {
+                Value::Sensitive
+            }
             _ => Value::Absent,
         }
     }
@@ -288,6 +327,8 @@ pub struct Spec {
     pub value_len: Option<CK_ULONG>,
     pub ec_params: Option<Vec<u8>>,
     pub parameter_set: Option<CK_ULONG>,
+    pub modulus_bits: Option<CK_ULONG>,
+    pub public_exponent: Option<Vec<u8>>,
 }
 
 fn read_bool(value: &[u8]) -> Result<bool, CK_RV> {
@@ -360,6 +401,8 @@ impl Spec {
                 CKA_VALUE_LEN => spec.value_len = Some(read_number(value)?),
                 CKA_EC_PARAMS => spec.ec_params = Some(value.to_vec()),
                 CKA_PARAMETER_SET => spec.parameter_set = Some(read_number(value)?),
+                CKA_MODULUS_BITS => spec.modulus_bits = Some(read_number(value)?),
+                CKA_PUBLIC_EXPONENT => spec.public_exponent = Some(value.to_vec()),
 
                 // Asking for less protection than the token gives is allowed.
                 // See the module comment.
@@ -397,6 +440,8 @@ impl Spec {
         if self.key_type.is_some_and(|kind| kind != CKK_AES)
             || self.ec_params.is_some()
             || self.parameter_set.is_some()
+            || self.modulus_bits.is_some()
+            || self.public_exponent.is_some()
         {
             return Err(CKR_TEMPLATE_INCONSISTENT);
         }
@@ -424,23 +469,31 @@ impl Spec {
         ))
     }
 
-    /// What the two templates of a signing key pair agree on: the label,
-    /// the identifier and the usage. The pair is one key on the device, so
-    /// it has one label and one identifier.
+    /// What the two templates of a key pair agree on: the label, the
+    /// identifier and the usage. The pair is one key on the device, so it
+    /// has one label and one identifier. Only an RSA pair encrypts, with its
+    /// public half, and decrypts, with its private one; no pair wraps.
     fn pair(
         public: &mut Self,
         private: &mut Self,
         key_type: CK_ULONG,
     ) -> Result<(String, Vec<u8>, Usage), CK_RV> {
+        let rsa = key_type == CKK_RSA;
         for spec in [&*public, &*private] {
             if spec.key_type.is_some_and(|kind| kind != key_type) || spec.value_len.is_some() {
                 return Err(CKR_TEMPLATE_INCONSISTENT);
             }
-            if Self::any(&[spec.encrypt, spec.decrypt, spec.wrap, spec.unwrap]) {
+            if !rsa && (spec.modulus_bits.is_some() || spec.public_exponent.is_some()) {
+                return Err(CKR_TEMPLATE_INCONSISTENT);
+            }
+            if Self::any(&[spec.wrap, spec.unwrap]) {
+                return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+            }
+            if !rsa && Self::any(&[spec.encrypt, spec.decrypt]) {
                 return Err(CKR_ATTRIBUTE_VALUE_INVALID);
             }
         }
-        if Self::any(&[public.sign, private.verify]) {
+        if Self::any(&[public.sign, private.verify, public.decrypt, private.encrypt]) {
             return Err(CKR_TEMPLATE_INCONSISTENT);
         }
         fn agreed<T: PartialEq + Default>(a: Option<T>, b: Option<T>) -> Result<T, CK_RV> {
@@ -452,6 +505,8 @@ impl Spec {
         let usage = Usage {
             sign: private.sign.unwrap_or(true),
             verify: public.verify.unwrap_or(true),
+            encrypt: public.encrypt.unwrap_or(false),
+            decrypt: private.decrypt.unwrap_or(false),
             ..Usage::default()
         };
         Ok((
@@ -494,6 +549,62 @@ impl Spec {
             (a, b) => a.or(b).ok_or(CKR_TEMPLATE_INCOMPLETE)?,
         };
         Ok((kind_from_parameter_set(set)?, label, key_id, usage))
+    }
+
+    /// The device request for an RSA pair. The modulus length normally
+    /// comes in the public template and must be 3072 or 4096. A public
+    /// exponent, if given, must be 65537.
+    pub fn rsa_pair(
+        mut public: Self,
+        mut private: Self,
+    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        let (label, key_id, usage) = Self::pair(&mut public, &mut private, CKK_RSA)?;
+        for spec in [&public, &private] {
+            if spec.ec_params.is_some() || spec.parameter_set.is_some() {
+                return Err(CKR_TEMPLATE_INCONSISTENT);
+            }
+        }
+        let bits = match (public.modulus_bits, private.modulus_bits) {
+            (Some(a), Some(b)) if a != b => return Err(CKR_TEMPLATE_INCONSISTENT),
+            (a, b) => a.or(b).ok_or(CKR_TEMPLATE_INCOMPLETE)?,
+        };
+        let kind = match bits {
+            3072 => KeyKind::Rsa3072,
+            4096 => KeyKind::Rsa4096,
+            _ => return Err(CKR_KEY_SIZE_RANGE),
+        };
+        for exponent in [&public.public_exponent, &private.public_exponent]
+            .into_iter()
+            .flatten()
+        {
+            let start = exponent
+                .iter()
+                .position(|&b| b != 0)
+                .unwrap_or(exponent.len());
+            if exponent[start..] != public_exponent() {
+                return Err(CKR_ATTRIBUTE_VALUE_INVALID);
+            }
+        }
+        Ok((kind, label, key_id, usage))
+    }
+
+    /// The device request for an Ed25519 pair. The curve comes in the public
+    /// template.
+    pub fn ed25519_pair(
+        mut public: Self,
+        mut private: Self,
+    ) -> Result<(KeyKind, String, Vec<u8>, Usage), CK_RV> {
+        let (label, key_id, usage) = Self::pair(&mut public, &mut private, CKK_EC_EDWARDS)?;
+        if private.ec_params.is_some()
+            || public.parameter_set.is_some()
+            || private.parameter_set.is_some()
+        {
+            return Err(CKR_TEMPLATE_INCONSISTENT);
+        }
+        if !is_ed25519(&public.ec_params.ok_or(CKR_TEMPLATE_INCOMPLETE)?) {
+            return Err(CKR_CURVE_NOT_SUPPORTED);
+        }
+        Ok((KeyKind::Ed25519, label, key_id, usage))
     }
 }
 
@@ -657,13 +768,13 @@ mod tests {
             )
         };
         let (kind, label, key_id, usage) = pair(
-            &[(CKA_EC_PARAMS, OID_P256), (CKA_LABEL, b"leaf")],
+            &[(CKA_EC_PARAMS, OID_P384), (CKA_LABEL, b"leaf")],
             &[(CKA_TOKEN, TRUE), (CKA_ID, &[7])],
         )
         .unwrap();
         assert_eq!(
             (kind, label.as_str(), key_id),
-            (KeyKind::EcP256, "leaf", vec![7])
+            (KeyKind::EcP384, "leaf", vec![7])
         );
         assert!(usage.sign && usage.verify);
 
@@ -671,6 +782,12 @@ mod tests {
         assert_eq!(pair(&[], private).err(), Some(CKR_TEMPLATE_INCOMPLETE));
         assert_eq!(
             pair(&[(CKA_EC_PARAMS, &[6, 1, 1])], private).err(),
+            Some(CKR_CURVE_NOT_SUPPORTED)
+        );
+        // P-256 is no longer supported.
+        let p256 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+        assert_eq!(
+            pair(&[(CKA_EC_PARAMS, &p256)], private).err(),
             Some(CKR_CURVE_NOT_SUPPORTED)
         );
         assert_eq!(
@@ -742,7 +859,7 @@ mod tests {
         // an elliptic-curve one.
         assert_eq!(
             pair(
-                &[(CKA_PARAMETER_SET, &set87), (CKA_EC_PARAMS, OID_P256)],
+                &[(CKA_PARAMETER_SET, &set87), (CKA_EC_PARAMS, OID_P384)],
                 private
             )
             .err(),
@@ -750,12 +867,188 @@ mod tests {
         );
         let ec = Spec::ec_pair(
             Spec::parse(
-                &[(CKA_EC_PARAMS, OID_P256), (CKA_PARAMETER_SET, &set87)],
+                &[(CKA_EC_PARAMS, OID_P384), (CKA_PARAMETER_SET, &set87)],
                 Class::Public,
             )
             .unwrap(),
             Spec::parse(private, Class::Private).unwrap(),
         );
         assert_eq!(ec.err(), Some(CKR_TEMPLATE_INCONSISTENT));
+    }
+
+    fn rsa_info(kind: KeyKind) -> ObjectInfo {
+        ObjectInfo {
+            handle: 8,
+            kind,
+            label: "tls".into(),
+            key_id: vec![3],
+            usage: Usage {
+                sign: true,
+                verify: true,
+                decrypt: true,
+                encrypt: true,
+                ..Usage::default()
+            },
+            public: vec![0xC1; 384],
+        }
+    }
+
+    #[test]
+    fn rsa_objects() {
+        let objects = objects_of(rsa_info(KeyKind::Rsa3072));
+        let (private, public) = (&objects[0], &objects[1]);
+        for object in [private, public] {
+            assert_eq!(object.attribute(CKA_KEY_TYPE), number(CKK_RSA));
+            assert_eq!(object.attribute(CKA_MODULUS), Value::Bytes(vec![0xC1; 384]));
+            assert_eq!(object.attribute(CKA_MODULUS_BITS), number(3072));
+            assert_eq!(
+                object.attribute(CKA_PUBLIC_EXPONENT),
+                Value::Bytes(vec![1, 0, 1])
+            );
+            assert_eq!(object.attribute(CKA_EC_POINT), Value::Absent);
+        }
+        assert_eq!(private.attribute(CKA_DECRYPT), boolean(true));
+        assert_eq!(private.attribute(CKA_ENCRYPT), Value::Absent);
+        assert_eq!(public.attribute(CKA_ENCRYPT), boolean(true));
+        assert_eq!(public.attribute(CKA_DECRYPT), Value::Absent);
+        for secret in [CKA_PRIVATE_EXPONENT, CKA_PRIME_1, CKA_COEFFICIENT] {
+            assert_eq!(private.attribute(secret), Value::Sensitive);
+            assert_eq!(public.attribute(secret), Value::Absent);
+        }
+        assert_eq!(
+            private.attribute(CKA_KEY_GEN_MECHANISM),
+            number(CKM_RSA_PKCS_KEY_PAIR_GEN)
+        );
+    }
+
+    #[test]
+    fn rsa_templates() {
+        let pair = |public: &[(CK_ATTRIBUTE_TYPE, &[u8])],
+                    private: &[(CK_ATTRIBUTE_TYPE, &[u8])]| {
+            Spec::rsa_pair(
+                Spec::parse(public, Class::Public)?,
+                Spec::parse(private, Class::Private)?,
+            )
+        };
+        let (bits3072, bits4096, bits2048) = (
+            (3072 as CK_ULONG).to_ne_bytes(),
+            (4096 as CK_ULONG).to_ne_bytes(),
+            (2048 as CK_ULONG).to_ne_bytes(),
+        );
+        let private: &[(CK_ATTRIBUTE_TYPE, &[u8])] = &[(CKA_TOKEN, TRUE), (CKA_DECRYPT, TRUE)];
+        let (kind, _, _, usage) = pair(
+            &[
+                (CKA_MODULUS_BITS, &bits4096),
+                (CKA_PUBLIC_EXPONENT, &[1, 0, 1]),
+                (CKA_ENCRYPT, TRUE),
+            ],
+            private,
+        )
+        .unwrap();
+        assert_eq!(kind, KeyKind::Rsa4096);
+        assert!(usage.sign && usage.verify && usage.encrypt && usage.decrypt && !usage.wrap);
+        // Without asking, the pair only signs.
+        let (kind, _, _, usage) =
+            pair(&[(CKA_MODULUS_BITS, &bits3072)], &[(CKA_TOKEN, TRUE)]).unwrap();
+        assert_eq!(kind, KeyKind::Rsa3072);
+        assert!(usage.sign && !usage.decrypt);
+        // A leading zero in the exponent is the same number.
+        assert!(
+            pair(
+                &[
+                    (CKA_MODULUS_BITS, &bits3072),
+                    (CKA_PUBLIC_EXPONENT, &[0, 1, 0, 1])
+                ],
+                private
+            )
+            .is_ok()
+        );
+
+        assert_eq!(pair(&[], private).err(), Some(CKR_TEMPLATE_INCOMPLETE));
+        assert_eq!(
+            pair(&[(CKA_MODULUS_BITS, &bits2048)], private).err(),
+            Some(CKR_KEY_SIZE_RANGE)
+        );
+        assert_eq!(
+            pair(
+                &[(CKA_MODULUS_BITS, &bits3072), (CKA_PUBLIC_EXPONENT, &[3])],
+                private
+            )
+            .err(),
+            Some(CKR_ATTRIBUTE_VALUE_INVALID)
+        );
+        assert_eq!(
+            pair(&[(CKA_MODULUS_BITS, &bits3072), (CKA_WRAP, TRUE)], private).err(),
+            Some(CKR_ATTRIBUTE_VALUE_INVALID)
+        );
+        assert_eq!(
+            pair(
+                &[(CKA_MODULUS_BITS, &bits3072)],
+                &[(CKA_TOKEN, TRUE), (CKA_ENCRYPT, TRUE)]
+            )
+            .err(),
+            Some(CKR_TEMPLATE_INCONSISTENT)
+        );
+        // RSA attributes have no place in another kind of pair.
+        let ec = Spec::ec_pair(
+            Spec::parse(
+                &[(CKA_EC_PARAMS, OID_P384), (CKA_MODULUS_BITS, &bits3072)],
+                Class::Public,
+            )
+            .unwrap(),
+            Spec::parse(&[(CKA_TOKEN, TRUE)], Class::Private).unwrap(),
+        );
+        assert_eq!(ec.err(), Some(CKR_TEMPLATE_INCONSISTENT));
+        // Encryption is for RSA only.
+        let ec = Spec::ec_pair(
+            Spec::parse(
+                &[(CKA_EC_PARAMS, OID_P384), (CKA_ENCRYPT, TRUE)],
+                Class::Public,
+            )
+            .unwrap(),
+            Spec::parse(&[(CKA_TOKEN, TRUE)], Class::Private).unwrap(),
+        );
+        assert_eq!(ec.err(), Some(CKR_ATTRIBUTE_VALUE_INVALID));
+    }
+
+    #[test]
+    fn ed25519_objects_and_templates() {
+        let info = ObjectInfo {
+            kind: KeyKind::Ed25519,
+            public: vec![5; 32],
+            ..ec_info()
+        };
+        let objects = objects_of(info);
+        let (private, public) = (&objects[0], &objects[1]);
+        assert_eq!(private.attribute(CKA_KEY_TYPE), number(CKK_EC_EDWARDS));
+        assert_eq!(
+            public.attribute(CKA_EC_PARAMS),
+            Value::Bytes(OID_ED25519.to_vec())
+        );
+        let Value::Bytes(point) = public.attribute(CKA_EC_POINT) else {
+            panic!("expected a point");
+        };
+        assert_eq!((point[0], point[1], point.len()), (0x04, 32, 34));
+        assert_eq!(private.attribute(CKA_EC_POINT), Value::Absent);
+
+        let pair = |public: &[(CK_ATTRIBUTE_TYPE, &[u8])]| {
+            Spec::ed25519_pair(
+                Spec::parse(public, Class::Public)?,
+                Spec::parse(&[(CKA_TOKEN, TRUE)], Class::Private)?,
+            )
+        };
+        for params in [OID_ED25519, NAME_ED25519, b"edwards25519"] {
+            let (kind, ..) = pair(&[(CKA_EC_PARAMS, params)]).unwrap();
+            assert_eq!(kind, KeyKind::Ed25519);
+        }
+        // Ed448's identifier, and an ordinary curve.
+        let ed448 = [0x06, 0x03, 0x2B, 0x65, 0x71];
+        for params in [&ed448[..], OID_P384] {
+            assert_eq!(
+                pair(&[(CKA_EC_PARAMS, params)]).err(),
+                Some(CKR_CURVE_NOT_SUPPORTED)
+            );
+        }
+        assert_eq!(pair(&[]).err(), Some(CKR_TEMPLATE_INCOMPLETE));
     }
 }

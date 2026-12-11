@@ -185,7 +185,7 @@ fn bring_up() {
 fn self_test(names: &xous_names::XousNames) {
     use std::time::{Duration, Instant};
 
-    use baohsm_proto::message::{KeyKind, Request, Response, Role, Usage};
+    use baohsm_proto::message::{HashAlg, KeyKind, Request, Response, Role, Usage};
 
     let mut hsm = Hsm::new(
         platform::Chip::new(names),
@@ -242,7 +242,6 @@ fn self_test(names: &xous_names::XousNames) {
     };
     for (name, kind, len) in [
         ("P-384", KeyKind::EcP384, 48usize),
-        ("P-256", KeyKind::EcP256, 32),
         ("P-521", KeyKind::EcP521, 64),
     ] {
         let key = handle(step(
@@ -262,6 +261,62 @@ fn self_test(names: &xous_names::XousNames) {
             },
         );
     }
+    let key = handle(step(
+        "Ed25519 key",
+        Request::GenerateKey {
+            kind: KeyKind::Ed25519,
+            label: "Ed25519".into(),
+            key_id: vec![1],
+            usage: sign,
+        },
+    ));
+    step(
+        "Ed25519 sign",
+        Request::Ed25519Sign {
+            handle: key,
+            message: vec![1; 600],
+        },
+    );
+    // Making the key takes about a minute. The ciphertext is not one the
+    // key made, so the decryption is refused, but only after the private
+    // operation it times.
+    let key = handle(step(
+        "RSA-3072 key",
+        Request::GenerateKey {
+            kind: KeyKind::Rsa3072,
+            label: "RSA-3072".into(),
+            key_id: vec![1],
+            usage: Usage {
+                decrypt: true,
+                ..sign
+            },
+        },
+    ));
+    step(
+        "RSA-3072 PKCS#1 v1.5 sign",
+        Request::RsaPkcs1Sign {
+            handle: key,
+            data: vec![1; 51],
+        },
+    );
+    step(
+        "RSA-3072 PSS sign",
+        Request::RsaPssSign {
+            handle: key,
+            hash: HashAlg::Sha256,
+            salt_len: 32,
+            digest: vec![1; 32],
+        },
+    );
+    step(
+        "RSA-3072 OAEP decrypt (refused)",
+        Request::RsaOaepDecrypt {
+            handle: key,
+            hash: HashAlg::Sha256,
+            label: vec![],
+            ciphertext: vec![1; 384],
+        },
+    );
     for round in 0..2u8 {
         for (name, kind) in [
             ("ML-DSA-44", KeyKind::MlDsa44),

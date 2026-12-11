@@ -64,3 +64,11 @@ rev = "d753d350317f54871331931514bdaca5e9322052"
 opt-level = "s"
 lto = true
 codegen-units = 1
+
+# RSA's timings on the chip were measured with its big-number arithmetic at
+# full optimisation; the rest of the image is built for size.
+[profile.release.package.rsa]
+opt-level = 3
+
+[profile.release.package.crypto-bigint]
+opt-level = 3

@@ -35,6 +35,7 @@ use zeroize::Zeroizing;
 
 #[cfg(any(test, feature = "emulation"))]
 pub use platform::MemoryKeyStore;
+use platform::PlatformRng;
 pub use platform::{KeyStore, Platform, PlatformError};
 pub use store::SLOTS_USED;
 pub use token::{SO_MAX_TRIES, USER_MAX_TRIES};
@@ -227,6 +228,68 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             Request::RestoreWrite { offset, data } => self.restore_write(offset, data),
             Request::RestoreFinish { passphrase } => self.restore_finish(&passphrase),
             Request::MlDsaSignMu { handle, mu } => self.ml_dsa_sign_mu(handle, &mu),
+            Request::RsaPkcs1Sign { handle, data } => self
+                .key(
+                    handle,
+                    |kind| kind.family() == KeyFamily::Rsa,
+                    |usage| usage.sign,
+                )
+                .and_then(|(kind, key)| {
+                    crypto::rsa_pkcs1_sign(kind, &key, &data, &mut PlatformRng(&mut self.platform))
+                })
+                .map(Response::Data),
+            Request::RsaPssSign {
+                handle,
+                hash,
+                salt_len,
+                digest,
+            } => self
+                .key(
+                    handle,
+                    |kind| kind.family() == KeyFamily::Rsa,
+                    |usage| usage.sign,
+                )
+                .and_then(|(kind, key)| {
+                    crypto::rsa_pss_sign(
+                        kind,
+                        &key,
+                        hash,
+                        usize::from(salt_len),
+                        &digest,
+                        &mut PlatformRng(&mut self.platform),
+                    )
+                })
+                .map(Response::Data),
+            Request::RsaOaepDecrypt {
+                handle,
+                hash,
+                label,
+                ciphertext,
+            } => self
+                .key(
+                    handle,
+                    |kind| kind.family() == KeyFamily::Rsa,
+                    |usage| usage.decrypt,
+                )
+                .and_then(|(kind, key)| {
+                    crypto::rsa_oaep_decrypt(
+                        kind,
+                        &key,
+                        hash,
+                        &label,
+                        &ciphertext,
+                        &mut PlatformRng(&mut self.platform),
+                    )
+                })
+                .map(Response::Data),
+            Request::Ed25519Sign { handle, message } => self
+                .key(
+                    handle,
+                    |kind| kind.family() == KeyFamily::Ed25519,
+                    |usage| usage.sign,
+                )
+                .and_then(|(_, key)| crypto::ed25519_sign(&key, &message))
+                .map(Response::Data),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -486,33 +549,41 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         if label.len() > MAX_OBJECT_LABEL_LEN || key_id.len() > MAX_KEY_ID_LEN {
             return Err(ErrorCode::InvalidArgument);
         }
+        // Also refuses the kinds the device no longer makes.
         if !objects::usage_fits(kind, &usage) {
             return Err(ErrorCode::InvalidArgument);
         }
-        if self.objects.is_full() {
+        // Checked first: an RSA key takes minutes to make.
+        if !self.objects.has_room([(kind, label.len(), key_id.len())]) {
             return Err(ErrorCode::StorageFull);
         }
 
-        // Random bytes are a valid elliptic-curve private key unless they are
-        // zero or not below the group order. Drawing again in that rare case
-        // keeps the key uniform.
-        let mut secret = Zeroizing::new(vec![0u8; objects::secret_len(kind)]);
-        let mut public = None;
-        for _ in 0..8 {
-            self.platform
-                .fill_random(&mut secret)
-                .map_err(|_| ErrorCode::Device)?;
-            // A P-521 key is 521 bits in 66 bytes. Clearing the seven spare
-            // bits leaves a uniform 521-bit number.
-            if kind == KeyKind::EcP521 {
-                secret[0] &= 1;
+        let (secret, public) = if kind.family() == KeyFamily::Rsa {
+            let secret = crypto::rsa_generate(kind, &mut PlatformRng(&mut self.platform))?;
+            let public = objects::public_part(kind, &secret).ok_or(ErrorCode::Device)?;
+            (secret, public)
+        } else {
+            // Random bytes are a valid key of the other kinds, except for an
+            // elliptic-curve key that is zero or not below the group order.
+            // Drawing again in that rare case keeps the key uniform.
+            let mut secret = Zeroizing::new(vec![0u8; objects::secret_len(kind)]);
+            let mut public = None;
+            for _ in 0..8 {
+                self.platform
+                    .fill_random(&mut secret)
+                    .map_err(|_| ErrorCode::Device)?;
+                // A P-521 key is 521 bits in 66 bytes. Clearing the seven
+                // spare bits leaves a uniform 521-bit number.
+                if kind == KeyKind::EcP521 {
+                    secret[0] &= 1;
+                }
+                public = objects::public_part(kind, &secret);
+                if public.is_some() {
+                    break;
+                }
             }
-            public = objects::public_part(kind, &secret);
-            if public.is_some() {
-                break;
-            }
-        }
-        let public = public.ok_or(ErrorCode::Device)?;
+            (secret, public.ok_or(ErrorCode::Device)?)
+        };
 
         let state = self.state_mut()?;
         let handle = state.last_handle.checked_add(1).ok_or(ErrorCode::Device)?;
@@ -773,7 +844,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 Err(_) => missing.push((info, &entry.secret)),
             }
         }
-        if self.objects.free() < missing.len() {
+        let room = missing
+            .iter()
+            .map(|(info, _)| (info.kind, info.label.len(), info.key_id.len()));
+        if !self.objects.has_room(room) {
             return Err(ErrorCode::StorageFull);
         }
         let token_key = self.require_officer()?.clone();
@@ -807,7 +881,7 @@ mod tests {
 
     struct TestPlatform {
         rng_ok: bool,
-        next: u8,
+        next: u64,
     }
 
     impl Platform for TestPlatform {
@@ -824,10 +898,14 @@ mod tests {
             if !self.rng_ok {
                 return Err(PlatformError);
             }
-            for byte in buf {
-                self.next = self.next.wrapping_add(1);
-                *byte = self.next;
-            }
+            // A counter run through SHAKE256: repeatable, and random enough
+            // for RSA key generation, which a bare counter is not.
+            use shake::{ExtendableOutput, Shake256, Update, XofReader};
+            self.next = self.next.wrapping_add(1);
+            let mut hasher = Shake256::default();
+            hasher.update(b"baohsm test randomness");
+            hasher.update(&self.next.to_le_bytes());
+            hasher.finalize_xof().read(buf);
             Ok(())
         }
     }
@@ -1373,17 +1451,21 @@ mod tests {
         assert_eq!(aes.key_id, [0xAB]);
         assert!(aes.public.is_empty() && aes.usage.encrypt && !aes.usage.sign);
 
-        let p256 = object(generate(&mut hsm, KeyKind::EcP256, "leaf"));
-        assert_eq!((p256.handle, p256.public.len(), p256.public[0]), (2, 65, 4));
+        let ed = object(generate(&mut hsm, KeyKind::Ed25519, "leaf"));
+        assert_eq!((ed.handle, ed.public.len()), (2, 32));
         let p384 = object(generate(&mut hsm, KeyKind::EcP384, "ca"));
         assert_eq!((p384.handle, p384.public.len(), p384.public[0]), (3, 97, 4));
+        // An RSA key's public part is its modulus, whose top bit is set.
+        let rsa = object(generate(&mut hsm, KeyKind::Rsa3072, "tls"));
+        assert_eq!((rsa.handle, rsa.public.len()), (4, 384));
+        assert!(rsa.public[0] & 0x80 != 0);
 
         assert_eq!(
             hsm.handle(Request::ListObjects),
-            Response::ObjectHandles(vec![1, 2, 3])
+            Response::ObjectHandles(vec![1, 2, 3, 4])
         );
         assert_eq!(object(hsm.handle(Request::GetObject { handle: 3 })), p384);
-        assert_eq!(status(&mut hsm).objects, 3);
+        assert_eq!(status(&mut hsm).objects, 4);
     }
 
     #[test]
@@ -1418,6 +1500,19 @@ mod tests {
         );
         assert_eq!(
             hsm.handle(request(KeyKind::Aes256, "k", vec![0; 33], encrypt)),
+            invalid
+        );
+        // P-256 is no longer made, and RSA keys do not wrap.
+        assert_eq!(
+            hsm.handle(request(KeyKind::RetiredEcP256, "k", vec![], sign)),
+            invalid
+        );
+        let wrap = Usage {
+            wrap: true,
+            ..Usage::default()
+        };
+        assert_eq!(
+            hsm.handle(request(KeyKind::Rsa3072, "k", vec![], wrap)),
             invalid
         );
         assert_eq!(status(&mut hsm).objects, 0);
@@ -1494,6 +1589,223 @@ mod tests {
         );
     }
 
+    /// An RSA key with every usage the token allows for one.
+    fn rsa_key(hsm: &mut TestHsm, kind: KeyKind, label: &str) -> ObjectInfo {
+        object(hsm.handle(Request::GenerateKey {
+            kind,
+            label: label.into(),
+            key_id: vec![],
+            usage: Usage {
+                sign: true,
+                verify: true,
+                encrypt: true,
+                decrypt: true,
+                ..Usage::default()
+            },
+        }))
+    }
+
+    fn rsa_public(key: &ObjectInfo) -> rsa::PublicKey {
+        use rsa::BoxedUint;
+        let bits = key.kind.rsa_bits().unwrap() as u32;
+        let n = BoxedUint::from_be_slice(&key.public, bits).unwrap();
+        let e = BoxedUint::from(message::RSA_PUBLIC_EXPONENT);
+        rsa::PublicKey::new(n, e).unwrap()
+    }
+
+    #[test]
+    fn rsa_keys_sign_and_decrypt() {
+        use message::HashAlg;
+        use rsa::{Oaep, Pkcs1v15Sign, Pss};
+        let mut hsm = unlocked();
+        let key = rsa_key(&mut hsm, KeyKind::Rsa4096, "ca");
+        let public = rsa_public(&key);
+
+        // A SHA-256 DigestInfo, as the host builds it.
+        let mut info = vec![
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        info.extend_from_slice(&[7; 32]);
+        let request = Request::RsaPkcs1Sign {
+            handle: key.handle,
+            data: info.clone(),
+        };
+        let Response::Data(signature) = hsm.handle(request) else {
+            panic!("expected a signature");
+        };
+        assert_eq!(signature.len(), 512);
+        assert!(
+            public
+                .verify(Pkcs1v15Sign::new_unprefixed(), &info, &signature)
+                .is_ok()
+        );
+
+        let request = Request::RsaPssSign {
+            handle: key.handle,
+            hash: HashAlg::Sha384,
+            salt_len: 48,
+            digest: vec![9; 48],
+        };
+        let Response::Data(signature) = hsm.handle(request) else {
+            panic!("expected a signature");
+        };
+        let scheme = Pss::<sha2::Sha384>::new_with_salt(48);
+        assert!(public.verify(scheme, &[9; 48], &signature).is_ok());
+
+        let mut rng = platform();
+        let ciphertext = public
+            .encrypt(
+                &mut PlatformRng(&mut rng),
+                Oaep::<sha2::Sha256>::new_with_label(b"label".to_vec()),
+                b"a wrapped key",
+            )
+            .unwrap();
+        let decrypt = |label: &[u8], ciphertext: &[u8]| Request::RsaOaepDecrypt {
+            handle: key.handle,
+            hash: HashAlg::Sha256,
+            label: label.to_vec(),
+            ciphertext: ciphertext.to_vec(),
+        };
+        assert_eq!(
+            hsm.handle(decrypt(b"label", &ciphertext)),
+            Response::Data(b"a wrapped key".to_vec())
+        );
+        assert_eq!(
+            hsm.handle(decrypt(b"other", &ciphertext)),
+            error(ErrorCode::DecryptFailed)
+        );
+
+        // The key takes more than one block, and comes back whole.
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            object(hsm.handle(Request::GetObject { handle: key.handle })),
+            key
+        );
+        assert_eq!(
+            hsm.handle(decrypt(b"label", &ciphertext)),
+            Response::Data(b"a wrapped key".to_vec())
+        );
+    }
+
+    #[test]
+    fn rsa_and_ed25519_check_kind_and_usage() {
+        use message::HashAlg;
+        let mut hsm = unlocked();
+        let signer = object(generate(&mut hsm, KeyKind::Rsa3072, "sign only")).handle;
+        let ed = object(generate(&mut hsm, KeyKind::Ed25519, "ed")).handle;
+        let decrypt = |handle| Request::RsaOaepDecrypt {
+            handle,
+            hash: HashAlg::Sha256,
+            label: vec![],
+            ciphertext: vec![1; 384],
+        };
+        assert_eq!(
+            hsm.handle(decrypt(signer)),
+            error(ErrorCode::KeyNotPermitted)
+        );
+        assert_eq!(hsm.handle(decrypt(ed)), error(ErrorCode::KeyTypeMismatch));
+        let pkcs1 = |handle| Request::RsaPkcs1Sign {
+            handle,
+            data: vec![1; 32],
+        };
+        assert!(matches!(hsm.handle(pkcs1(signer)), Response::Data(_)));
+        assert_eq!(hsm.handle(pkcs1(ed)), error(ErrorCode::KeyTypeMismatch));
+
+        let ed_sign = |handle, message: &[u8]| Request::Ed25519Sign {
+            handle,
+            message: message.to_vec(),
+        };
+        let Response::Data(signature) = hsm.handle(ed_sign(ed, b"message")) else {
+            panic!("expected a signature");
+        };
+        assert_eq!(signature.len(), 64);
+        assert_eq!(
+            hsm.handle(ed_sign(signer, b"message")),
+            error(ErrorCode::KeyTypeMismatch)
+        );
+        let ecdsa = Request::EcdsaSign {
+            handle: ed,
+            digest: vec![1; 32],
+        };
+        assert_eq!(hsm.handle(ecdsa), error(ErrorCode::KeyTypeMismatch));
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            hsm.handle(ed_sign(ed, b"message")),
+            error(ErrorCode::NotLoggedIn)
+        );
+    }
+
+    #[test]
+    fn room_is_checked_before_a_key_is_made() {
+        let mut hsm = unlocked();
+        let blocks = (hsm.keystore.slot_count() - SLOTS_USED) / objects::OBJECT_SLOTS;
+        // Leave two free blocks at the end: room for an RSA-3072 key with a
+        // short label, not for an RSA-4096 key.
+        for _ in 0..blocks - 2 {
+            object(generate(&mut hsm, KeyKind::Aes256, "k"));
+        }
+        let handles = status(&mut hsm).objects;
+        assert_eq!(
+            generate(&mut hsm, KeyKind::Rsa4096, "k"),
+            error(ErrorCode::StorageFull)
+        );
+        let rsa = object(generate(&mut hsm, KeyKind::Rsa3072, "k"));
+        assert_eq!(rsa.handle, u32::from(handles) + 1);
+        assert_eq!(
+            generate(&mut hsm, KeyKind::Aes256, "k"),
+            error(ErrorCode::StorageFull)
+        );
+        // Freeing a block in the middle makes room for one block, not two.
+        assert_eq!(
+            hsm.handle(Request::DestroyObject { handle: 5 }),
+            Response::Ok
+        );
+        assert_eq!(
+            generate(&mut hsm, KeyKind::Rsa3072, "k"),
+            error(ErrorCode::StorageFull)
+        );
+        assert!(matches!(
+            generate(&mut hsm, KeyKind::Aes256, "k"),
+            Response::Object(_)
+        ));
+    }
+
+    #[test]
+    fn a_damaged_long_key_frees_only_its_own_blocks() {
+        let mut hsm = unlocked();
+        generate(&mut hsm, KeyKind::Aes256, "a");
+        let rsa = rsa_key(&mut hsm, KeyKind::Rsa4096, "long");
+        generate(&mut hsm, KeyKind::Aes256, "c");
+        // The RSA key covers blocks 1 to 3. Make its length claim far more,
+        // over the next key, as a torn write could.
+        let slot = SLOTS_USED + objects::OBJECT_SLOTS;
+        let mut data = hsm.keystore.read_slot(slot).unwrap();
+        data[..2].copy_from_slice(&3000u16.to_le_bytes());
+        hsm.keystore.write_slot(slot, &data).unwrap();
+
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 3])
+        );
+        assert_eq!(
+            hsm.handle(Request::GetObject { handle: rsa.handle }),
+            error(ErrorCode::ObjectNotFound)
+        );
+        // Its blocks are free again.
+        let again = rsa_key(&mut hsm, KeyKind::Rsa4096, "again");
+        assert_eq!(again.handle, 4);
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![1, 4, 3])
+        );
+    }
+
     #[test]
     fn a_half_written_key_is_free_space() {
         let mut hsm = unlocked();
@@ -1524,7 +1836,7 @@ mod tests {
     fn reinitialising_destroys_the_keys() {
         let mut hsm = unlocked();
         generate(&mut hsm, KeyKind::Aes256, "a");
-        generate(&mut hsm, KeyKind::EcP256, "b");
+        generate(&mut hsm, KeyKind::Rsa3072, "b");
         let init = Request::InitToken {
             so_pin: SO_PIN.to_vec(),
             label: "again".into(),
@@ -1606,7 +1918,7 @@ mod tests {
     fn encryption_checks_login_key_kind_and_usage() {
         let mut hsm = unlocked();
         let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal")).handle;
-        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let ec = object(generate(&mut hsm, KeyKind::Ed25519, "leaf")).handle;
         let encrypt_only = object(hsm.handle(Request::GenerateKey {
             kind: KeyKind::Aes256,
             label: "one way".into(),
@@ -1654,7 +1966,7 @@ mod tests {
         let aes = object(generate(&mut hsm, KeyKind::Aes256, "seal")).handle;
         let ec = object(generate(&mut hsm, KeyKind::EcP384, "ca"));
         let verify_only = object(hsm.handle(Request::GenerateKey {
-            kind: KeyKind::EcP256,
+            kind: KeyKind::EcP384,
             label: "no signing".into(),
             key_id: vec![],
             usage: Usage {
@@ -1729,7 +2041,7 @@ mod tests {
         let mut hsm = unlocked();
         let key = object(generate(&mut hsm, KeyKind::MlDsa65, "pq-ca"));
         assert_eq!(key.public.len(), 1952);
-        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let ec = object(generate(&mut hsm, KeyKind::Ed25519, "leaf")).handle;
         let sign = |hsm: &mut TestHsm, handle, message: &[u8]| {
             hsm.handle(Request::MlDsaSign {
                 handle,
@@ -1838,7 +2150,7 @@ mod tests {
         let mut hsm = unlocked();
         let key = object(generate(&mut hsm, KeyKind::MlDsa44, "pq"));
         let other = object(generate(&mut hsm, KeyKind::MlDsa44, "other"));
-        let ec = object(generate(&mut hsm, KeyKind::EcP256, "leaf")).handle;
+        let ec = object(generate(&mut hsm, KeyKind::Ed25519, "leaf")).handle;
         let verify = |key: &ObjectInfo, signature: &Response, message: &[u8], context: &[u8]| {
             let Response::Data(signature) = signature else {
                 panic!("expected a signature, got {signature:?}");
@@ -1973,7 +2285,7 @@ mod tests {
     #[test]
     fn nothing_is_visible_before_the_user_logs_in() {
         let mut hsm = unlocked();
-        generate(&mut hsm, KeyKind::EcP256, "a");
+        generate(&mut hsm, KeyKind::Ed25519, "a");
         assert_eq!(status(&mut hsm).objects, 1);
         assert_eq!(hsm.handle(Request::Logout), Response::Ok);
         assert_eq!(status(&mut hsm).objects, 0);
@@ -2186,12 +2498,14 @@ mod tests {
             KeyKind::EcP384,
             KeyKind::MlDsa44,
             KeyKind::EcP521,
+            KeyKind::Rsa3072,
+            KeyKind::Ed25519,
         ]
         .into_iter()
         .map(|kind| object(generate(&mut hsm, kind, "kept")))
         .collect::<Vec<_>>();
         // A destroyed key stays out of the backup, and its handle unused.
-        let gone = object(generate(&mut hsm, KeyKind::EcP256, "gone"));
+        let gone = object(generate(&mut hsm, KeyKind::Ed25519, "gone"));
         assert_eq!(
             hsm.handle(Request::DestroyObject {
                 handle: gone.handle
@@ -2296,7 +2610,7 @@ mod tests {
 
         // Handles carry on past every handle the first token gave out.
         let next = object(generate(&mut spare, KeyKind::Aes256, "new"));
-        assert_eq!(next.handle, 6);
+        assert_eq!(next.handle, 8);
     }
 
     #[test]

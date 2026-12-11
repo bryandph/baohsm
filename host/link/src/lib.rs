@@ -2,6 +2,7 @@
 //!
 //! Shared by the PKCS#11 module and the `baohsm` tool.
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
@@ -13,13 +14,38 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use baohsm_proto::frame::{Direction, MAX_MESSAGE};
-use baohsm_proto::message::{self, Request, Response};
+use baohsm_proto::message::{self, KeyKind, Request, Response};
 use baohsm_proto::stdio::{default_socket_path, read_message, write_message};
 
 static NEXT_REQUEST_ID: AtomicU16 = AtomicU16::new(1);
 
-/// How long to wait for the device before giving up.
+/// How long to wait for the device before giving up, unless the request
+/// needs longer.
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// An RSA signature or decryption takes up to 3 s on the chip.
+const RSA_TIMEOUT: Duration = Duration::from_secs(30);
+/// RSA key generation searches for primes, so its time varies. On the chip
+/// a 3072-bit key took about a minute, a 4096-bit key five to eight.
+const RSA_3072_KEYGEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const RSA_4096_KEYGEN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// How long the answer to `request` may take.
+fn patience(request: &Request) -> Duration {
+    match request {
+        Request::GenerateKey {
+            kind: KeyKind::Rsa3072,
+            ..
+        } => RSA_3072_KEYGEN_TIMEOUT,
+        Request::GenerateKey {
+            kind: KeyKind::Rsa4096,
+            ..
+        } => RSA_4096_KEYGEN_TIMEOUT,
+        Request::RsaPkcs1Sign { .. }
+        | Request::RsaPssSign { .. }
+        | Request::RsaOaepDecrypt { .. } => RSA_TIMEOUT,
+        _ => TIMEOUT,
+    }
+}
 /// How long to wait for the answer to `Reset`, which the device gives at
 /// once.
 const RESET_TIMEOUT: Duration = Duration::from_secs(2);
@@ -58,7 +84,7 @@ pub enum Link {
 pub struct Serial {
     port: File,
     /// How long a read waits for the device.
-    patience: Duration,
+    patience: Cell<Duration>,
 }
 
 fn check(rv: libc::c_int) -> io::Result<()> {
@@ -123,7 +149,7 @@ impl Serial {
         check(unsafe { libc::tcflush(fd, libc::TCIOFLUSH) })?;
         Ok(Self {
             port,
-            patience: TIMEOUT,
+            patience: Cell::new(TIMEOUT),
         })
     }
 }
@@ -140,7 +166,7 @@ impl Read for &Serial {
             events: libc::POLLIN,
             revents: 0,
         };
-        let deadline = Instant::now() + self.patience;
+        let deadline = Instant::now() + self.patience.get();
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let millis = left.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
@@ -165,7 +191,7 @@ impl Drop for Serial {
     /// The device cannot see the port close, so it is told: otherwise the
     /// login would be left for the next program to open the port.
     fn drop(&mut self) {
-        self.patience = RESET_TIMEOUT;
+        self.patience.set(RESET_TIMEOUT);
         let _ = reset(&*self);
     }
 }
@@ -205,7 +231,7 @@ fn reset(serial: &Serial) -> io::Result<()> {
     (&serial.port).write_all(&[0])?;
     write_message(&mut &serial.port, Direction::Request, id, &body)?;
 
-    let deadline = Instant::now() + serial.patience;
+    let deadline = Instant::now() + serial.patience.get();
     let mut reader = BufReader::new(serial);
     while Instant::now() < deadline {
         match read_message(&mut reader) {
@@ -233,30 +259,46 @@ pub fn connect(target: &Target) -> io::Result<Link> {
             Ok(Link::Socket(stream))
         }
         Target::Serial(path) => {
-            let mut serial = Serial::open(path)?;
+            let serial = Serial::open(path)?;
             // Start clean: end whatever login an earlier program left, and
             // get past anything stale in the stream.
-            serial.patience = RESET_TIMEOUT;
+            serial.patience.set(RESET_TIMEOUT);
             reset(&serial)?;
-            serial.patience = TIMEOUT;
+            serial.patience.set(TIMEOUT);
             Ok(Link::Serial(serial))
         }
     }
 }
 
-/// Encodes a request. `None` means it is larger than one message may be, so
-/// it cannot be sent at all.
-pub fn encode(request: &Request) -> Option<Vec<u8>> {
-    message::encode(request)
-        .ok()
-        .filter(|body| body.len() <= MAX_MESSAGE)
+/// A request ready to send.
+pub struct Encoded {
+    body: Vec<u8>,
+    /// How long its answer may take.
+    patience: Duration,
 }
 
-/// Sends one encoded request and waits for its response. After an error the
-/// link is in an unknown state and must be dropped.
-pub fn call(mut link: &Link, body: &[u8]) -> io::Result<Response> {
+/// Encodes a request. `None` means it is larger than one message may be, so
+/// it cannot be sent at all.
+pub fn encode(request: &Request) -> Option<Encoded> {
+    let body = message::encode(request)
+        .ok()
+        .filter(|body| body.len() <= MAX_MESSAGE)?;
+    Some(Encoded {
+        body,
+        patience: patience(request),
+    })
+}
+
+/// Sends one encoded request and waits for its response, as long as that
+/// kind of request may take. After an error the link is in an unknown state
+/// and must be dropped.
+pub fn call(mut link: &Link, request: &Encoded) -> io::Result<Response> {
+    match link {
+        Link::Socket(stream) => stream.set_read_timeout(Some(request.patience))?,
+        Link::Serial(serial) => serial.patience.set(request.patience),
+    }
     let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-    write_message(&mut link, Direction::Request, id, body)?;
+    write_message(&mut link, Direction::Request, id, &request.body)?;
 
     let reply = read_message(&mut BufReader::new(link))?
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "device closed the link"))?;

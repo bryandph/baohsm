@@ -16,10 +16,11 @@ pkcs11-tool --module libbaohsm_pkcs11.dylib --login --pin <pin> --list-objects
 baohsm holds private CA keys and a secrets-manager unseal key on a Dabao board, behind
 PKCS#11 for software flexibility.
 
-The device generates AES-256, EC P-256/P-384/P-521 and ML-DSA-44/65/87 keys. AES keys
-encrypt and decrypt with AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign with
-ML-DSA. No key leaves the device except in a backup sealed under a passphrase the
-security officer sets.
+The device generates AES-256, EC P-384/P-521, RSA-3072/4096, Ed25519 and
+ML-DSA-44/65/87 keys. AES keys encrypt and decrypt with AES-GCM, EC keys sign with
+ECDSA, RSA keys sign with PKCS#1 v1.5 or PSS and decrypt with OAEP, Ed25519 keys sign
+with EdDSA and ML-DSA keys sign with ML-DSA. No key leaves the device except in a
+backup sealed under a passphrase the security officer sets.
 
 Every key is encrypted under a token key that only a correct PIN opens. On a chip in
 OEM mode, the record that holds the token is wrapped under a master key derived from the
@@ -31,7 +32,7 @@ loaded.
 Early. Runs on the emulator and on a Dabao developer board over USB serial. On the
 board, OpenBao 2.7.3 auto-unseals with a device key, runs an ML-DSA root and
 intermediate CA and signs through transit. Smallstep and step-ca 0.30.2 sign and issue
-certificates with P-384 and P-256 keys on it.
+certificates with a P-384 root and an RSA-3072 intermediate on it.
 
 The collateral hierarchy has been tested with Baochip's published test key: swapping
 in a stock boot1 made the token unreadable. The board's A0 silicon lets boot0 itself
@@ -71,20 +72,27 @@ against an attacker with physical access and lab equipment.
 
 No warranty or guarantee of security is given for this project. You should consider it research-grade and inappropriate for any use case outside a lab.
 
-Cryptography is provided by the following external crates, all from the
+Cryptography is provided by the following external crates, all but one from the
 [RustCrypto](https://github.com/RustCrypto) project. None of them has been audited for
 this use, and their timing and power behaviour on the chip has not been measured.
 
 * [aes-gcm](https://crates.io/crates/aes-gcm), with [aes](https://crates.io/crates/aes):
   AES-256-GCM for `CKM_AES_GCM`, for wrapping key records under the token key, and for
   sealing backups.
-* [p256](https://crates.io/crates/p256), [p384](https://crates.io/crates/p384) and
-  [p521](https://crates.io/crates/p521), with [ecdsa](https://crates.io/crates/ecdsa):
-  EC key generation and ECDSA signatures on P-256, P-384 and P-521.
+* [p384](https://crates.io/crates/p384) and [p521](https://crates.io/crates/p521),
+  with [ecdsa](https://crates.io/crates/ecdsa): EC key generation and ECDSA signatures
+  on P-384 and P-521.
+* [rsa](https://crates.io/crates/rsa), with
+  [crypto-bigint](https://crates.io/crates/crypto-bigint): RSA-3072 and 4096 key
+  generation, PKCS#1 v1.5 and PSS signatures, and OAEP decryption.
+* [ed25519-dalek](https://crates.io/crates/ed25519-dalek): Ed25519 key generation
+  and signatures. It is from the dalek-cryptography project, not RustCrypto.
 * [ml-dsa](https://crates.io/crates/ml-dsa): ML-DSA-44, 65 and 87 (FIPS 204) key
   generation and signatures, including signing a mu the host computed.
-* [sha2](https://crates.io/crates/sha2): SHA-256, SHA-384 and SHA-512 for
-  `CKM_ECDSA_SHA256`, `_SHA384` and `_SHA512`, and SHA-256 under HKDF.
+* [sha2](https://crates.io/crates/sha2): SHA-224 to SHA-512 for the hashing ECDSA and
+  RSA mechanisms, PSS and OAEP, and SHA-256 under HKDF.
+* [sha1](https://crates.io/crates/sha1): SHA-1, only for OAEP, where some
+  applications still ask for it.
 * [shake](https://crates.io/crates/shake): SHAKE256, which the PKCS#11 module uses
   to compute ML-DSA's mu from the public key, context and message.
 * [hkdf](https://crates.io/crates/hkdf): HKDF-SHA256, deriving the key a PIN opens

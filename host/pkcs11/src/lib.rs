@@ -23,9 +23,10 @@ use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use baohsm_proto::message::{
-    ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HelloInfo, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
-    MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_ML_DSA_CONTEXT_LEN, MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN,
-    MAX_RANDOM, MIN_PIN_LEN, ML_DSA_MU_LEN, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
+    ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HashAlg, HelloInfo, KeyFamily, KeyKind, MAX_AAD_LEN,
+    MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_ML_DSA_CONTEXT_LEN, MAX_OAEP_LABEL_LEN,
+    MAX_OBJECT_LABEL_LEN, MAX_PIN_LEN, MAX_RANDOM, MIN_PIN_LEN, ML_DSA_MU_LEN, ObjectInfo, Request,
+    Response, Role, StatusInfo, Usage,
 };
 use cryptoki_sys::*;
 
@@ -60,9 +61,10 @@ struct Sign {
 enum Parts {
     /// Nothing yet.
     None,
-    /// ECDSA with a hash: the hash of the parts so far.
+    /// A mechanism that hashes first: the hash of the parts so far.
     Hash(Hasher),
-    /// Plain ECDSA: the digest the application made.
+    /// The data as given: a digest the application made, a `DigestInfo`
+    /// for plain PKCS#1 v1.5, or the whole message for Ed25519.
     Message(Vec<u8>),
     /// ML-DSA: the running hash that becomes mu.
     Mu(MlDsaMu),
@@ -106,6 +108,7 @@ impl MlDsaMu {
 }
 
 enum Hasher {
+    Sha224(sha2::Sha224),
     Sha256(sha2::Sha256),
     Sha384(sha2::Sha384),
     Sha512(sha2::Sha512),
@@ -115,6 +118,7 @@ impl Hasher {
     fn new(hash: Hash) -> Self {
         use sha2::Digest;
         match hash {
+            Hash::Sha224 => Self::Sha224(sha2::Sha224::new()),
             Hash::Sha256 => Self::Sha256(sha2::Sha256::new()),
             Hash::Sha384 => Self::Sha384(sha2::Sha384::new()),
             Hash::Sha512 => Self::Sha512(sha2::Sha512::new()),
@@ -124,6 +128,7 @@ impl Hasher {
     fn update(&mut self, data: &[u8]) {
         use sha2::Digest;
         match self {
+            Self::Sha224(hasher) => hasher.update(data),
             Self::Sha256(hasher) => hasher.update(data),
             Self::Sha384(hasher) => hasher.update(data),
             Self::Sha512(hasher) => hasher.update(data),
@@ -133,6 +138,7 @@ impl Hasher {
     fn finish(self) -> Vec<u8> {
         use sha2::Digest;
         match self {
+            Self::Sha224(hasher) => hasher.finalize().to_vec(),
             Self::Sha256(hasher) => hasher.finalize().to_vec(),
             Self::Sha384(hasher) => hasher.finalize().to_vec(),
             Self::Sha512(hasher) => hasher.finalize().to_vec(),
@@ -143,19 +149,38 @@ impl Hasher {
 impl Sign {
     /// Takes in the next part of the data to sign.
     fn absorb(&mut self, data: &[u8]) -> Result<(), CK_RV> {
-        match (&self.scheme, &mut self.parts) {
-            // With plain ECDSA the data is a digest the application made,
-            // which comes in one piece.
-            (Scheme::Ecdsa(None), _) => return Err(CKR_FUNCTION_NOT_SUPPORTED),
-            (Scheme::Ecdsa(Some(_)), Parts::Hash(hasher)) => hasher.update(data),
-            (Scheme::Ecdsa(Some(hash)), _) => {
-                let mut hasher = Hasher::new(*hash);
-                hasher.update(data);
-                self.parts = Parts::Hash(hasher);
+        if let Some(hash) = self.scheme.hash_first() {
+            match &mut self.parts {
+                Parts::Hash(hasher) => hasher.update(data),
+                _ => {
+                    let mut hasher = Hasher::new(hash);
+                    hasher.update(data);
+                    self.parts = Parts::Hash(hasher);
+                }
             }
+            return Ok(());
+        }
+        match (&self.scheme, &mut self.parts) {
             (Scheme::MlDsa, Parts::Mu(mu)) => mu.update(data),
             // The hash is started when the operation is.
             (Scheme::MlDsa, _) => return Err(CKR_GENERAL_ERROR),
+            // Ed25519 reads the message twice, so the parts are kept, up to
+            // what the device takes in one request.
+            (Scheme::Ed25519, Parts::Message(message)) => {
+                if message.len() + data.len() > MAX_CRYPT_LEN {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                message.extend_from_slice(data);
+            }
+            (Scheme::Ed25519, _) => {
+                if data.len() > MAX_CRYPT_LEN {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                self.parts = Parts::Message(data.to_vec());
+            }
+            // The rest take a digest or a DigestInfo the application made,
+            // which comes in one piece.
+            _ => return Err(CKR_FUNCTION_NOT_SUPPORTED),
         }
         Ok(())
     }
@@ -167,21 +192,143 @@ enum Scheme {
     /// ML-DSA in its pure form. The context string goes into the hash at
     /// the start.
     MlDsa,
+    /// RSASSA-PKCS1-v1_5. With a hash, the module hashes the data and wraps
+    /// the result in a `DigestInfo`; without, the data is what gets padded.
+    RsaPkcs1(Option<Hash>),
+    /// RSASSA-PSS with MGF1 on the same hash. `prehashed` means the data is
+    /// the digest, as with `CKM_RSA_PKCS_PSS`.
+    RsaPss {
+        hash: Hash,
+        salt_len: u16,
+        prehashed: bool,
+    },
+    /// Ed25519, the pure form.
+    Ed25519,
 }
 
-#[derive(Clone, Copy)]
+impl Scheme {
+    /// The hash this mechanism applies to the data before signing, if it
+    /// applies one.
+    fn hash_first(&self) -> Option<Hash> {
+        match *self {
+            Self::Ecdsa(hash) | Self::RsaPkcs1(hash) => hash,
+            Self::RsaPss {
+                hash,
+                prehashed: false,
+                ..
+            } => Some(hash),
+            _ => None,
+        }
+    }
+
+    /// Whether the mechanism takes its data in one piece, unhashed.
+    fn whole(&self) -> bool {
+        matches!(
+            self,
+            Self::Ecdsa(None)
+                | Self::RsaPkcs1(None)
+                | Self::RsaPss {
+                    prehashed: true,
+                    ..
+                }
+        )
+    }
+
+    /// The family of key that signs with this mechanism.
+    fn family(&self) -> KeyFamily {
+        match self {
+            Self::Ecdsa(_) => KeyFamily::Ec,
+            Self::MlDsa => KeyFamily::MlDsa,
+            Self::RsaPkcs1(_) | Self::RsaPss { .. } => KeyFamily::Rsa,
+            Self::Ed25519 => KeyFamily::Ed25519,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hash {
+    Sha224,
     Sha256,
     Sha384,
     Sha512,
+}
+
+impl Hash {
+    fn alg(self) -> HashAlg {
+        match self {
+            Self::Sha224 => HashAlg::Sha224,
+            Self::Sha256 => HashAlg::Sha256,
+            Self::Sha384 => HashAlg::Sha384,
+            Self::Sha512 => HashAlg::Sha512,
+        }
+    }
+
+    /// The DER `DigestInfo` that comes before a digest of this hash in a
+    /// PKCS#1 v1.5 signature (RFC 8017, section 9.2).
+    fn digest_info(self) -> &'static [u8] {
+        match self {
+            Self::Sha224 => &[
+                0x30, 0x2d, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x04, 0x05, 0x00, 0x04, 0x1c,
+            ],
+            Self::Sha256 => &[
+                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x01, 0x05, 0x00, 0x04, 0x20,
+            ],
+            Self::Sha384 => &[
+                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x02, 0x05, 0x00, 0x04, 0x30,
+            ],
+            Self::Sha512 => &[
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x03, 0x05, 0x00, 0x04, 0x40,
+            ],
+        }
+    }
+}
+
+/// The hash a `CKM_SHA*` value names, as a mechanism parameter gives it, and
+/// the MGF1 that goes with it. SHA-1 is only for OAEP.
+fn hash_param(mechanism: CK_MECHANISM_TYPE) -> Option<(HashAlg, CK_RSA_PKCS_MGF_TYPE)> {
+    match mechanism {
+        CKM_SHA_1 => Some((HashAlg::Sha1, CKG_MGF1_SHA1)),
+        CKM_SHA224 => Some((HashAlg::Sha224, CKG_MGF1_SHA224)),
+        CKM_SHA256 => Some((HashAlg::Sha256, CKG_MGF1_SHA256)),
+        CKM_SHA384 => Some((HashAlg::Sha384, CKG_MGF1_SHA384)),
+        CKM_SHA512 => Some((HashAlg::Sha512, CKG_MGF1_SHA512)),
+        _ => None,
+    }
+}
+
+fn hash_of(alg: HashAlg) -> Option<Hash> {
+    match alg {
+        HashAlg::Sha1 => None,
+        HashAlg::Sha224 => Some(Hash::Sha224),
+        HashAlg::Sha256 => Some(Hash::Sha256),
+        HashAlg::Sha384 => Some(Hash::Sha384),
+        HashAlg::Sha512 => Some(Hash::Sha512),
+    }
+}
+
+/// What an encryption or decryption needs besides the key and the data.
+enum CryptParams {
+    Gcm {
+        nonce: Vec<u8>,
+        aad: Vec<u8>,
+    },
+    /// RSAES-OAEP decryption, with a key of `key_len` bytes.
+    Oaep {
+        hash: HashAlg,
+        label: Vec<u8>,
+        key_len: usize,
+    },
 }
 
 struct Crypt {
     decrypt: bool,
     /// The device's handle for the key.
     key: u32,
-    nonce: Vec<u8>,
-    aad: Vec<u8>,
+    params: CryptParams,
     /// What `C_EncryptUpdate` or `C_DecryptUpdate` has taken in. The device
     /// works on a whole message, so the parts wait here for the last call.
     parts: Vec<u8>,
@@ -628,7 +775,51 @@ const MECHANISMS: &[CK_MECHANISM_TYPE] = &[
     CKM_ECDSA_SHA512,
     CKM_ML_DSA_KEY_PAIR_GEN,
     CKM_ML_DSA,
+    CKM_RSA_PKCS_KEY_PAIR_GEN,
+    CKM_RSA_PKCS,
+    CKM_SHA224_RSA_PKCS,
+    CKM_SHA256_RSA_PKCS,
+    CKM_SHA384_RSA_PKCS,
+    CKM_SHA512_RSA_PKCS,
+    CKM_RSA_PKCS_PSS,
+    CKM_SHA224_RSA_PKCS_PSS,
+    CKM_SHA256_RSA_PKCS_PSS,
+    CKM_SHA384_RSA_PKCS_PSS,
+    CKM_SHA512_RSA_PKCS_PSS,
+    CKM_RSA_PKCS_OAEP,
+    CKM_EC_EDWARDS_KEY_PAIR_GEN,
+    CKM_EDDSA,
 ];
+
+/// The hash a PKCS#1 v1.5 mechanism applies before signing. The outer
+/// `None` means the mechanism is not one of those.
+fn rsa_pkcs1_hash(mechanism: CK_MECHANISM_TYPE) -> Option<Option<Hash>> {
+    match mechanism {
+        CKM_RSA_PKCS => Some(None),
+        CKM_SHA224_RSA_PKCS => Some(Some(Hash::Sha224)),
+        CKM_SHA256_RSA_PKCS => Some(Some(Hash::Sha256)),
+        CKM_SHA384_RSA_PKCS => Some(Some(Hash::Sha384)),
+        CKM_SHA512_RSA_PKCS => Some(Some(Hash::Sha512)),
+        _ => None,
+    }
+}
+
+/// The hash a PSS mechanism applies before signing. The outer `None` means
+/// the mechanism is not one of those.
+fn rsa_pss_hash(mechanism: CK_MECHANISM_TYPE) -> Option<Option<Hash>> {
+    match mechanism {
+        CKM_RSA_PKCS_PSS => Some(None),
+        CKM_SHA224_RSA_PKCS_PSS => Some(Some(Hash::Sha224)),
+        CKM_SHA256_RSA_PKCS_PSS => Some(Some(Hash::Sha256)),
+        CKM_SHA384_RSA_PKCS_PSS => Some(Some(Hash::Sha384)),
+        CKM_SHA512_RSA_PKCS_PSS => Some(Some(Hash::Sha512)),
+        _ => None,
+    }
+}
+
+/// RSA modulus lengths the token makes, in bits.
+const RSA_MIN_BITS: CK_ULONG = 3072;
+const RSA_MAX_BITS: CK_ULONG = 4096;
 
 /// The hash an ECDSA mechanism applies before signing. The outer `None`
 /// means the mechanism is not an ECDSA one this module has.
@@ -654,7 +845,7 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
             return Err(CKR_ARGUMENTS_BAD);
         }
         let value = match mechanism {
-            // Key sizes are in bytes for AES and in bits for elliptic curves.
+            // Key sizes are in bytes for AES and in bits for the others.
             CKM_AES_KEY_GEN => CK_MECHANISM_INFO {
                 ulMinKeySize: objects::AES_KEY_LEN,
                 ulMaxKeySize: objects::AES_KEY_LEN,
@@ -677,12 +868,44 @@ pub unsafe extern "C" fn C_GetMechanismInfo(
                 flags: CKF_HW | CKF_SIGN,
             },
             mechanism if ecdsa_hash(mechanism).is_some() => CK_MECHANISM_INFO {
-                ulMinKeySize: 256,
+                ulMinKeySize: 384,
                 ulMaxKeySize: 521,
                 flags: CKF_HW | CKF_SIGN | CKF_EC_F_P | CKF_EC_NAMEDCURVE | CKF_EC_UNCOMPRESS,
             },
+            CKM_RSA_PKCS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                ulMinKeySize: RSA_MIN_BITS,
+                ulMaxKeySize: RSA_MAX_BITS,
+                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+            },
+            // PKCS#1 v1.5 is for signatures only: its encryption padding
+            // cannot be decrypted safely.
+            mechanism
+                if rsa_pkcs1_hash(mechanism).is_some() || rsa_pss_hash(mechanism).is_some() =>
+            {
+                CK_MECHANISM_INFO {
+                    ulMinKeySize: RSA_MIN_BITS,
+                    ulMaxKeySize: RSA_MAX_BITS,
+                    flags: CKF_HW | CKF_SIGN,
+                }
+            }
+            // Encryption is a public-key operation, left to the application.
+            CKM_RSA_PKCS_OAEP => CK_MECHANISM_INFO {
+                ulMinKeySize: RSA_MIN_BITS,
+                ulMaxKeySize: RSA_MAX_BITS,
+                flags: CKF_HW | CKF_DECRYPT,
+            },
+            CKM_EC_EDWARDS_KEY_PAIR_GEN => CK_MECHANISM_INFO {
+                ulMinKeySize: 255,
+                ulMaxKeySize: 255,
+                flags: CKF_HW | CKF_GENERATE_KEY_PAIR,
+            },
+            CKM_EDDSA => CK_MECHANISM_INFO {
+                ulMinKeySize: 255,
+                ulMaxKeySize: 255,
+                flags: CKF_HW | CKF_SIGN,
+            },
             CKM_EC_KEY_PAIR_GEN => CK_MECHANISM_INFO {
-                ulMinKeySize: 256,
+                ulMinKeySize: 384,
                 ulMaxKeySize: 521,
                 flags: CKF_HW
                     | CKF_GENERATE_KEY_PAIR
@@ -1086,6 +1309,8 @@ pub unsafe extern "C" fn C_GenerateKeyPair(
         let build = match mechanism {
             CKM_EC_KEY_PAIR_GEN => objects::Spec::ec_pair,
             CKM_ML_DSA_KEY_PAIR_GEN => objects::Spec::ml_dsa_pair,
+            CKM_RSA_PKCS_KEY_PAIR_GEN => objects::Spec::rsa_pair,
+            CKM_EC_EDWARDS_KEY_PAIR_GEN => objects::Spec::ed25519_pair,
             _ => return Err(CKR_MECHANISM_INVALID),
         };
         let spec = build(
@@ -1316,6 +1541,38 @@ unsafe fn gcm_params(mechanism: &CK_MECHANISM) -> Result<(Vec<u8>, Vec<u8>), CK_
     }
 }
 
+/// Reads the hash and the label from an OAEP mechanism. MGF1 must use the
+/// same hash.
+unsafe fn oaep_params(mechanism: &CK_MECHANISM) -> Result<(HashAlg, Vec<u8>), CK_RV> {
+    let invalid = CKR_MECHANISM_PARAM_INVALID;
+    if mechanism.pParameter.is_null()
+        || mechanism.ulParameterLen as usize != std::mem::size_of::<CK_RSA_PKCS_OAEP_PARAMS>()
+    {
+        return Err(invalid);
+    }
+    // SAFETY: the caller passes a parameter of the size it states.
+    let params = unsafe { &*mechanism.pParameter.cast::<CK_RSA_PKCS_OAEP_PARAMS>() };
+    let (hash, mgf) = hash_param(params.hashAlg).ok_or(invalid)?;
+    let len = params.ulSourceDataLen as usize;
+    // The label is the source data. A caller without one may leave the
+    // source unset.
+    let source_ok = params.source == CKZ_DATA_SPECIFIED || (params.source == 0 && len == 0);
+    if params.mgf != mgf
+        || !source_ok
+        || len > MAX_OAEP_LABEL_LEN
+        || (params.pSourceData.is_null() && len != 0)
+    {
+        return Err(invalid);
+    }
+    let label = if len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: the caller passes a label of the length it states.
+        unsafe { slice::from_raw_parts(params.pSourceData.cast::<u8>(), len).to_vec() }
+    };
+    Ok((hash, label))
+}
+
 /// Sets up an encryption or decryption on a session.
 unsafe fn crypt_init(
     module: &mut Module,
@@ -1332,11 +1589,24 @@ unsafe fn crypt_init(
     }
     // SAFETY: the caller passes a valid mechanism.
     let mechanism = unsafe { &*mechanism };
-    if mechanism.mechanism != CKM_AES_GCM {
-        return Err(CKR_MECHANISM_INVALID);
-    }
-    // SAFETY: forwarded from the caller.
-    let (nonce, aad) = unsafe { gcm_params(mechanism)? };
+    let mut params = match mechanism.mechanism {
+        CKM_AES_GCM => {
+            // SAFETY: forwarded from the caller.
+            let (nonce, aad) = unsafe { gcm_params(mechanism)? };
+            CryptParams::Gcm { nonce, aad }
+        }
+        // Encrypting with an RSA public key is left to the application.
+        CKM_RSA_PKCS_OAEP if decrypt => {
+            // SAFETY: forwarded from the caller.
+            let (hash, label) = unsafe { oaep_params(mechanism)? };
+            CryptParams::Oaep {
+                hash,
+                label,
+                key_len: 0,
+            }
+        }
+        _ => return Err(CKR_MECHANISM_INVALID),
+    };
     if module.login != Some(Role::User) {
         return Err(CKR_USER_NOT_LOGGED_IN);
     }
@@ -1344,7 +1614,14 @@ unsafe fn crypt_init(
         CKR_OBJECT_HANDLE_INVALID => CKR_KEY_HANDLE_INVALID,
         code => code,
     })?;
-    if object.class != objects::Class::Secret {
+    let fits = match &mut params {
+        CryptParams::Gcm { .. } => object.class == objects::Class::Secret,
+        CryptParams::Oaep { key_len, .. } => {
+            *key_len = object.info.public.len();
+            object.class == objects::Class::Private && object.info.kind.family() == KeyFamily::Rsa
+        }
+    };
+    if !fits {
         return Err(CKR_KEY_TYPE_INCONSISTENT);
     }
     let usage = object.info.usage;
@@ -1364,8 +1641,7 @@ unsafe fn crypt_init(
         .crypt = Some(Crypt {
         decrypt,
         key: object.info.handle,
-        nonce,
-        aad,
+        params,
         parts: Vec::new(),
     });
     Ok(())
@@ -1389,18 +1665,22 @@ unsafe fn crypt(
         .sessions
         .get_mut(&session)
         .ok_or(CKR_SESSION_HANDLE_INVALID)?;
-    let collected = match state.crypt.as_ref() {
-        Some(crypt) if crypt.decrypt == decrypt => crypt.parts.len(),
+    let crypt = match state.crypt.as_ref() {
+        Some(crypt) if crypt.decrypt == decrypt => crypt,
         _ => return Err(CKR_OPERATION_NOT_INITIALIZED),
     };
     let input_len = match input {
         Some((_, len)) => len as usize,
-        None => collected,
+        None => crypt.parts.len(),
     };
-    let needed = if decrypt {
-        input_len.checked_sub(GCM_TAG_LEN)
-    } else {
-        input_len.checked_add(GCM_TAG_LEN)
+    // The length of the output, or for OAEP the most it can be. `None`
+    // means no input of this length can be right.
+    let needed = match &crypt.params {
+        CryptParams::Gcm { .. } if decrypt => input_len.checked_sub(GCM_TAG_LEN),
+        CryptParams::Gcm { .. } => input_len.checked_add(GCM_TAG_LEN),
+        CryptParams::Oaep { hash, key_len, .. } => (input_len == *key_len)
+            .then(|| key_len.checked_sub(2 * hash.output_len() + 2))
+            .flatten(),
     };
     if let (Some(needed), false) = (needed, output_len.is_null()) {
         // SAFETY: the caller passes a valid length pointer.
@@ -1417,11 +1697,7 @@ unsafe fn crypt(
     }
 
     let Some(Crypt {
-        key,
-        nonce,
-        aad,
-        parts,
-        ..
+        key, params, parts, ..
     }) = state.crypt.take()
     else {
         return Err(CKR_OPERATION_NOT_INITIALIZED);
@@ -1445,29 +1721,51 @@ unsafe fn crypt(
         // SAFETY: the caller passes `input_len` readable bytes.
         Some((data, _)) => unsafe { slice::from_raw_parts(data, input_len).to_vec() },
     };
-    let request = if decrypt {
-        Request::AesGcmDecrypt {
-            handle: key,
-            nonce,
-            aad,
-            ciphertext: data,
-        }
-    } else {
-        Request::AesGcmEncrypt {
-            handle: key,
-            nonce,
-            aad,
-            plaintext: data,
-        }
+    let (request, exact) = match params {
+        CryptParams::Gcm { nonce, aad } if decrypt => (
+            Request::AesGcmDecrypt {
+                handle: key,
+                nonce,
+                aad,
+                ciphertext: data,
+            },
+            true,
+        ),
+        CryptParams::Gcm { nonce, aad } => (
+            Request::AesGcmEncrypt {
+                handle: key,
+                nonce,
+                aad,
+                plaintext: data,
+            },
+            true,
+        ),
+        CryptParams::Oaep { hash, label, .. } => (
+            Request::RsaOaepDecrypt {
+                handle: key,
+                hash,
+                label,
+                ciphertext: data,
+            },
+            false,
+        ),
     };
-    let result = match module.call(&request)? {
-        Response::Data(result) if result.len() == needed => result,
-        _ => return Err(CKR_DEVICE_ERROR),
+    let result = match module.call(&request) {
+        Ok(Response::Data(result))
+            if result.len() == needed || (!exact && result.len() < needed) =>
+        {
+            result
+        }
+        Ok(_) => return Err(CKR_DEVICE_ERROR),
+        // The device refuses a ciphertext that cannot be right as invalid.
+        Err(CKR_ARGUMENTS_BAD) if !exact => return Err(CKR_ENCRYPTED_DATA_INVALID),
+        Err(code) => return Err(code),
     };
-    // SAFETY: the buffer was checked above to hold `needed` bytes.
+    // SAFETY: the buffer was checked above to hold `needed` bytes, and the
+    // result is no longer.
     unsafe {
-        ptr::copy_nonoverlapping(result.as_ptr(), output, needed);
-        output_len.write(needed as CK_ULONG);
+        ptr::copy_nonoverlapping(result.as_ptr(), output, result.len());
+        output_len.write(result.len() as CK_ULONG);
     }
     Ok(())
 }
@@ -1524,7 +1822,10 @@ unsafe fn crypt_update(
         _ => return Err(CKR_OPERATION_NOT_INITIALIZED),
     };
     let limit = MAX_CRYPT_LEN + if decrypt { GCM_TAG_LEN } else { 0 };
-    let result = if output_len.is_null() || (part.is_null() && part_len != 0) {
+    let result = if matches!(crypt.params, CryptParams::Oaep { .. }) {
+        // OAEP decrypts one ciphertext in one call.
+        Err(CKR_FUNCTION_NOT_SUPPORTED)
+    } else if output_len.is_null() || (part.is_null() && part_len != 0) {
         Err(CKR_ARGUMENTS_BAD)
     } else if output.is_null() {
         // Only asking how much this part would produce: nothing.
@@ -1685,6 +1986,102 @@ unsafe fn ml_dsa_context(mechanism: &CK_MECHANISM) -> Result<Vec<u8>, CK_RV> {
     Ok(unsafe { slice::from_raw_parts(params.pContext, len).to_vec() })
 }
 
+/// Reads a PSS mechanism's parameters. A mechanism that hashes first must
+/// name its own hash, and MGF1 must use the same one.
+unsafe fn pss_params(
+    mechanism: &CK_MECHANISM,
+    hash_first: Option<Hash>,
+) -> Result<(Hash, u16), CK_RV> {
+    let invalid = CKR_MECHANISM_PARAM_INVALID;
+    if mechanism.pParameter.is_null()
+        || mechanism.ulParameterLen as usize != std::mem::size_of::<CK_RSA_PKCS_PSS_PARAMS>()
+    {
+        return Err(invalid);
+    }
+    // SAFETY: the caller passes a parameter of the size it states.
+    let params = unsafe { &*mechanism.pParameter.cast::<CK_RSA_PKCS_PSS_PARAMS>() };
+    let (alg, mgf) = hash_param(params.hashAlg).ok_or(invalid)?;
+    let hash = hash_of(alg).ok_or(invalid)?;
+    if params.mgf != mgf || hash_first.is_some_and(|first| first != hash) {
+        return Err(invalid);
+    }
+    let salt_len = u16::try_from(params.sLen).map_err(|_| invalid)?;
+    Ok((hash, salt_len))
+}
+
+/// Checks an EdDSA mechanism's parameters. The parameter is optional; with
+/// it, only Ed25519 in its pure form, without a context, is accepted.
+unsafe fn eddsa_params(mechanism: &CK_MECHANISM) -> Result<(), CK_RV> {
+    let invalid = CKR_MECHANISM_PARAM_INVALID;
+    if mechanism.pParameter.is_null() {
+        return if mechanism.ulParameterLen == 0 {
+            Ok(())
+        } else {
+            Err(invalid)
+        };
+    }
+    if mechanism.ulParameterLen as usize != std::mem::size_of::<CK_EDDSA_PARAMS>() {
+        return Err(invalid);
+    }
+    // SAFETY: the caller passes a parameter of the size it states.
+    let params = unsafe { &*mechanism.pParameter.cast::<CK_EDDSA_PARAMS>() };
+    if params.phFlag != CK_FALSE || params.ulContextDataLen != 0 {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+/// The scheme a signing mechanism names, and the ML-DSA context if it is
+/// ML-DSA.
+unsafe fn sign_scheme(mechanism: &CK_MECHANISM) -> Result<(Scheme, Option<Vec<u8>>), CK_RV> {
+    let none_given = mechanism.pParameter.is_null() && mechanism.ulParameterLen == 0;
+    let kind = mechanism.mechanism;
+    if let Some(hash) = ecdsa_hash(kind) {
+        return Ok((Scheme::Ecdsa(hash), None));
+    }
+    if let Some(hash) = rsa_pkcs1_hash(kind) {
+        if !none_given {
+            return Err(CKR_MECHANISM_PARAM_INVALID);
+        }
+        return Ok((Scheme::RsaPkcs1(hash), None));
+    }
+    if let Some(hash_first) = rsa_pss_hash(kind) {
+        // SAFETY: forwarded from the caller.
+        let (hash, salt_len) = unsafe { pss_params(mechanism, hash_first)? };
+        let scheme = Scheme::RsaPss {
+            hash,
+            salt_len,
+            prehashed: hash_first.is_none(),
+        };
+        return Ok((scheme, None));
+    }
+    match kind {
+        // SAFETY: forwarded from the caller.
+        CKM_ML_DSA => Ok((Scheme::MlDsa, Some(unsafe { ml_dsa_context(mechanism)? }))),
+        CKM_EDDSA => {
+            // SAFETY: forwarded from the caller.
+            unsafe { eddsa_params(mechanism)? };
+            Ok((Scheme::Ed25519, None))
+        }
+        _ => Err(CKR_MECHANISM_INVALID),
+    }
+}
+
+/// Length of the signatures a key of this kind makes, in bytes.
+fn signature_len(kind: KeyKind) -> Option<usize> {
+    match kind {
+        KeyKind::EcP384 => Some(96),
+        KeyKind::EcP521 => Some(132),
+        KeyKind::MlDsa44 => Some(2420),
+        KeyKind::MlDsa65 => Some(3309),
+        KeyKind::MlDsa87 => Some(4627),
+        KeyKind::Rsa3072 => Some(384),
+        KeyKind::Rsa4096 => Some(512),
+        KeyKind::Ed25519 => Some(64),
+        KeyKind::Aes256 | KeyKind::RetiredEcP256 => None,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn C_SignInit(
     session: CK_SESSION_HANDLE,
@@ -1700,12 +2097,8 @@ pub unsafe extern "C" fn C_SignInit(
         }
         // SAFETY: the caller passes a valid mechanism.
         let mechanism = unsafe { &*mechanism };
-        let (scheme, context) = match (mechanism.mechanism, ecdsa_hash(mechanism.mechanism)) {
-            (_, Some(hash)) => (Scheme::Ecdsa(hash), None),
-            // SAFETY: forwarded from the caller.
-            (CKM_ML_DSA, None) => (Scheme::MlDsa, Some(unsafe { ml_dsa_context(mechanism)? })),
-            _ => return Err(CKR_MECHANISM_INVALID),
-        };
+        // SAFETY: forwarded from the caller.
+        let (scheme, context) = unsafe { sign_scheme(mechanism)? };
         if module.login != Some(Role::User) {
             return Err(CKR_USER_NOT_LOGGED_IN);
         }
@@ -1717,15 +2110,16 @@ pub unsafe extern "C" fn C_SignInit(
         if object.class != objects::Class::Private {
             return Err(CKR_KEY_TYPE_INCONSISTENT);
         }
-        let signature_len = match (&scheme, object.info.kind) {
-            (Scheme::Ecdsa(_), KeyKind::EcP256) => 64,
-            (Scheme::Ecdsa(_), KeyKind::EcP384) => 96,
-            (Scheme::Ecdsa(_), KeyKind::EcP521) => 132,
-            (Scheme::MlDsa, KeyKind::MlDsa44) => 2420,
-            (Scheme::MlDsa, KeyKind::MlDsa65) => 3309,
-            (Scheme::MlDsa, KeyKind::MlDsa87) => 4627,
-            _ => return Err(CKR_KEY_TYPE_INCONSISTENT),
-        };
+        if object.info.kind.family() != scheme.family() {
+            return Err(CKR_KEY_TYPE_INCONSISTENT);
+        }
+        let signature_len = signature_len(object.info.kind).ok_or(CKR_KEY_TYPE_INCONSISTENT)?;
+        // The salt has to fit beside the hash in the encoded message.
+        if let Scheme::RsaPss { hash, salt_len, .. } = scheme {
+            if usize::from(salt_len) + hash.alg().output_len() + 2 > signature_len {
+                return Err(CKR_MECHANISM_PARAM_INVALID);
+            }
+        }
         if !object.info.usage.sign {
             return Err(CKR_KEY_FUNCTION_NOT_PERMITTED);
         }
@@ -1789,27 +2183,49 @@ impl Module {
             parts,
             ..
         } = sign;
-        let request = match (scheme, parts) {
-            (Scheme::Ecdsa(_), Parts::Hash(hasher)) => Request::EcdsaSign {
-                handle: key,
-                digest: hasher.finish(),
-            },
-            // With plain ECDSA the application has hashed already.
-            (Scheme::Ecdsa(None), Parts::Message(digest)) => Request::EcdsaSign {
+        // A mechanism that hashes first signs the hash of what it took in,
+        // which with nothing taken in is the hash of the empty message.
+        let data = match (scheme.hash_first(), parts) {
+            (Some(_), Parts::Hash(hasher)) => Some(hasher.finish()),
+            (Some(hash), _) => Some(Hasher::new(hash).finish()),
+            (None, Parts::Message(data)) => Some(data),
+            (None, Parts::Mu(mu)) => Some(mu.finish()),
+            (None, _) => None,
+        };
+        let request = match (scheme, data) {
+            (Scheme::Ecdsa(_), Some(digest)) => Request::EcdsaSign {
                 handle: key,
                 digest,
             },
-            // Nothing was given, so the message is empty.
-            (Scheme::Ecdsa(Some(hash)), _) => Request::EcdsaSign {
+            (Scheme::MlDsa, Some(mu)) => Request::MlDsaSignMu { handle: key, mu },
+            (Scheme::MlDsa, None) => return Err(CKR_GENERAL_ERROR),
+            (Scheme::RsaPkcs1(hash), Some(data)) => {
+                let data = match hash {
+                    Some(hash) => [hash.digest_info(), &data].concat(),
+                    None => data,
+                };
+                if data.len() + 11 > signature_len {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                Request::RsaPkcs1Sign { handle: key, data }
+            }
+            (Scheme::RsaPss { hash, salt_len, .. }, Some(digest)) => {
+                if digest.len() != hash.alg().output_len() {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+                Request::RsaPssSign {
+                    handle: key,
+                    hash: hash.alg(),
+                    salt_len,
+                    digest,
+                }
+            }
+            (Scheme::Ed25519, message) => Request::Ed25519Sign {
                 handle: key,
-                digest: Hasher::new(hash).finish(),
+                message: message.unwrap_or_default(),
             },
-            (Scheme::Ecdsa(None), _) => return Err(CKR_DATA_LEN_RANGE),
-            (Scheme::MlDsa, Parts::Mu(mu)) => Request::MlDsaSignMu {
-                handle: key,
-                mu: mu.finish(),
-            },
-            (Scheme::MlDsa, _) => return Err(CKR_GENERAL_ERROR),
+            // Data that comes in one piece did not come.
+            (_, None) => return Err(CKR_DATA_LEN_RANGE),
         };
         match self.call(&request) {
             Ok(Response::Data(result)) if result.len() == signature_len => Ok(result),
@@ -1859,9 +2275,10 @@ pub unsafe extern "C" fn C_Sign(
             // SAFETY: the caller passes `data_len` readable bytes.
             unsafe { slice::from_raw_parts(data, data_len as usize) }
         };
-        match sign.scheme {
-            Scheme::Ecdsa(None) => sign.parts = Parts::Message(data.to_vec()),
-            _ => sign.absorb(data)?,
+        if sign.scheme.whole() {
+            sign.parts = Parts::Message(data.to_vec());
+        } else {
+            sign.absorb(data)?;
         }
         let result = module.finish_signature(sign)?;
         // SAFETY: the buffer was checked above to hold `needed` bytes.

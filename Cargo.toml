@@ -39,10 +39,6 @@ cryptoki-sys = "0.5"
 libc = "0.2"
 sha2 = { version = "0.11", default-features = false }
 hkdf = { version = "0.13", default-features = false }
-p256 = { version = "0.14", default-features = false, features = [
-  "arithmetic",
-  "ecdsa",
-] }
 p384 = { version = "0.14", default-features = false, features = [
   "arithmetic",
   "ecdsa",
@@ -51,6 +47,18 @@ p521 = { version = "0.14.1", default-features = false, features = [
   "arithmetic",
   "ecdsa",
 ] }
+# 0.10.0 is the first release without the Marvin timing attack
+# (RUSTSEC-2023-0071). PKCS#1 v1.5 here is for signatures only.
+rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
+# The big integers rsa works in.
+crypto-bigint = { version = "0.7.11", default-features = false, features = [
+  "alloc",
+] }
+ed25519-dalek = { version = "3", default-features = false, features = [
+  "zeroize",
+] }
+# For OAEP, where SHA-1 is still sound and many tools' default.
+sha1 = { version = "0.11", default-features = false }
 aes-gcm = { version = "0.11", default-features = false, features = [
   "aes",
   "alloc",
@@ -81,4 +89,11 @@ panic = "abort"
 opt-level = 3
 
 [profile.dev.package.blake2]
+opt-level = 3
+
+# RSA key generation, unoptimised, takes minutes.
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
 opt-level = 3

@@ -299,7 +299,7 @@ if wanted openssl; then
         -i "$work/$1.digest" -o "$work/$1.raw" &&
       openssl pkeyutl -verify -pubin -inkey "$work/$1.pem" -in "$work/$1.digest" -sigfile "$work/$1.raw"
   }
-  for curve in prime256v1:256:e2 secp384r1:384:e3 secp521r1:512:e5; do
+  for curve in secp384r1:384:e3 secp521r1:512:e5; do
     IFS=: read -r name bits n <<<"$curve"
     check "EC $name key generation" "${P[@]}" --keypairgen --key-type "EC:$name" --usage-sign --label "$prefix-$name" --id "$(kid "$n")"
     "${P[@]}" --read-object --type pubkey --id "$(kid "$n")" -o "$work/$name.der" >/dev/null 2>&1 || true
@@ -308,6 +308,55 @@ if wanted openssl; then
     check "ECDSA-SHA$bits on $name, OpenSSL refuses another message" ecdsa_other "$name" "$bits"
     check "ECDSA over a SHA-$bits digest on $name, OpenSSL verifies" ecdsa_digest "$name" "$bits" "$n"
   done
+
+  # RSA: PKCS#1 v1.5 and PSS signatures, and OAEP decryption of what OpenSSL
+  # encrypted to the public key. Making a 3072-bit key takes about a minute on
+  # the board.
+  rsa_pss() {
+    "${P[@]}" --sign --mechanism SHA256-RSA-PKCS-PSS --id "$(kid c3)" -i "$work/msg.bin" -o "$work/rsa.pss" &&
+      openssl dgst -sha256 -verify "$work/rsa.pem" -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest \
+        -signature "$work/rsa.pss" "$work/msg.bin"
+  }
+  rsa_pkcs1() {
+    "${P[@]}" --sign --mechanism SHA384-RSA-PKCS --id "$(kid c3)" -i "$work/msg.bin" -o "$work/rsa.sig" &&
+      openssl dgst -sha384 -verify "$work/rsa.pem" -signature "$work/rsa.sig" "$work/msg.bin"
+  }
+  rsa_oaep() {
+    head -c 32 /dev/urandom >"$work/dek.bin" &&
+      openssl pkeyutl -encrypt -pubin -inkey "$work/rsa.pem" -pkeyopt rsa_padding_mode:oaep \
+        -pkeyopt rsa_oaep_md:sha256 -pkeyopt rsa_mgf1_md:sha256 -in "$work/dek.bin" -out "$work/dek.enc" &&
+      "${P[@]}" --decrypt --mechanism RSA-PKCS-OAEP --hash-algorithm SHA256 --mgf MGF1-SHA256 --id "$(kid c3)" \
+        -i "$work/dek.enc" -o "$work/dek.out" &&
+      cmp "$work/dek.bin" "$work/dek.out"
+  }
+  rsa_oaep_altered() {
+    cp "$work/dek.enc" "$work/dek.bad" &&
+      printf '\xff' | dd of="$work/dek.bad" bs=1 seek=40 conv=notrunc 2>/dev/null &&
+      ! "${P[@]}" --decrypt --mechanism RSA-PKCS-OAEP --hash-algorithm SHA256 --mgf MGF1-SHA256 --id "$(kid c3)" \
+        -i "$work/dek.bad" -o "$work/dek.bad.out"
+  }
+  check "RSA-3072 key generation" "${P[@]}" --keypairgen --key-type rsa:3072 --usage-sign --usage-decrypt \
+    --label "$prefix-rsa" --id "$(kid c3)"
+  "${P[@]}" --read-object --type pubkey --id "$(kid c3)" -o "$work/rsa.der" >/dev/null 2>&1 || true
+  openssl pkey -pubin -inform DER -in "$work/rsa.der" -out "$work/rsa.pem" 2>/dev/null || true
+  check "RSA PKCS#1 v1.5 with SHA-384, OpenSSL verifies" rsa_pkcs1
+  check "RSA-PSS with SHA-256, OpenSSL verifies" rsa_pss
+  check "RSA-OAEP with SHA-256, decrypts what OpenSSL encrypted" rsa_oaep
+  check "RSA-OAEP refuses altered ciphertext" rsa_oaep_altered
+
+  ed25519_sign() {
+    "${P[@]}" --sign --mechanism EDDSA --id "$(kid ed)" -i "$work/msg.bin" -o "$work/ed.sig" &&
+      openssl pkeyutl -verify -pubin -inkey "$work/ed.pem" -rawin -in "$work/msg.bin" -sigfile "$work/ed.sig"
+  }
+  ed25519_other() {
+    ! openssl pkeyutl -verify -pubin -inkey "$work/ed.pem" -rawin -in "$work/plain.bin" -sigfile "$work/ed.sig"
+  }
+  check "Ed25519 key generation" "${P[@]}" --keypairgen --key-type EC:edwards25519 --usage-sign \
+    --label "$prefix-ed25519" --id "$(kid ed)"
+  "${P[@]}" --read-object --type pubkey --id "$(kid ed)" -o "$work/ed.der" >/dev/null 2>&1 || true
+  openssl pkey -pubin -inform DER -in "$work/ed.der" -out "$work/ed.pem" 2>/dev/null || true
+  check "Ed25519, OpenSSL verifies" ed25519_sign
+  check "Ed25519, OpenSSL refuses another message" ed25519_other
 
   # name, context
   mldsa_verify() {
@@ -348,6 +397,8 @@ if wanted openbao; then
     IFS=: read -r use pset n <<<"$set"
     check "ML-DSA key for $use" p11 keygen "$prefix-$use" "$pset" "$(kid "$n")" "$b/$use.der"
   done
+  check "RSA-3072 key for transit" "${P[@]}" --keypairgen --key-type rsa:3072 --usage-sign --usage-decrypt \
+    --label "$prefix-rsa-transit" --id "$(kid b4)"
   (
     umask 077
     cat >"$b/config.hcl" <<EOF
@@ -456,7 +507,7 @@ if wanted openbao; then
   }
   check "external key configuration" bao write sys/external-keys/configs/baohsm plugin=pkcs11 lib=baohsm \
     token_label="$token_label" pin="$pin"
-  for use in root int transit; do
+  for use in root int transit rsa-transit; do
     bao write "sys/external-keys/configs/baohsm/keys/$use" label="$prefix-$use" >/dev/null 2>&1 || true
   done
   bao secrets enable pki >/dev/null 2>&1 || true
@@ -475,6 +526,19 @@ if wanted openbao; then
   check "transit sign and verify, 200 kB" transit 200000
   check "transit sign and verify, 3 kB" transit 3000
   check "transit signature, OpenSSL verifies" transit_openssl
+  rsa_transit_sign() {
+    bao write -field=signature transit/sign/rsa hash_algorithm=sha2-256 signature_algorithm=pss input=@in.b64 >rsa.sig &&
+      [ "$(bao write -field=valid transit/verify/rsa hash_algorithm=sha2-256 signature_algorithm=pss \
+        input=@in.b64 signature=@rsa.sig)" = true ]
+  }
+  rsa_transit_crypt() {
+    bao write -field=ciphertext transit/encrypt/rsa plaintext="$(head -c 32 /dev/urandom | base64 | tee dek.b64)" >dek.ct &&
+      [ "$(bao write -field=plaintext transit/decrypt/rsa ciphertext=@dek.ct)" = "$(cat dek.b64)" ]
+  }
+  bao write -f sys/external-keys/configs/baohsm/keys/rsa-transit/grants/transit >/dev/null 2>&1 || true
+  check "transit key on RSA-3072" bao write transit/keys/rsa type=external-key external_key_ref=baohsm:rsa-transit
+  check "transit RSA-PSS sign and verify" rsa_transit_sign
+  check "transit RSA-OAEP encrypt and decrypt" rsa_transit_crypt
   cd "$work"
   stop_bao
 fi
@@ -518,7 +582,7 @@ if wanted step-ca; then
   ca_restart() { stop_ca && start_ca && issue after-restart.interop.test; }
 
   check "step-kms-plugin creates a P-384 root key" step-kms-plugin create --kms "$kms" --kty EC --crv P384 "$root_key"
-  check "step-kms-plugin creates a P-256 intermediate key" step-kms-plugin create --kms "$kms" --kty EC --crv P256 "$int_key"
+  check "step-kms-plugin creates an RSA-3072 intermediate key" step-kms-plugin create --kms "$kms" --kty RSA --size 3072 "$int_key"
   check "root certificate, OpenSSL verifies" step_root
   check "intermediate certificate, OpenSSL verifies" step_int
   head -c 18 /dev/urandom | base64 >"$s/pw"

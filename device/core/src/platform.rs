@@ -7,6 +7,41 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlatformError;
 
+impl core::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("the platform could not do what was asked")
+    }
+}
+
+impl core::error::Error for PlatformError {}
+
+/// The platform's random number generator, for code that draws randomness
+/// as it goes, such as RSA key generation. A failure to get randomness ends
+/// that code with an error.
+pub struct PlatformRng<'a, P: ?Sized>(pub &'a mut P);
+
+impl<P: Platform + ?Sized> rsa::rand_core::TryRng for PlatformRng<'_, P> {
+    type Error = PlatformError;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut bytes = [0; 4];
+        self.0.fill_random(&mut bytes)?;
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0; 8];
+        self.0.fill_random(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.fill_random(dst)
+    }
+}
+
+impl<P: Platform + ?Sized> rsa::rand_core::TryCryptoRng for PlatformRng<'_, P> {}
+
 /// Identity and randomness.
 pub trait Platform {
     /// Hardware model, such as `Dabao`.

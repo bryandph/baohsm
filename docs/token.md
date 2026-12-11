@@ -79,12 +79,19 @@ The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
   `baohsm.token-state.v3`. A save overwrites the older copy, so a write cut short
   leaves the previous state readable. If the slots hold data but neither copy can be
   read, the token reports `StorageCorrupt`; it never falls back to looking fresh.
-- Each key takes the next free run of 8 slots: a 2-byte length, a 12-byte random
-  nonce, and the AES-256-GCM ciphertext and tag of the serialised record, with
-  `baohsm.object.v2` as additional data. A Dabao has room for 188 keys.
-- A key record is written once and destroyed by overwriting; it is never changed in
-  place. A run of slots that does not decrypt is treated as free.
-- ML-DSA keys are stored as their 32-byte seed. EC keys are stored as their scalar.
+- Keys are stored in blocks of 8 slots. Each key takes the first free run of as many
+  blocks as it needs: a 2-byte length, a 12-byte random nonce, and the AES-256-GCM
+  ciphertext and tag of the serialised record, with `baohsm.object.v2` as additional
+  data. The length says how many blocks the record spans. Most keys take one block;
+  an RSA-3072 key takes two, or three with a long label and id, and an RSA-4096 key
+  three. A Dabao has 188 blocks.
+- A key record is written once and destroyed by overwriting all its blocks; it is
+  never changed in place. A record that does not decrypt is treated as free, and so
+  is each of the blocks its length claims. Room is checked before a key is made, so
+  an RSA key is not generated for nothing.
+- ML-DSA keys are stored as their 32-byte seed, Ed25519 keys as their 32-byte secret,
+  EC keys as their scalar and RSA keys as their two primes, each half the length of
+  the modulus. The rest of an RSA key is computed from the primes when it is used.
 - The index of keys is built at the first user login after power-up, by decrypting
   every record and recomputing each public key, and kept until power is lost.
 - Handles count up and are not reused until the token is initialised again.

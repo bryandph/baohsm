@@ -382,11 +382,16 @@ mod tests {
             ..Usage::default()
         };
         let mut ec = contents();
-        ec.keys[0].kind = KeyKind::EcP256;
+        ec.keys[0].kind = KeyKind::EcP384;
         ec.keys[0].usage = signing;
-        // 32 bytes of 0x5a is a P-256 private key; 32 zero bytes is not.
+        // 48 bytes of 0x5a is a P-384 private key; 48 zero bytes is not.
+        ec.keys[0].secret = vec![0x5a; 48];
         assert!(ec.check().is_ok());
-        ec.keys[0].secret = vec![0; 32];
+        ec.keys[0].secret = vec![0; 48];
+        assert_eq!(ec.check().err(), Some(ErrorCode::InvalidArgument));
+        // A P-256 key is one the token can no longer hold.
+        ec.keys[0].kind = KeyKind::RetiredEcP256;
+        ec.keys[0].secret = vec![0x5a; 32];
         assert_eq!(ec.check().err(), Some(ErrorCode::InvalidArgument));
         assert_eq!(
             check(|c| {

@@ -52,13 +52,16 @@ the Smallstep CLI, CA and KMS plugin. It builds the module and the emulator from
 this checkout; `--module PATH` tests another build.
 
 - OpenSSL and OpenSC: random bytes, a wrong PIN, AES-256-GCM encryption round trip
-  and tampering, ECDSA on P-256, P-384 and P-521 with and without hashing, and
-  ML-DSA-44, 65 and 87 with and without a context and over 4 MiB in parts, each
-  signature verified by OpenSSL.
+  and tampering, ECDSA on P-384 and P-521 with and without hashing, RSA-3072 with
+  PKCS#1 v1.5 and PSS signatures and OAEP decryption of what OpenSSL encrypted,
+  Ed25519, and ML-DSA-44, 65 and 87 with and without a context and over 4 MiB in
+  parts, each signature verified by OpenSSL.
 - OpenBao: auto-unseal with the PKCS#11 seal across two restarts; a PKI root on
   ML-DSA-87 and an intermediate on ML-DSA-65 as external keys, issuing leaf
-  certificates; a mount without a grant refused; transit signing on ML-DSA-44.
-- step-ca: keys made with `step-kms-plugin`, root and intermediate certificates,
+  certificates; a mount without a grant refused; transit signing on ML-DSA-44, and
+  transit signing and encryption on an RSA-3072 external key.
+- step-ca: a P-384 root key and an RSA-3072 intermediate key made with
+  `step-kms-plugin`, root and intermediate certificates,
   the CA running on the token's key, issuing, renewing and restarting.
 
 Without `--device` it starts an emulator with a new token. With `--device` it uses

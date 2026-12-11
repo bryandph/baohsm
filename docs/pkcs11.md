@@ -31,8 +31,26 @@ Mechanisms:
   `ulIvBits`, are accepted. The update calls return nothing and the whole result comes
   from the final call, within the 12 KiB limit.
 - `CKM_EC_KEY_PAIR_GEN`, `CKM_ECDSA`, `CKM_ECDSA_SHA256`, `CKM_ECDSA_SHA384`,
-  `CKM_ECDSA_SHA512`. With a hashing mechanism the module hashes, so the message may
-  arrive in parts; `CKM_ECDSA` takes its digest in one piece.
+  `CKM_ECDSA_SHA512`, on P-384 and P-521. With a hashing mechanism the module hashes,
+  so the message may arrive in parts; `CKM_ECDSA` takes its digest in one piece.
+- `CKM_RSA_PKCS_KEY_PAIR_GEN`, with `CKA_MODULUS_BITS` 3072 or 4096 and
+  `CKA_PUBLIC_EXPONENT` 65537 or left out. Both halves show `CKA_MODULUS`,
+  `CKA_MODULUS_BITS` and `CKA_PUBLIC_EXPONENT`.
+- `CKM_RSA_PKCS` and `CKM_SHA224_RSA_PKCS` to `CKM_SHA512_RSA_PKCS`, for signing only.
+  With a hash the module builds the `DigestInfo`; `CKM_RSA_PKCS` signs the data it is
+  given, in one piece.
+- `CKM_RSA_PKCS_PSS` and `CKM_SHA224_RSA_PKCS_PSS` to `CKM_SHA512_RSA_PKCS_PSS`. MGF1
+  must use the mechanism's hash, and the salt must fit beside it in the key.
+  `CKM_RSA_PKCS_PSS` takes a digest in one piece.
+- `CKM_RSA_PKCS_OAEP`, for `C_Decrypt` with the private key only. The hash is SHA-1 to
+  SHA-512, MGF1 uses the same, and a label of up to 1 KiB comes as
+  `CKZ_DATA_SPECIFIED`. Encryption is left to the application, which has the public
+  key; `C_EncryptInit` refuses the mechanism. An RSA pair can sign, decrypt or both,
+  but not wrap or unwrap.
+- `CKM_EC_EDWARDS_KEY_PAIR_GEN`, `CKM_EDDSA`, for Ed25519 in its pure form.
+  `CKA_EC_PARAMS` may be the curve's OID or its name as a printable string, and reads
+  back as the OID. `CKA_EC_POINT` is the 32-byte key in a DER octet string. The
+  message may arrive in parts up to 12 KiB in all; Ed25519ph and contexts are refused.
 - `CKM_ML_DSA_KEY_PAIR_GEN`, `CKM_ML_DSA`. The parameter set comes from
   `CKA_PARAMETER_SET`. The context comes from `CK_SIGN_ADDITIONAL_CONTEXT`, and
   `CKH_DETERMINISTIC_REQUIRED` is refused. The module computes mu as the message
@@ -40,7 +58,8 @@ Mechanisms:
   running hash, however long the message.
 
 Objects: an AES key is one secret key object; a key pair is a private and a public key
-object, and destroying the private key destroys the pair. Every key is a token object
+object, and destroying the private key destroys the pair. The private exponent and
+the primes of an RSA key cannot be read. Every key is a token object
 that is private, sensitive and not extractable. `CKA_VALUE` of an ML-DSA public key is
 its encoding; the private `CKA_VALUE` and `CKA_SEED` cannot be read. A template that
 asks for something the token cannot do (extractable, a session object) is refused.
@@ -64,8 +83,10 @@ Set `BAOHSM_DEBUG=1` to see which attribute a refusal was about.
   [DEVELOPMENT.md](../DEVELOPMENT.md)). Without xous-core pull request 1032, bytes
   that arrive while the application is busy wait until more bytes follow, and a
   request can go unseen until the module gives up.
-- The module gives up on an answer after 10 seconds and closes its sessions. Nothing
-  is retried. A request too large for one message is refused with
+- The module gives up on an answer after 10 seconds, or 30 for an RSA signature or
+  decryption, 15 minutes for making an RSA-3072 key and an hour for an RSA-4096 key,
+  and closes its sessions. Nothing is retried. Making an RSA-4096 key took 5 to 8
+  minutes on a Dabao, and the port stays locked meanwhile. A request too large for one message is refused with
   `CKR_DATA_LEN_RANGE` and changes nothing.
 
 ## SECURITY CONSIDERATIONS

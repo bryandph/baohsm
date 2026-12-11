@@ -9,9 +9,13 @@ use ml_dsa::{MlDsa44, MlDsa65, MlDsa87, MlDsaParams};
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 
 use baohsm_proto::message::{
-    ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
-    MAX_ML_DSA_CONTEXT_LEN,
+    ErrorCode, GCM_NONCE_LEN, GCM_TAG_LEN, HashAlg, KeyKind, MAX_AAD_LEN, MAX_CRYPT_LEN,
+    MAX_ML_DSA_CONTEXT_LEN, MAX_OAEP_LABEL_LEN, RSA_PUBLIC_EXPONENT,
 };
+use crypto_bigint::ConcatenatingMul;
+use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss};
+use zeroize::Zeroizing;
 
 fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> {
     if nonce.len() != GCM_NONCE_LEN || aad.len() > MAX_AAD_LEN {
@@ -81,17 +85,6 @@ pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, E
         return Err(ErrorCode::InvalidArgument);
     }
     match kind {
-        KeyKind::Aes256 | KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
-            Err(ErrorCode::KeyTypeMismatch)
-        }
-        KeyKind::EcP256 => {
-            use p256::ecdsa::signature::hazmat::PrehashSigner;
-            let key = p256::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
-            let signature: p256::ecdsa::Signature = key
-                .sign_prehash(digest)
-                .map_err(|_| ErrorCode::InvalidArgument)?;
-            Ok(signature.to_bytes().to_vec())
-        }
         KeyKind::EcP384 => {
             use p384::ecdsa::signature::hazmat::PrehashSigner;
             let key = p384::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
@@ -108,7 +101,198 @@ pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, E
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             Ok(signature.to_bytes().to_vec())
         }
+        _ => Err(ErrorCode::KeyTypeMismatch),
     }
+}
+
+/// Runs `$body` with `$D` standing for the hash function `$hash` names.
+macro_rules! with_hash {
+    ($hash:expr, $D:ident => $body:expr) => {
+        match $hash {
+            HashAlg::Sha1 => {
+                type $D = sha1::Sha1;
+                $body
+            }
+            HashAlg::Sha224 => {
+                type $D = sha2::Sha224;
+                $body
+            }
+            HashAlg::Sha256 => {
+                type $D = sha2::Sha256;
+                $body
+            }
+            HashAlg::Sha384 => {
+                type $D = sha2::Sha384;
+                $body
+            }
+            HashAlg::Sha512 => {
+                type $D = sha2::Sha512;
+                $body
+            }
+        }
+    };
+}
+
+/// Length of each of an RSA key's two primes as stored, in bytes: half the
+/// modulus.
+fn rsa_prime_len(bits: usize) -> usize {
+    bits / 16
+}
+
+/// Generates an RSA key with public exponent 65537. It is stored as its two
+/// primes, `p` then `q`, each big-endian and half as long as the modulus;
+/// everything else is worked out from them when the key is used.
+pub fn rsa_generate<R: TryCryptoRng + ?Sized>(
+    kind: KeyKind,
+    rng: &mut R,
+) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+    let bits = kind.rsa_bits().ok_or(ErrorCode::KeyTypeMismatch)?;
+    let half = rsa_prime_len(bits);
+    let key = PrivateKey::new(rng, bits).map_err(|_| ErrorCode::Device)?;
+    if key.primes().len() != 2 || key.e() != &BoxedUint::from(RSA_PUBLIC_EXPONENT) {
+        return Err(ErrorCode::Device);
+    }
+    let mut secret = Zeroizing::new(Vec::with_capacity(2 * half));
+    for prime in key.primes() {
+        let bytes = Zeroizing::new(prime.as_ref().to_be_bytes());
+        let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
+        let significant = &bytes[start..];
+        if significant.len() > half {
+            return Err(ErrorCode::Device);
+        }
+        let padded = secret.len() + half - significant.len();
+        secret.resize(padded, 0);
+        secret.extend_from_slice(significant);
+    }
+    Ok(secret)
+}
+
+/// The two primes of a stored RSA key, each of exactly half the modulus's
+/// bits, as a key of that size has.
+fn rsa_primes(kind: KeyKind, secret: &[u8]) -> Option<(BoxedUint, BoxedUint)> {
+    let bits = kind.rsa_bits()?;
+    let half = rsa_prime_len(bits);
+    if secret.len() != 2 * half {
+        return None;
+    }
+    let (p, q) = secret.split_at(half);
+    let odd = |prime: &[u8]| prime[half - 1] & 1 == 1;
+    if !odd(p) || !odd(q) || p == q {
+        return None;
+    }
+    let precision = u32::try_from(half * 8).ok()?;
+    let p = BoxedUint::from_be_slice(p, precision).ok()?;
+    let q = BoxedUint::from_be_slice(q, precision).ok()?;
+    let full = |prime: &BoxedUint| prime.bit_width() as usize == bits / 2;
+    (full(&p) && full(&q)).then_some((p, q))
+}
+
+/// The modulus of a stored RSA key, big-endian and as long as the key.
+/// Cheap: it only multiplies the primes. `None` if the secret cannot be a
+/// key of this kind.
+pub fn rsa_public(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
+    let bits = kind.rsa_bits()?;
+    let (p, q) = rsa_primes(kind, secret)?;
+    let n = p.concatenating_mul(&q);
+    if n.bit_width() as usize != bits {
+        return None;
+    }
+    let bytes = n.to_be_bytes();
+    let len = bits / 8;
+    Some(bytes[bytes.len() - len..].to_vec())
+}
+
+/// Rebuilds the full private key from its primes.
+fn rsa_key(kind: KeyKind, secret: &[u8]) -> Result<PrivateKey, ErrorCode> {
+    let (p, q) = rsa_primes(kind, secret).ok_or(ErrorCode::KeyTypeMismatch)?;
+    let key = PrivateKey::from_primes(alloc::vec![p, q], BoxedUint::from(RSA_PUBLIC_EXPONENT))
+        .map_err(|_| ErrorCode::Device)?;
+    if Some(key.n().as_ref().bit_width() as usize) != kind.rsa_bits() {
+        return Err(ErrorCode::Device);
+    }
+    Ok(key)
+}
+
+/// Signs with RSASSA-PKCS1-v1_5. `data` is what the padding wraps, normally
+/// a `DigestInfo`.
+pub fn rsa_pkcs1_sign<R: TryCryptoRng + ?Sized>(
+    kind: KeyKind,
+    secret: &[u8],
+    data: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, ErrorCode> {
+    let key = rsa_key(kind, secret)?;
+    if data.len() + 11 > key.size() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    key.sign_with_rng(rng, Pkcs1v15Sign::new_unprefixed(), data)
+        .map_err(|_| ErrorCode::Device)
+}
+
+/// Signs a digest with RSASSA-PSS, MGF1 using the same hash. Any salt length
+/// the key has room for is accepted.
+pub fn rsa_pss_sign<R: TryCryptoRng + ?Sized>(
+    kind: KeyKind,
+    secret: &[u8],
+    hash: HashAlg,
+    salt_len: usize,
+    digest: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, ErrorCode> {
+    if hash == HashAlg::Sha1 || digest.len() != hash.output_len() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let key = rsa_key(kind, secret)?;
+    // The encoded message is one bit shorter than the modulus, which for
+    // these sizes is still the whole length in bytes.
+    if salt_len + hash.output_len() + 2 > key.size() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    with_hash!(hash, D => key.sign_with_rng(rng, Pss::<D>::new_with_salt(salt_len), digest))
+        .map_err(|_| ErrorCode::Device)
+}
+
+/// Decrypts with RSAES-OAEP, MGF1 using the same hash. Any failure, bad
+/// padding included, is the same error.
+pub fn rsa_oaep_decrypt<R: TryCryptoRng + ?Sized>(
+    kind: KeyKind,
+    secret: &[u8],
+    hash: HashAlg,
+    label: &[u8],
+    ciphertext: &[u8],
+    rng: &mut R,
+) -> Result<Vec<u8>, ErrorCode> {
+    if label.len() > MAX_OAEP_LABEL_LEN {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let key = rsa_key(kind, secret)?;
+    if ciphertext.len() != key.size() {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    with_hash!(hash, D => key.decrypt_blinded(
+        rng,
+        Oaep::<D>::new_with_label(label.to_vec()),
+        ciphertext
+    ))
+    .map_err(|_| ErrorCode::DecryptFailed)
+}
+
+/// The public key of an Ed25519 key, which is stored as its 32-byte secret.
+pub fn ed25519_public(secret: &[u8]) -> Option<Vec<u8>> {
+    let secret: &[u8; 32] = secret.try_into().ok()?;
+    let key = ed25519_dalek::SigningKey::from_bytes(secret);
+    Some(key.verifying_key().to_bytes().to_vec())
+}
+
+/// Signs a whole message with Ed25519 (RFC 8032, the pure form).
+pub fn ed25519_sign(secret: &[u8], message: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+    use ed25519_dalek::Signer;
+    if message.len() > MAX_CRYPT_LEN {
+        return Err(ErrorCode::InvalidArgument);
+    }
+    let secret: &[u8; 32] = secret.try_into().map_err(|_| ErrorCode::Device)?;
+    let key = ed25519_dalek::SigningKey::from_bytes(secret);
+    Ok(key.sign(message).to_bytes().to_vec())
 }
 
 fn ml_dsa_public_for<P: MlDsaParams>(seed: &ml_dsa::Seed) -> Vec<u8> {
@@ -312,14 +496,6 @@ mod tests {
     /// Checks a signature with the public key, as a relying party would.
     fn verifies(kind: KeyKind, public: &[u8], digest: &[u8], signature: &[u8]) -> bool {
         match kind {
-            KeyKind::EcP256 => {
-                use p256::ecdsa::signature::hazmat::PrehashVerifier;
-                let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(public).unwrap();
-                let Ok(signature) = p256::ecdsa::Signature::from_slice(signature) else {
-                    return false;
-                };
-                key.verify_prehash(digest, &signature).is_ok()
-            }
             KeyKind::EcP384 => {
                 use p384::ecdsa::signature::hazmat::PrehashVerifier;
                 let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(public).unwrap();
@@ -342,11 +518,7 @@ mod tests {
 
     #[test]
     fn signatures_verify_under_the_public_key() {
-        for (kind, len) in [
-            (KeyKind::EcP256, 32),
-            (KeyKind::EcP384, 48),
-            (KeyKind::EcP521, 66),
-        ] {
+        for (kind, len) in [(KeyKind::EcP384, 48), (KeyKind::EcP521, 66)] {
             // A P-521 key is 521 bits in 66 bytes, so its first byte is 0 or 1.
             let secret_of = |fill: u8| {
                 let mut secret = vec![fill; len];
@@ -375,33 +547,40 @@ mod tests {
         }
     }
 
-    /// RFC 6979 appendix A.2.5: P-256, SHA-256, message "sample".
+    /// RFC 6979 appendix A.2.6: P-384, SHA-384, message "sample".
     #[test]
     fn matches_the_rfc_6979_vector() {
-        use sha2::{Digest, Sha256};
-        let key = hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
-        let digest = Sha256::digest(b"sample");
+        use sha2::{Digest, Sha384};
+        let key = hex(concat!(
+            "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d8",
+            "96d5724e4c70a825f872c9ea60d2edf5"
+        ));
+        let digest = Sha384::digest(b"sample");
         assert_eq!(
-            ecdsa_sign(KeyKind::EcP256, &key, &digest).unwrap(),
+            ecdsa_sign(KeyKind::EcP384, &key, &digest).unwrap(),
             hex(concat!(
-                "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716",
-                "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+                "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c",
+                "81a648152e44acf96e36dd1e80fabe46",
+                "99ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94f",
+                "a329c145786e679e7b82c71a38628ac8"
             ))
         );
     }
 
     #[test]
     fn signing_checks_its_input() {
-        let secret = [0x42; 32];
+        let secret = [0x42; 48];
         let invalid = Err(ErrorCode::InvalidArgument);
-        assert_eq!(ecdsa_sign(KeyKind::EcP256, &secret, &[0; 19]), invalid);
-        assert_eq!(ecdsa_sign(KeyKind::EcP256, &secret, &[0; 65]), invalid);
-        assert_eq!(
-            ecdsa_sign(KeyKind::Aes256, &secret, &[0; 32]),
-            Err(ErrorCode::KeyTypeMismatch)
-        );
+        assert_eq!(ecdsa_sign(KeyKind::EcP384, &secret, &[0; 19]), invalid);
+        assert_eq!(ecdsa_sign(KeyKind::EcP384, &secret, &[0; 65]), invalid);
+        for kind in [KeyKind::Aes256, KeyKind::RetiredEcP256, KeyKind::Ed25519] {
+            assert_eq!(
+                ecdsa_sign(kind, &[0x42; 32], &[0; 32]),
+                Err(ErrorCode::KeyTypeMismatch)
+            );
+        }
         // A longer digest than the curve is allowed, as PKCS#11 requires.
-        assert!(ecdsa_sign(KeyKind::EcP256, &secret, &[1; 48]).is_ok());
+        assert!(ecdsa_sign(KeyKind::EcP384, &secret, &[1; 64]).is_ok());
     }
 
     /// p521 before 0.14.1 could reuse a nonce for prehashes of 66 bytes or
@@ -486,11 +665,190 @@ mod tests {
             Err(ErrorCode::InvalidArgument)
         );
         assert_eq!(
-            ml_dsa_sign(KeyKind::EcP256, &seed, &[0; 64], &[0; 32]),
+            ml_dsa_sign(KeyKind::EcP384, &seed, &[0; 64], &[0; 32]),
             Err(ErrorCode::KeyTypeMismatch)
         );
         assert!(ml_dsa_sign(KeyKind::MlDsa44, &[0; 31], &[0; 64], &[0; 32]).is_err());
         assert!(ml_dsa_public(KeyKind::MlDsa44, &[0; 31]).is_none());
         assert!(ml_dsa_public(KeyKind::Aes256, &seed).is_none());
+    }
+
+    /// A deterministic generator, so that a failing test can be rerun.
+    struct TestRng(shake::Shake256Reader);
+
+    impl TestRng {
+        fn new(seed: &[u8]) -> Self {
+            let mut hasher = Shake256::default();
+            hasher.update(seed);
+            Self(hasher.finalize_xof())
+        }
+    }
+
+    impl TryRng for TestRng {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            let mut bytes = [0; 4];
+            self.0.read(&mut bytes);
+            Ok(u32::from_le_bytes(bytes))
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            let mut bytes = [0; 8];
+            self.0.read(&mut bytes);
+            Ok(u64::from_le_bytes(bytes))
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            self.0.read(dst);
+            Ok(())
+        }
+    }
+
+    impl TryCryptoRng for TestRng {}
+
+    fn rsa_public_key(kind: KeyKind, secret: &[u8]) -> rsa::PublicKey {
+        let modulus = rsa_public(kind, secret).unwrap();
+        let bits = kind.rsa_bits().unwrap() as u32;
+        let n = BoxedUint::from_be_slice(&modulus, bits).unwrap();
+        rsa::PublicKey::new(n, BoxedUint::from(RSA_PUBLIC_EXPONENT)).unwrap()
+    }
+
+    /// DER `DigestInfo` prefix for SHA-256 (RFC 8017, section 9.2).
+    const SHA256_DIGEST_INFO: &str = "3031300d060960864801650304020105000420";
+
+    #[test]
+    fn rsa_keys_sign_and_decrypt() {
+        use sha2::{Digest, Sha256};
+        for kind in [KeyKind::Rsa3072, KeyKind::Rsa4096] {
+            let bits = kind.rsa_bits().unwrap();
+            let mut rng = TestRng::new(&[bits as u8]);
+            let secret = rsa_generate(kind, &mut rng).unwrap();
+            assert_eq!(secret.len(), bits / 8);
+            let public = rsa_public_key(kind, &secret);
+            assert_eq!(public.size(), bits / 8);
+            assert_eq!(rsa_public(kind, &secret).unwrap().len(), bits / 8);
+
+            let digest = Sha256::digest(b"baohsm");
+            let mut info = hex(SHA256_DIGEST_INFO);
+            info.extend_from_slice(&digest);
+            let signature = rsa_pkcs1_sign(kind, &secret, &info, &mut rng).unwrap();
+            assert_eq!(signature.len(), bits / 8);
+            assert!(
+                public
+                    .verify(Pkcs1v15Sign::new_unprefixed(), &info, &signature)
+                    .is_ok()
+            );
+            let mut other = info.clone();
+            other[25] ^= 1;
+            assert!(
+                public
+                    .verify(Pkcs1v15Sign::new_unprefixed(), &other, &signature)
+                    .is_err()
+            );
+
+            for salt_len in [0, 32, bits / 8 - 32 - 2] {
+                let signature =
+                    rsa_pss_sign(kind, &secret, HashAlg::Sha256, salt_len, &digest, &mut rng)
+                        .unwrap();
+                assert_eq!(signature.len(), bits / 8);
+                let scheme = Pss::<sha2::Sha256>::new_with_salt(salt_len);
+                assert!(public.verify(scheme, &digest, &signature).is_ok());
+            }
+
+            for (hash, label) in [(HashAlg::Sha256, &b""[..]), (HashAlg::Sha1, b"label")] {
+                let ciphertext = with_hash!(hash, D => public.encrypt(
+                    &mut rng,
+                    Oaep::<D>::new_with_label(label.to_vec()),
+                    b"a data encryption key"
+                ))
+                .unwrap();
+                assert_eq!(
+                    rsa_oaep_decrypt(kind, &secret, hash, label, &ciphertext, &mut rng).unwrap(),
+                    b"a data encryption key"
+                );
+                let failed = Err(ErrorCode::DecryptFailed);
+                let mut altered = ciphertext.clone();
+                altered[40] ^= 1;
+                assert_eq!(
+                    rsa_oaep_decrypt(kind, &secret, hash, label, &altered, &mut rng),
+                    failed
+                );
+                assert_eq!(
+                    rsa_oaep_decrypt(kind, &secret, hash, b"other", &ciphertext, &mut rng),
+                    failed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rsa_checks_its_input() {
+        let kind = KeyKind::Rsa3072;
+        let mut rng = TestRng::new(b"input");
+        let secret = rsa_generate(kind, &mut rng).unwrap();
+        let invalid = Err(ErrorCode::InvalidArgument);
+        // PKCS#1 v1.5 needs 11 bytes of padding.
+        assert!(rsa_pkcs1_sign(kind, &secret, &[1; 373], &mut rng).is_ok());
+        assert_eq!(rsa_pkcs1_sign(kind, &secret, &[1; 374], &mut rng), invalid);
+        // A PSS digest must be as long as its hash, SHA-1 is refused, and the
+        // salt must fit.
+        let pss = |hash, salt_len, digest: &[u8], rng: &mut TestRng| {
+            rsa_pss_sign(kind, &secret, hash, salt_len, digest, rng)
+        };
+        assert_eq!(pss(HashAlg::Sha256, 32, &[0; 48], &mut rng), invalid);
+        assert_eq!(pss(HashAlg::Sha1, 20, &[0; 20], &mut rng), invalid);
+        assert!(pss(HashAlg::Sha512, 384 - 64 - 2, &[0; 64], &mut rng).is_ok());
+        assert_eq!(
+            pss(HashAlg::Sha512, 384 - 64 - 1, &[0; 64], &mut rng),
+            invalid
+        );
+        // OAEP ciphertext is exactly as long as the modulus.
+        assert_eq!(
+            rsa_oaep_decrypt(kind, &secret, HashAlg::Sha256, b"", &[1; 383], &mut rng),
+            invalid
+        );
+        assert_eq!(
+            rsa_oaep_decrypt(
+                kind,
+                &secret,
+                HashAlg::Sha256,
+                &vec![0; MAX_OAEP_LABEL_LEN + 1],
+                &[1; 384],
+                &mut rng
+            ),
+            invalid
+        );
+        // A secret of the wrong size, or of a 4096-bit key, is not a 3072-bit
+        // key.
+        assert!(rsa_public(kind, &secret[1..]).is_none());
+        assert!(rsa_public(KeyKind::Rsa4096, &secret).is_none());
+        assert!(rsa_public(kind, &[0; 384]).is_none());
+        assert_eq!(
+            rsa_pkcs1_sign(KeyKind::EcP384, &secret, &[1; 32], &mut rng),
+            Err(ErrorCode::KeyTypeMismatch)
+        );
+    }
+
+    /// RFC 8032 section 7.1, test 1: the empty message.
+    #[test]
+    fn ed25519_matches_rfc_8032() {
+        let secret = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        assert_eq!(
+            ed25519_public(&secret).unwrap(),
+            hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        );
+        assert_eq!(
+            ed25519_sign(&secret, b"").unwrap(),
+            hex(concat!(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155",
+                "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            ))
+        );
+        assert!(ed25519_public(&secret[1..]).is_none());
+        assert_eq!(
+            ed25519_sign(&secret, &vec![0; MAX_CRYPT_LEN + 1]),
+            Err(ErrorCode::InvalidArgument)
+        );
     }
 }

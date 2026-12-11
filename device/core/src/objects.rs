@@ -1,11 +1,17 @@
 //! The keys the token holds.
 //!
-//! Each key is one record in its own run of storage slots, encrypted under
-//! the token key. A record is written once and never changed in place: it is
-//! created whole and destroyed by overwriting its slots. A run of slots that
-//! holds data which does not decrypt is therefore a creation or destruction
+//! Each key is one record, encrypted under the token key, in a run of one or
+//! more consecutive blocks of eight storage slots. Most keys fit in one
+//! block; an RSA key takes two or three. A record starts with its length, in
+//! the clear, which says how many blocks it covers.
+//!
+//! A record is written once and never changed in place: it is created whole
+//! and destroyed by overwriting its blocks. A block that starts something
+//! which does not decrypt is therefore part of a creation or destruction
 //! that power loss cut short, and is treated as free. In the first case the
-//! host never got an answer; in the second the key was meant to go.
+//! host never got an answer; in the second the key was meant to go. The
+//! blocks after such a block are looked at on their own, since a damaged
+//! length could claim blocks that belong to the next key.
 //!
 //! The token key is only available once a PIN has been given, so nothing
 //! here can be read, listed or counted before the first login. The index is
@@ -24,10 +30,11 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::platform::KeyStore;
 use crate::token::TokenKey;
 
-/// Slots one key occupies.
+/// Slots in one block. A key takes one or more whole blocks.
 pub const OBJECT_SLOTS: usize = 8;
 const SLOT_LEN: usize = 32;
 const EXTENT_LEN: usize = OBJECT_SLOTS * SLOT_LEN;
+const TAG_LEN: usize = 16;
 const LEN_PREFIX: usize = 2;
 pub const NONCE_LEN: usize = 12;
 /// Bound into every record, so that nothing else encrypted under the token
@@ -54,26 +61,24 @@ impl Drop for KeyRecord {
 /// Length of the secret for each kind of key, in bytes.
 pub fn secret_len(kind: KeyKind) -> usize {
     match kind {
-        KeyKind::Aes256 | KeyKind::EcP256 => 32,
+        KeyKind::Aes256 | KeyKind::RetiredEcP256 | KeyKind::Ed25519 => 32,
         KeyKind::EcP384 => 48,
         KeyKind::EcP521 => 66,
         // An ML-DSA key is stored as the seed it is expanded from.
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => 32,
+        // An RSA key is stored as its two primes, each half the modulus.
+        KeyKind::Rsa3072 => 384,
+        KeyKind::Rsa4096 => 512,
     }
 }
 
-/// The public half of a key: the uncompressed SEC1 point for an
-/// elliptic-curve key, the encoded public key for an ML-DSA key, nothing for
-/// a symmetric one. `None` means the secret is not a valid private key of
-/// that kind.
+/// The public half of a key, as [`ObjectInfo::public`] describes it.
+/// `None` means the secret is not a valid private key of that kind, or the
+/// kind is one the device no longer supports.
 pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
     match kind {
         KeyKind::Aes256 => (secret.len() == secret_len(kind)).then(Vec::new),
-        KeyKind::EcP256 => {
-            use p256::elliptic_curve::sec1::ToSec1Point;
-            let key = p256::SecretKey::from_slice(secret).ok()?;
-            Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
-        }
+        KeyKind::RetiredEcP256 => None,
         KeyKind::EcP384 => {
             use p384::elliptic_curve::sec1::ToSec1Point;
             let key = p384::SecretKey::from_slice(secret).ok()?;
@@ -87,6 +92,8 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
             crate::crypto::ml_dsa_public(kind, secret)
         }
+        KeyKind::Rsa3072 | KeyKind::Rsa4096 => crate::crypto::rsa_public(kind, secret),
+        KeyKind::Ed25519 => crate::crypto::ed25519_public(secret),
     }
 }
 
@@ -94,22 +101,54 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
 pub fn usage_fits(kind: KeyKind, usage: &Usage) -> bool {
     match kind.family() {
         KeyFamily::Aes => !(usage.sign || usage.verify),
-        KeyFamily::Ec | KeyFamily::MlDsa => {
+        KeyFamily::Ec | KeyFamily::MlDsa | KeyFamily::Ed25519 => {
             !(usage.encrypt || usage.decrypt || usage.wrap || usage.unwrap)
         }
+        // RSA signs and decrypts with OAEP. It does not wrap keys.
+        KeyFamily::Rsa => !(usage.wrap || usage.unwrap),
+        KeyFamily::Retired => false,
     }
 }
 
+/// Blocks a sealed record of `len` bytes, length prefix included, covers.
+fn blocks_for(len: usize) -> usize {
+    len.div_ceil(EXTENT_LEN)
+}
+
+/// Bytes a record takes in storage, length prefix included. The handle is
+/// taken at its largest, so this is never less than the record will need.
+fn stored_len(kind: KeyKind, label_len: usize, key_id_len: usize) -> usize {
+    let record = KeyRecord {
+        handle: u32::MAX,
+        kind,
+        label: "x".repeat(label_len),
+        key_id: alloc::vec![0; key_id_len],
+        usage: Usage::default(),
+        secret: alloc::vec![0; secret_len(kind)],
+    };
+    let plain = postcard::to_allocvec(&record).map_or(usize::MAX / 2, |plain| plain.len());
+    LEN_PREFIX + NONCE_LEN + plain + TAG_LEN
+}
+
 struct Entry {
+    /// First block of the record.
     extent: usize,
+    /// Blocks it covers.
+    blocks: usize,
     info: ObjectInfo,
+}
+
+impl Entry {
+    fn covers(&self, block: usize) -> bool {
+        (self.extent..self.extent + self.blocks).contains(&block)
+    }
 }
 
 /// The index of keys, and where each lives.
 pub struct ObjectStore {
     /// First slot this store owns.
     first_slot: usize,
-    /// Number of key-sized runs of slots.
+    /// Number of blocks.
     extents: usize,
     entries: Vec<Entry>,
     /// Whether `entries` has been read from storage.
@@ -120,15 +159,25 @@ fn cipher(key: &TokenKey) -> Result<Aes256Gcm, ErrorCode> {
     Aes256Gcm::new_from_slice(&key[..]).map_err(|_| ErrorCode::Device)
 }
 
-fn read_extent<K: KeyStore>(keystore: &mut K, first_slot: usize) -> Result<Vec<u8>, ErrorCode> {
-    let mut bytes = Vec::with_capacity(EXTENT_LEN);
-    for slot in 0..OBJECT_SLOTS {
+/// Reads `blocks` blocks from `first_slot` on.
+fn read_blocks<K: KeyStore>(
+    keystore: &mut K,
+    first_slot: usize,
+    blocks: usize,
+) -> Result<Vec<u8>, ErrorCode> {
+    let mut bytes = Vec::with_capacity(blocks * EXTENT_LEN);
+    for slot in 0..blocks * OBJECT_SLOTS {
         let data = keystore
             .read_slot(first_slot + slot)
             .map_err(|_| ErrorCode::Device)?;
         bytes.extend_from_slice(&data);
     }
     Ok(bytes)
+}
+
+/// The number of blocks the record starting with `first` says it covers.
+fn claimed_blocks(first: &[u8]) -> usize {
+    blocks_for(LEN_PREFIX + usize::from(u16::from_le_bytes([first[0], first[1]])))
 }
 
 fn is_blank(bytes: &[u8]) -> bool {
@@ -174,19 +223,32 @@ impl ObjectStore {
             return Ok(());
         }
         let mut entries = Vec::new();
-        for extent in 0..self.extents {
-            let bytes = read_extent(keystore, self.slot_of(extent))?;
-            if is_blank(&bytes) {
+        let mut extent = 0;
+        while extent < self.extents {
+            let first = read_blocks(keystore, self.slot_of(extent), 1)?;
+            let blocks = claimed_blocks(&first);
+            if is_blank(&first) || extent + blocks > self.extents {
+                extent += 1;
                 continue;
             }
+            let mut bytes = first;
+            if blocks > 1 {
+                bytes.extend(read_blocks(keystore, self.slot_of(extent + 1), blocks - 1)?);
+            }
             let Some(record) = decode_extent(key, &bytes) else {
+                extent += 1;
                 continue;
             };
+            let here = extent;
+            extent += blocks;
+            // A key of a kind the device no longer supports is not listed,
+            // and its blocks are free.
             let Some(public) = public_part(record.kind, &record.secret) else {
                 continue;
             };
             entries.push(Entry {
-                extent,
+                extent: here,
+                blocks,
                 info: ObjectInfo {
                     handle: record.handle,
                     kind: record.kind,
@@ -210,13 +272,36 @@ impl ObjectStore {
         self.entries.len()
     }
 
-    /// Room for this many more keys.
-    pub fn free(&self) -> usize {
-        self.extents.saturating_sub(self.entries.len())
+    /// The first run of `blocks` free blocks, given which are taken.
+    fn find_run(taken: &[bool], blocks: usize) -> Option<usize> {
+        let mut run = 0;
+        for (block, &used) in taken.iter().enumerate() {
+            run = if used { 0 } else { run + 1 };
+            if run == blocks {
+                return Some(block + 1 - blocks);
+            }
+        }
+        None
     }
 
-    pub fn is_full(&self) -> bool {
-        self.entries.len() >= self.extents
+    fn taken(&self) -> Vec<bool> {
+        (0..self.extents)
+            .map(|block| self.entries.iter().any(|entry| entry.covers(block)))
+            .collect()
+    }
+
+    /// Whether keys of these kinds, labels and identifiers would all fit,
+    /// each placed where [`Self::create`] would place it.
+    pub fn has_room(&self, keys: impl IntoIterator<Item = (KeyKind, usize, usize)>) -> bool {
+        let mut taken = self.taken();
+        for (kind, label_len, key_id_len) in keys {
+            let blocks = blocks_for(stored_len(kind, label_len, key_id_len));
+            let Some(start) = Self::find_run(&taken, blocks) else {
+                return false;
+            };
+            taken[start..start + blocks].fill(true);
+        }
+        true
     }
 
     pub fn handles(&self) -> Vec<u32> {
@@ -243,7 +328,7 @@ impl ObjectStore {
             .iter()
             .find(|entry| entry.info.handle == handle)
             .ok_or(ErrorCode::ObjectNotFound)?;
-        let bytes = read_extent(keystore, self.slot_of(entry.extent))?;
+        let bytes = read_blocks(keystore, self.slot_of(entry.extent), entry.blocks)?;
         // The record was readable when the index was built. If it is not
         // now, the storage has changed underneath us.
         let mut record = decode_extent(key, &bytes).ok_or(ErrorCode::StorageCorrupt)?;
@@ -267,9 +352,6 @@ impl ObjectStore {
         if !self.indexed {
             return Err(ErrorCode::Device);
         }
-        let extent = (0..self.extents)
-            .find(|extent| self.entries.iter().all(|entry| entry.extent != *extent))
-            .ok_or(ErrorCode::StorageFull)?;
         let record = KeyRecord {
             handle: info.handle,
             kind: info.kind,
@@ -291,16 +373,20 @@ impl ObjectStore {
         plain.zeroize();
         let sealed = sealed?;
         let len = NONCE_LEN + sealed.len();
-        if LEN_PREFIX + len > EXTENT_LEN {
-            return Err(ErrorCode::Device);
-        }
-        let mut bytes = Vec::with_capacity(EXTENT_LEN);
-        bytes.extend_from_slice(&(len as u16).to_le_bytes());
+        let len_prefix = u16::try_from(len).map_err(|_| ErrorCode::Device)?;
+        let blocks = blocks_for(LEN_PREFIX + len);
+        let extent = Self::find_run(&self.taken(), blocks).ok_or(ErrorCode::StorageFull)?;
+        let mut bytes = Vec::with_capacity(blocks * EXTENT_LEN);
+        bytes.extend_from_slice(&len_prefix.to_le_bytes());
         bytes.extend_from_slice(&nonce);
         bytes.extend_from_slice(&sealed);
-        bytes.resize(EXTENT_LEN, 0);
+        bytes.resize(blocks * EXTENT_LEN, 0);
         self.write_extent(keystore, extent, &bytes)?;
-        self.entries.push(Entry { extent, info });
+        self.entries.push(Entry {
+            extent,
+            blocks,
+            info,
+        });
         Ok(())
     }
 
@@ -326,7 +412,9 @@ impl ObjectStore {
             .iter()
             .position(|entry| entry.info.handle == handle)
             .ok_or(ErrorCode::ObjectNotFound)?;
-        self.write_extent(keystore, self.entries[position].extent, &[0; EXTENT_LEN])?;
+        let entry = &self.entries[position];
+        let zeros = alloc::vec![0; entry.blocks * EXTENT_LEN];
+        self.write_extent(keystore, entry.extent, &zeros)?;
         self.entries.remove(position);
         Ok(())
     }
@@ -338,7 +426,7 @@ impl ObjectStore {
         self.entries.clear();
         self.indexed = false;
         for extent in 0..self.extents {
-            if !is_blank(&read_extent(keystore, self.slot_of(extent))?) {
+            if !is_blank(&read_blocks(keystore, self.slot_of(extent), 1)?) {
                 self.write_extent(keystore, extent, &[0; EXTENT_LEN])?;
             }
         }

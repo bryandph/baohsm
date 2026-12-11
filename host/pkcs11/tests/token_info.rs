@@ -356,6 +356,35 @@ impl Api {
     }
 }
 
+/// Repeatable randomness for encrypting to the token in software.
+struct TestRng(u64);
+
+impl rsa::rand_core::TryRng for TestRng {
+    type Error = std::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(self.try_next_u64()? as u32)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut bytes = [0; 8];
+        self.try_fill_bytes(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        use sha2::Digest;
+        for chunk in dst.chunks_mut(32) {
+            self.0 += 1;
+            let block = sha2::Sha256::digest(self.0.to_le_bytes());
+            chunk.copy_from_slice(&block[..chunk.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl rsa::rand_core::TryCryptoRng for TestRng {}
+
 const RO: CK_FLAGS = CKF_SERIAL_SESSION;
 const RW: CK_FLAGS = CKF_SERIAL_SESSION | CKF_RW_SESSION;
 
@@ -460,7 +489,7 @@ fn drives_the_emulated_token() {
         unsafe { list.C_GetMechanismList.unwrap()(SLOT_ID, ptr::null_mut(), &mut count) },
         CKR_OK
     );
-    assert_eq!(count, 9);
+    assert_eq!(count, 23);
 
     // Sessions work on a fresh token, but nobody can log in.
     let session = api.open(RW).unwrap();
@@ -1061,6 +1090,291 @@ fn drives_the_emulated_token() {
             CKR_OPERATION_NOT_INITIALIZED
         );
     }
+    // Signs with a mechanism that may carry parameters, with the two-call
+    // convention.
+    let sign_with = |session, mechanism: &mut CK_MECHANISM, key, data: &[u8]| {
+        match unsafe { list.C_SignInit.unwrap()(session, mechanism, key) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let run = list.C_Sign.unwrap();
+        let (data_ptr, len) = (data.as_ptr().cast_mut(), data.len() as CK_ULONG);
+        let mut needed = 0;
+        match unsafe { run(session, data_ptr, len, ptr::null_mut(), &mut needed) } {
+            CKR_OK => {}
+            code => return Err(code),
+        }
+        let mut signature = vec![0u8; needed as usize];
+        match unsafe { run(session, data_ptr, len, signature.as_mut_ptr(), &mut needed) } {
+            CKR_OK => Ok(signature),
+            code => Err(code),
+        }
+    };
+    let generate_pair = |mechanism, public: &mut [CK_ATTRIBUTE], private: &mut [CK_ATTRIBUTE]| {
+        let mut mechanism = CK_MECHANISM {
+            mechanism,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        let (mut public_key, mut private_key) = (0, 0);
+        let rv = unsafe {
+            list.C_GenerateKeyPair.unwrap()(
+                session,
+                &mut mechanism,
+                public.as_mut_ptr(),
+                public.len() as CK_ULONG,
+                private.as_mut_ptr(),
+                private.len() as CK_ULONG,
+                &mut public_key,
+                &mut private_key,
+            )
+        };
+        assert_eq!(rv, CKR_OK);
+        (public_key, private_key)
+    };
+
+    // RSA: a 3072-bit pair that signs and decrypts. Each padding is checked
+    // in software with the public key the token gives out.
+    {
+        use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, Pss};
+        use sha2::{Digest, Sha256};
+        let bits = (3072 as CK_ULONG).to_ne_bytes();
+        let (rsa_public, rsa_private) = generate_pair(
+            CKM_RSA_PKCS_KEY_PAIR_GEN,
+            &mut [
+                attr(CKA_TOKEN, &[CK_TRUE]),
+                attr(CKA_MODULUS_BITS, &bits),
+                attr(CKA_PUBLIC_EXPONENT, &[1, 0, 1]),
+                attr(CKA_VERIFY, &[CK_TRUE]),
+                attr(CKA_ENCRYPT, &[CK_TRUE]),
+                attr(CKA_LABEL, b"tls"),
+            ],
+            &mut [
+                attr(CKA_TOKEN, &[CK_TRUE]),
+                attr(CKA_SIGN, &[CK_TRUE]),
+                attr(CKA_DECRYPT, &[CK_TRUE]),
+            ],
+        );
+        assert_eq!(
+            api.get(second, rsa_private, CKA_KEY_TYPE),
+            Ok(CKK_RSA.to_ne_bytes().to_vec())
+        );
+        assert_eq!(
+            api.get(second, rsa_public, CKA_PUBLIC_EXPONENT),
+            Ok(vec![1, 0, 1])
+        );
+        assert_eq!(
+            api.get(second, rsa_private, CKA_PRIME_1),
+            Err(CKR_ATTRIBUTE_SENSITIVE)
+        );
+        let modulus = api.get(second, rsa_public, CKA_MODULUS).unwrap();
+        assert_eq!(modulus.len(), 384);
+        let verifying = rsa::PublicKey::new(
+            BoxedUint::from_be_slice(&modulus, 3072).unwrap(),
+            BoxedUint::from(65_537u32),
+        )
+        .unwrap();
+
+        // PKCS#1 v1.5 with SHA-256: the module hashes and builds the
+        // DigestInfo. This padding has no randomness, so the application
+        // building the DigestInfo itself gets the same signature.
+        let digest = Sha256::digest(b"a certificate");
+        let mut info = vec![
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+            0x01, 0x05, 0x00, 0x04, 0x20,
+        ];
+        info.extend_from_slice(&digest);
+        let signature = sign(second, CKM_SHA256_RSA_PKCS, rsa_private, b"a certificate").unwrap();
+        assert_eq!(signature.len(), 384);
+        assert!(
+            verifying
+                .verify(Pkcs1v15Sign::new_unprefixed(), &info, &signature)
+                .is_ok()
+        );
+        assert_eq!(
+            sign(second, CKM_RSA_PKCS, rsa_private, &info),
+            Ok(signature)
+        );
+        assert_eq!(
+            sign(second, CKM_RSA_PKCS, rsa_private, &[0; 374]),
+            Err(CKR_DATA_LEN_RANGE)
+        );
+
+        // PSS, hashed by the module and by the application.
+        let mut pss = CK_RSA_PKCS_PSS_PARAMS {
+            hashAlg: CKM_SHA256,
+            mgf: CKG_MGF1_SHA256,
+            sLen: 32,
+        };
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_SHA256_RSA_PKCS_PSS,
+            pParameter: ptr::addr_of_mut!(pss).cast(),
+            ulParameterLen: size_of::<CK_RSA_PKCS_PSS_PARAMS>() as CK_ULONG,
+        };
+        let scheme = || Pss::<Sha256>::new_with_salt(32);
+        let signature = sign_with(second, &mut mechanism, rsa_private, b"a certificate").unwrap();
+        assert!(verifying.verify(scheme(), &digest, &signature).is_ok());
+        mechanism.mechanism = CKM_RSA_PKCS_PSS;
+        let signature = sign_with(second, &mut mechanism, rsa_private, &digest).unwrap();
+        assert!(verifying.verify(scheme(), &digest, &signature).is_ok());
+        assert_eq!(
+            sign_with(second, &mut mechanism, rsa_private, &[0; 48]),
+            Err(CKR_DATA_LEN_RANGE)
+        );
+        // The parameters must agree with the mechanism and fit the key. The
+        // mechanism points at them, so they are changed through that pointer.
+        let params = mechanism.pParameter.cast::<CK_RSA_PKCS_PSS_PARAMS>();
+        unsafe { (*params).sLen = 384 - 32 - 1 };
+        assert_eq!(
+            sign_with(second, &mut mechanism, rsa_private, &digest),
+            Err(CKR_MECHANISM_PARAM_INVALID)
+        );
+        unsafe { (*params).sLen = 0 };
+        unsafe { (*params).mgf = CKG_MGF1_SHA1 };
+        assert_eq!(
+            sign_with(second, &mut mechanism, rsa_private, &digest),
+            Err(CKR_MECHANISM_PARAM_INVALID)
+        );
+        unsafe { (*params).mgf = CKG_MGF1_SHA256 };
+        mechanism.mechanism = CKM_SHA384_RSA_PKCS_PSS;
+        assert_eq!(
+            sign_with(second, &mut mechanism, rsa_private, b"m"),
+            Err(CKR_MECHANISM_PARAM_INVALID)
+        );
+
+        // OAEP decryption, with SHA-256 and a label, of what the
+        // application encrypted with the public key.
+        let mut rng = TestRng(0);
+        let ciphertext = verifying
+            .encrypt(
+                &mut rng,
+                Oaep::<Sha256>::new_with_label(b"label".to_vec()),
+                b"a data encryption key",
+            )
+            .unwrap();
+        let mut label = *b"label";
+        let mut oaep = CK_RSA_PKCS_OAEP_PARAMS {
+            hashAlg: CKM_SHA256,
+            mgf: CKG_MGF1_SHA256,
+            source: CKZ_DATA_SPECIFIED,
+            pSourceData: label.as_mut_ptr().cast(),
+            ulSourceDataLen: label.len() as CK_ULONG,
+        };
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_RSA_PKCS_OAEP,
+            pParameter: ptr::addr_of_mut!(oaep).cast(),
+            ulParameterLen: size_of::<CK_RSA_PKCS_OAEP_PARAMS>() as CK_ULONG,
+        };
+        let decrypt_init = list.C_DecryptInit.unwrap();
+        assert_eq!(
+            unsafe { decrypt_init(second, &mut mechanism, rsa_private) },
+            CKR_OK
+        );
+        assert_eq!(
+            api.crypt(second, &ciphertext, true),
+            Ok(b"a data encryption key".to_vec())
+        );
+        // A ciphertext altered in transit, or the wrong length.
+        let mut altered = ciphertext.clone();
+        altered[100] ^= 1;
+        assert_eq!(
+            unsafe { decrypt_init(second, &mut mechanism, rsa_private) },
+            CKR_OK
+        );
+        assert_eq!(
+            api.crypt(second, &altered, true),
+            Err(CKR_ENCRYPTED_DATA_INVALID)
+        );
+        assert_eq!(
+            unsafe { decrypt_init(second, &mut mechanism, rsa_private) },
+            CKR_OK
+        );
+        assert_eq!(
+            api.crypt(second, &ciphertext[1..], true),
+            Err(CKR_ENCRYPTED_DATA_LEN_RANGE)
+        );
+        // Decryption is the private key's; encryption is the application's.
+        assert_eq!(
+            unsafe { decrypt_init(second, &mut mechanism, rsa_public) },
+            CKR_KEY_TYPE_INCONSISTENT
+        );
+        assert_eq!(
+            unsafe { list.C_EncryptInit.unwrap()(second, &mut mechanism, rsa_public) },
+            CKR_MECHANISM_INVALID
+        );
+        // A pair made without asking for decryption cannot decrypt.
+        let (_, signer) = generate_pair(
+            CKM_RSA_PKCS_KEY_PAIR_GEN,
+            &mut [attr(CKA_TOKEN, &[CK_TRUE]), attr(CKA_MODULUS_BITS, &bits)],
+            &mut [attr(CKA_TOKEN, &[CK_TRUE])],
+        );
+        assert_eq!(
+            unsafe { decrypt_init(second, &mut mechanism, signer) },
+            CKR_KEY_FUNCTION_NOT_PERMITTED
+        );
+        assert_eq!(
+            unsafe { list.C_DestroyObject.unwrap()(session, signer) },
+            CKR_OK
+        );
+        assert_eq!(
+            sign(second, CKM_ECDSA, rsa_private, &[0; 48]),
+            Err(CKR_KEY_TYPE_INCONSISTENT)
+        );
+        assert_eq!(
+            unsafe { list.C_DestroyObject.unwrap()(session, rsa_private) },
+            CKR_OK
+        );
+    }
+
+    // Ed25519: the curve given by name, the public key read back as a DER
+    // octet string, and the signature checked in software.
+    {
+        use ed25519_dalek::Verifier;
+        let (ed_public, ed_private) = generate_pair(
+            CKM_EC_EDWARDS_KEY_PAIR_GEN,
+            &mut [
+                attr(CKA_TOKEN, &[CK_TRUE]),
+                attr(CKA_EC_PARAMS, b"\x13\x0cedwards25519"),
+            ],
+            &mut [attr(CKA_TOKEN, &[CK_TRUE]), attr(CKA_LABEL, b"ssh")],
+        );
+        assert_eq!(
+            api.get(second, ed_public, CKA_EC_PARAMS),
+            Ok(vec![0x06, 0x03, 0x2B, 0x65, 0x70])
+        );
+        let point = api.get(second, ed_public, CKA_EC_POINT).unwrap();
+        assert_eq!(point[..2], [0x04, 32]);
+        let verifying =
+            ed25519_dalek::VerifyingKey::from_bytes(point[2..].try_into().unwrap()).unwrap();
+        let signature = sign(second, CKM_EDDSA, ed_private, b"a certificate").unwrap();
+        let parsed = ed25519_dalek::Signature::from_slice(&signature).unwrap();
+        assert!(verifying.verify(b"a certificate", &parsed).is_ok());
+        assert!(verifying.verify(b"another", &parsed).is_err());
+        // Ed25519ph and contexts are not offered.
+        let mut params = CK_EDDSA_PARAMS {
+            phFlag: CK_TRUE,
+            ulContextDataLen: 0,
+            pContextData: ptr::null_mut(),
+        };
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_EDDSA,
+            pParameter: ptr::addr_of_mut!(params).cast(),
+            ulParameterLen: size_of::<CK_EDDSA_PARAMS>() as CK_ULONG,
+        };
+        assert_eq!(
+            sign_with(second, &mut mechanism, ed_private, b"m"),
+            Err(CKR_MECHANISM_PARAM_INVALID)
+        );
+        assert_eq!(
+            sign(second, CKM_EDDSA, private, b"m"),
+            Err(CKR_KEY_TYPE_INCONSISTENT)
+        );
+        assert_eq!(
+            unsafe { list.C_DestroyObject.unwrap()(session, ed_private) },
+            CKR_OK
+        );
+    }
+
     // A request too large to send at all is refused, and the sessions and
     // the login survive it.
     assert_eq!(

@@ -29,6 +29,10 @@ pub const GCM_TAG_LEN: usize = 16;
 pub const MAX_ML_DSA_CONTEXT_LEN: usize = 255;
 /// Length of the value ML-DSA signs, mu in FIPS 204, in bytes.
 pub const ML_DSA_MU_LEN: usize = 64;
+/// The public exponent of every RSA key the device makes.
+pub const RSA_PUBLIC_EXPONENT: u32 = 65_537;
+/// Longest OAEP label, in bytes.
+pub const MAX_OAEP_LABEL_LEN: usize = 1024;
 /// Shortest backup passphrase the device accepts, in bytes.
 pub const MIN_PASSPHRASE_LEN: usize = 16;
 /// Longest backup passphrase the device accepts, in bytes.
@@ -181,6 +185,60 @@ pub enum Request {
         handle: u32,
         mu: Vec<u8>,
     },
+    /// Sign with RSASSA-PKCS1-v1_5. `data` is what the padding wraps: for a
+    /// signature over a hash, the DER `DigestInfo` holding it, which the
+    /// host builds. At most the modulus length less 11 bytes.
+    RsaPkcs1Sign {
+        handle: u32,
+        data: Vec<u8>,
+    },
+    /// Sign a digest with RSASSA-PSS, using MGF1 with the same hash. The
+    /// device draws the salt.
+    RsaPssSign {
+        handle: u32,
+        hash: HashAlg,
+        salt_len: u16,
+        digest: Vec<u8>,
+    },
+    /// Decrypt with RSAES-OAEP, using MGF1 with the same hash. The answer is
+    /// the plaintext.
+    RsaOaepDecrypt {
+        handle: u32,
+        hash: HashAlg,
+        label: Vec<u8>,
+        ciphertext: Vec<u8>,
+    },
+    /// Sign a message with Ed25519 in its pure form (RFC 8032), at most
+    /// [`MAX_CRYPT_LEN`] bytes. The answer is the 64-byte signature.
+    Ed25519Sign {
+        handle: u32,
+        message: Vec<u8>,
+    },
+}
+
+/// A hash function an RSA padding uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HashAlg {
+    /// Accepted for OAEP only, where it is still sound and is many tools'
+    /// default. Signatures need one of the others.
+    Sha1,
+    Sha224,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashAlg {
+    /// Length of the hash, in bytes.
+    pub fn output_len(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha224 => 28,
+            Self::Sha256 => 32,
+            Self::Sha384 => 48,
+            Self::Sha512 => 64,
+        }
+    }
 }
 
 /// What kind of key an object is.
@@ -190,12 +248,18 @@ pub enum Request {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum KeyKind {
     Aes256,
-    EcP256,
+    /// P-256, no longer supported. It keeps its place so that the kinds
+    /// after it keep theirs. The device makes no such key, and a stored one
+    /// is treated as unreadable.
+    RetiredEcP256,
     EcP384,
     MlDsa44,
     MlDsa65,
     MlDsa87,
     EcP521,
+    Rsa3072,
+    Rsa4096,
+    Ed25519,
 }
 
 /// The algorithm family a kind of key belongs to.
@@ -205,14 +269,31 @@ pub enum KeyFamily {
     /// Elliptic-curve keys, which sign with ECDSA.
     Ec,
     MlDsa,
+    /// RSA keys, which sign with PKCS#1 v1.5 or PSS and decrypt with OAEP.
+    Rsa,
+    Ed25519,
+    /// A kind the device no longer supports.
+    Retired,
 }
 
 impl KeyKind {
     pub fn family(self) -> KeyFamily {
         match self {
             Self::Aes256 => KeyFamily::Aes,
-            Self::EcP256 | Self::EcP384 | Self::EcP521 => KeyFamily::Ec,
+            Self::EcP384 | Self::EcP521 => KeyFamily::Ec,
             Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => KeyFamily::MlDsa,
+            Self::Rsa3072 | Self::Rsa4096 => KeyFamily::Rsa,
+            Self::Ed25519 => KeyFamily::Ed25519,
+            Self::RetiredEcP256 => KeyFamily::Retired,
+        }
+    }
+
+    /// The modulus length of an RSA key, in bits.
+    pub fn rsa_bits(self) -> Option<usize> {
+        match self {
+            Self::Rsa3072 => Some(3072),
+            Self::Rsa4096 => Some(4096),
+            _ => None,
         }
     }
 }
@@ -239,8 +320,10 @@ pub struct ObjectInfo {
     pub key_id: Vec<u8>,
     pub usage: Usage,
     /// For an elliptic-curve key, the public point in uncompressed SEC1
-    /// form. For an ML-DSA key, the encoded public key. Empty for a
-    /// symmetric key.
+    /// form. For an ML-DSA key, the encoded public key. For an RSA key, the
+    /// modulus, big-endian and as long as the key; the public exponent is
+    /// always [`RSA_PUBLIC_EXPONENT`]. For an Ed25519 key, the 32-byte public
+    /// key. Empty for a symmetric key.
     pub public: Vec<u8>,
 }
 
@@ -452,6 +535,26 @@ mod tests {
             Request::MlDsaSignMu {
                 handle: 7,
                 mu: vec![4; ML_DSA_MU_LEN],
+            },
+            Request::RsaPkcs1Sign {
+                handle: 7,
+                data: vec![1; 51],
+            },
+            Request::RsaPssSign {
+                handle: 7,
+                hash: HashAlg::Sha384,
+                salt_len: 48,
+                digest: vec![2; 48],
+            },
+            Request::RsaOaepDecrypt {
+                handle: 7,
+                hash: HashAlg::Sha1,
+                label: vec![],
+                ciphertext: vec![3; 512],
+            },
+            Request::Ed25519Sign {
+                handle: 7,
+                message: vec![4; 100],
             },
         ];
         for request in requests {

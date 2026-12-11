@@ -80,6 +80,10 @@ the end.
 | 22 | `RestoreWrite` | `offset: u32`, `data: bytes` | officer |
 | 23 | `RestoreFinish` | `passphrase: bytes` | officer |
 | 24 | `MlDsaSignMu` | `handle: u32`, `mu: bytes` | user |
+| 25 | `RsaPkcs1Sign` | `handle: u32`, `data: bytes` | user |
+| 26 | `RsaPssSign` | `handle: u32`, `hash: HashAlg`, `salt_len: u16`, `digest: bytes` | user |
+| 27 | `RsaOaepDecrypt` | `handle: u32`, `hash: HashAlg`, `label: bytes`, `ciphertext: bytes` | user |
+| 28 | `Ed25519Sign` | `handle: u32`, `message: bytes` | user |
 
 `Reset` ends any login and any operation in progress, as closing the link would.
 
@@ -99,8 +103,11 @@ the end.
 ## TYPES
 
 - `Role`: 0 `User`, 1 `SecurityOfficer`.
-- `KeyKind`: 0 `Aes256`, 1 `EcP256`, 2 `EcP384`, 3 `MlDsa44`, 4 `MlDsa65`,
-  5 `MlDsa87`, 6 `EcP521`.
+- `KeyKind`: 0 `Aes256`, 1 `RetiredEcP256`, 2 `EcP384`, 3 `MlDsa44`, 4 `MlDsa65`,
+  5 `MlDsa87`, 6 `EcP521`, 7 `Rsa3072`, 8 `Rsa4096`, 9 `Ed25519`. P-256 is no longer
+  supported; its number is kept so that no other kind moves, and the device refuses to
+  make or use such a key.
+- `HashAlg`: 0 `Sha1`, 1 `Sha224`, 2 `Sha256`, 3 `Sha384`, 4 `Sha512`.
 - `Usage`: six `bool`s, in order `encrypt`, `decrypt`, `sign`, `verify`, `wrap`,
   `unwrap`. Fixed when the key is generated.
 - `HelloInfo`: `protocol: u8`, `firmware: (u8, u8, u8)`, `model: string`,
@@ -111,7 +118,9 @@ the end.
   `objects` is 0 unless the user is logged in.
 - `ObjectInfo`: `handle: u32`, `kind: KeyKind`, `label: string`, `key_id: bytes`,
   `usage: Usage`, `public: bytes`. `public` is the uncompressed SEC1 point of an EC
-  key, the encoded public key of an ML-DSA key, and empty for an AES key.
+  key, the modulus of an RSA key (big-endian, as long as the key; the public exponent
+  is always 65537), the 32-byte public key of an Ed25519 key, the encoded public key
+  of an ML-DSA key, and empty for an AES key.
 
 Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at most
 32 bytes; an object label at most 64; a key id at most 32.
@@ -136,7 +145,7 @@ Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at 
 | 13 | `StorageFull` | No room for another key. | `CKR_DEVICE_MEMORY` |
 | 14 | `KeyTypeMismatch` | Wrong kind of key for the operation. | `CKR_KEY_TYPE_INCONSISTENT` |
 | 15 | `KeyNotPermitted` | The key's usage flags forbid it. | `CKR_KEY_FUNCTION_NOT_PERMITTED` |
-| 16 | `DecryptFailed` | The tag did not verify. | `CKR_ENCRYPTED_DATA_INVALID` |
+| 16 | `DecryptFailed` | The tag or the OAEP padding did not verify. | `CKR_ENCRYPTED_DATA_INVALID` |
 | 17 | `NoOperation` | No multi-part operation to continue. | `CKR_DEVICE_ERROR` |
 | 18 | `NoBackupPassphrase` | No backup passphrase is set. | `CKR_FUNCTION_FAILED` |
 | 19 | `PassphraseIncorrect` | Wrong passphrase, or a damaged backup. | `CKR_PIN_INCORRECT` |
@@ -151,8 +160,23 @@ check. Encryption returns ciphertext followed by the tag. Decryption returns not
 unless the tag verifies.
 
 **ECDSA.** The device signs a digest of 20 to 64 bytes that the host computed, with
-P-256, P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's
-field. The per-signature nonce is derived from the key and the digest (RFC 6979).
+P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's field.
+The per-signature nonce is derived from the key and the digest (RFC 6979).
+
+**RSA.** Keys are 3072 or 4096 bits with public exponent 65537. Making one takes
+about a minute for 3072 bits on a Dabao and several minutes for 4096, and a private
+operation takes 1 to 3 seconds. `RsaPkcs1Sign` pads `data` as RSASSA-PKCS1-v1_5
+(RFC 8017) and signs it; the host supplies the `DigestInfo`, or any data at least 11
+bytes shorter than the key. `RsaPssSign` signs a digest of the named hash with
+RSASSA-PSS, MGF1 on the same hash and a fresh salt of `salt_len` bytes; SHA-1 is
+refused. `RsaOaepDecrypt` takes a ciphertext as long as the key and returns the
+message, or `DecryptFailed` without saying which check failed. The label is at most
+1 KiB and MGF1 uses the named hash. There is no RSA encryption or verification
+request: both need only the public key.
+
+**Ed25519.** The pure form of RFC 8032: the device signs a message of up to 12 KiB
+in one request and returns the 64-byte signature. Ed25519ph and contexts are not
+offered.
 
 **ML-DSA.** The pure form of FIPS 204: the device signs the message, not a digest. A
 message of up to 12 KiB goes in one `MlDsaSign`. A longer one goes as
@@ -184,8 +208,8 @@ passphrase (see BACKUP in [token.md](token.md)).
 - PINs cross the link in the clear. A host that can read the link can usually read
   the PIN where it is typed as well, but the cable is not protected.
 - The device does not detect AES-GCM nonce reuse.
-- With `MlDsaSignMu`, as with ECDSA, the device signs a hash it cannot check against a
-  message. A host that can ask for signatures can ask for one over any message, so
+- With `MlDsaSignMu`, as with ECDSA and RSA, the device signs a hash it cannot check
+  against a message. A host that can ask for signatures can ask for one over any message, so
   this gives the host nothing new, but the device cannot log or filter what it signs.
 
 ## SEE ALSO
