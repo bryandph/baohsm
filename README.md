@@ -69,9 +69,33 @@ I am a solo developer and this code has not been verified or certified by any ex
 The device is meant to stop a compromised host from copying keys. It makes no claim
 against an attacker with physical access and lab equipment.
 
-The code has been reviewed with frontier security models from Anthropic and OpenAI for bugs and issues.
-
 No warranty or guarantee of security is given for this project. You should consider it research-grade and inappropriate for any use case outside a lab.
+
+Cryptography is provided by the following external crates, all from the
+[RustCrypto](https://github.com/RustCrypto) project. None of them has been audited for
+this use, and their timing and power behaviour on the chip has not been measured.
+
+* [aes-gcm](https://crates.io/crates/aes-gcm), with [aes](https://crates.io/crates/aes):
+  AES-256-GCM for `CKM_AES_GCM`, for wrapping key records under the token key, and for
+  sealing backups.
+* [p256](https://crates.io/crates/p256), [p384](https://crates.io/crates/p384) and
+  [p521](https://crates.io/crates/p521), with [ecdsa](https://crates.io/crates/ecdsa):
+  EC key generation and ECDSA signatures on P-256, P-384 and P-521.
+* [ml-dsa](https://crates.io/crates/ml-dsa): ML-DSA-44, 65 and 87 (FIPS 204) key
+  generation and signatures, including signing a mu the host computed.
+* [sha2](https://crates.io/crates/sha2): SHA-256, SHA-384 and SHA-512 for
+  `CKM_ECDSA_SHA256`, `_SHA384` and `_SHA512`, and SHA-256 under HKDF.
+* [shake](https://crates.io/crates/shake): SHAKE256, which the PKCS#11 module uses
+  to compute ML-DSA's mu from the public key, context and message.
+* [hkdf](https://crates.io/crates/hkdf): HKDF-SHA256, deriving the key a PIN opens
+  from the PIN and the device secret.
+* [argon2](https://crates.io/crates/argon2): Argon2id, deriving the backup key from
+  the officer's passphrase.
+
+On the chip, the Xous `keystore` service wraps the token's own record under its master
+key (AES key wrap, and the collateral keys in OEM mode), and random numbers come from
+the chip's TRNG through Xous. Both are in
+[xous-core](https://github.com/betrusted-io/xous-core), used from our fork.
 
 ## Inspiration
 
