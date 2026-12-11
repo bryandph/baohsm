@@ -246,6 +246,7 @@ dependencies = [
 name = "baohsm-xous"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "bao1x-api",
  "bao1x-hal-service",
  "baohsm-core",
@@ -254,9 +255,11 @@ dependencies = [
  "getrandom",
  "keystore",
  "log",
+ "ml-dsa",
  "p256",
  "p384",
  "p521",
+ "shake",
  "usb-bao1x",
  "utralib",
  "xous",

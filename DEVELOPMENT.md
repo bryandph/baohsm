@@ -140,6 +140,9 @@ Build variants:
   the software steps around an RSA private operation, then multiplies points on
   P-256, P-384 and P-521 against the p256, p384 and p521 crates.
   `BENCHMARK.md` has its results.
+- `build-xous --features soft-bench`, or `nix build .#uf2-oem-test-soft-bench`:
+  times AES-GCM, SHAKE and ML-DSA in software on the chip, split into AES and
+  GHASH, and into key expansion and signing. `BENCHMARK.md` has its results.
 
 ## BOARD IMAGES
 

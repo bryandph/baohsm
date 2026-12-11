@@ -10,6 +10,8 @@
 #                                 place of the token
 #   nix build .#uf2-oem-test-pke-bench  the same, running the public-key
 #                                 engine benchmark in place of the token
+#   nix build .#uf2-oem-test-soft-bench  the same, timing AES-GCM, SHAKE
+#                                 and ML-DSA in software in place of the token
 #
 # Each image set is loader.uf2, xous.uf2 and apps.uf2; see DEVELOPMENT.md for
 # flashing them. The keys that sign them are the test and developer keys in
@@ -51,7 +53,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-my/bbKYeq3jbgh/ljcFYA3xY7b188aiCYD7s9FcMSic=";
+          hash = "sha256-Padg2YunKT8HmdyUwxiGo1XF2HQM3U5YN71Nd7LbIC0=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to
@@ -133,6 +135,8 @@
         mkImages "baohsm-uf2-oem-test-self-test" (mkFirmware ["self-test"]) oemTest;
       uf2-oem-test-pke-bench =
         mkImages "baohsm-uf2-oem-test-pke-bench" (mkFirmware ["pke-bench"]) oemTest;
+      uf2-oem-test-soft-bench =
+        mkImages "baohsm-uf2-oem-test-soft-bench" (mkFirmware ["soft-bench"]) oemTest;
     };
   };
 }

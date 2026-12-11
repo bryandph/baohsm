@@ -24,6 +24,8 @@ mod keystore;
 mod pke;
 mod platform;
 mod port;
+#[cfg(feature = "soft-bench")]
+mod soft_bench;
 
 use std::io::BufReader;
 
@@ -164,7 +166,13 @@ fn bring_up() {
     }
     #[cfg(feature = "pke-bench")]
     pke::bench::run();
-    #[cfg(all(feature = "self-test", not(feature = "pke-bench")))]
+    #[cfg(feature = "soft-bench")]
+    soft_bench::run();
+    #[cfg(all(
+        feature = "self-test",
+        not(feature = "pke-bench"),
+        not(feature = "soft-bench")
+    ))]
     self_test(&names);
     let trace = TRACE.lock().map(|trace| trace.clone()).unwrap_or_default();
     log::info!("{} trace lines", trace.len());

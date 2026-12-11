@@ -128,3 +128,41 @@ p256, p384 and p521 crates' `ProjectivePoint` multiplication. Every result match
   was random, had two bits set or had all bits set, and a 1109-bit exponent took
   8 ms. At this resolution the time follows the exponent's length and not its
   bits. Nothing finer was measured.
+
+## SOFTWARE ON THE CHIP
+
+`nix build .#uf2-oem-test-soft-bench`, flashed and run once. It times, on the
+chip and without the USB link, the software the token runs for AES-GCM and ML-DSA,
+split into the parts an engine or a change of approach could take over. Each time is
+the mean of the runs shown.
+
+| operation | time | runs |
+|---|---|---|
+| AES-256-GCM key schedule | 60 µs | 200 |
+| GCM, nothing to encrypt | 35 µs | 200 |
+| GCM encrypt, 64 bytes | 150 µs | 20 |
+| GCM encrypt, 1 KiB | 1.3 ms | 20 |
+| GCM encrypt, 12 KiB | 14.6 ms | 20 |
+| GHASH over 12 KiB (associated data only) | 4.7 ms | 20 |
+| SHAKE256, absorb 16 KiB | 26.9 ms | 10 |
+| SHAKE128, squeeze 16 KiB | 21.9 ms | 10 |
+
+| | ML-DSA-44 | ML-DSA-65 | ML-DSA-87 |
+|---|---|---|---|
+| key expansion from the seed | 38.6 ms | 64.4 ms | 106.8 ms |
+| public key from the expanded key | 8.2 ms | 12.8 ms | 18.8 ms |
+| sign with an expanded key, min | 21 ms | 28 ms | 40 ms |
+| sign with an expanded key, median | 54 ms | 73 ms | 72 ms |
+| sign with an expanded key, mean | 70 ms | 134 ms | 93 ms |
+| sign with an expanded key, max | 183 ms | 489 ms | 196 ms |
+
+- Of 12 KiB of AES-GCM, 9.9 ms is AES in counter mode and 4.7 ms is GHASH. The
+  token's 28.4 ms for the same call leaves about 14 ms for the link. The chip's AES
+  engine does ECB, CBC, CTR, CFB and OFB but not GCM, so it could take over at most
+  the counter mode.
+- The token expands an ML-DSA key from its seed for every signature, so a signature
+  costs the expansion and the signing together. The expansion is mostly SHAKE128
+  making the matrix A. Signing takes a varying number of attempts; the signing rows
+  are from 20 signatures of one message with fresh randomness.
+- The hash engine has one fixed SHA-3 setting and the public-key engine works on
+  big numbers, so neither fits ML-DSA's SHAKE or its arithmetic.

@@ -23,6 +23,16 @@ getrandom = "=0.2.12"
 crypto-bigint = { version = "0.7.12", default-features = false, features = [
   "alloc",
 ], optional = true }
+# For the software bench, to time what the token runs.
+aes-gcm = { version = "0.11", default-features = false, features = [
+  "aes",
+  "alloc",
+], optional = true }
+ml-dsa = { version = "0.1", default-features = false, features = [
+  "alloc",
+  "rand_core",
+], optional = true }
+shake = { version = "0.1", default-features = false, optional = true }
 # For the bench, to check the engine's curve arithmetic against.
 p256 = { version = "0.14", default-features = false, features = [
   "arithmetic",
@@ -64,6 +74,9 @@ usb-log = ["dep:susres"]
 self-test = ["usb-log", "baohsm-core/emulation"]
 # Measurement only: in place of the self-test, time modular exponentiation on
 # the chip's public-key engine against crypto-bigint, checking every result.
+# Measurement only: in place of the self-test, time AES-GCM, SHAKE and ML-DSA
+# in software on the chip, split into the parts an engine could take over.
+soft-bench = ["self-test", "dep:aes-gcm", "dep:ml-dsa", "dep:shake"]
 pke-bench = [
   "self-test",
   "dep:crypto-bigint",
