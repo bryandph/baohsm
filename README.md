@@ -159,6 +159,11 @@ exponent's length and, at 1 ms resolution, nothing else; its power behaviour and
 what it keeps inside between operations are not known. If the engine fails its
 start-up check or an operation, RSA runs in software.
 
+RSA key generation uses the engine to turn down composite candidates (a Fermat test
+to base 2); every candidate it lets through is then tested in software, as the rsa
+crate tests its primes, so a faulty engine can slow key generation down but cannot
+pass a composite. The candidate primes, which are secret, pass through the engine.
+
 * [aes-gcm](https://crates.io/crates/aes-gcm), with [aes](https://crates.io/crates/aes):
   AES-256-GCM for `CKM_AES_GCM`, for wrapping key records under the token key, and for
   sealing backups.

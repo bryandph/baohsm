@@ -68,6 +68,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Error {
     Map(&'static str, xous::Error),
     Modulus,
+    Reset,
     Timeout {
         op: u32,
         fr: u32,
@@ -334,6 +335,18 @@ impl Pke {
         Some(bytes)
     }
 
+    /// Replaces the modulus the engine holds with the known answer's, which
+    /// is public, and checks that answer. False if the engine got it wrong.
+    pub fn forget(&mut self) -> bool {
+        self.loaded.clear();
+        let good = self.known_answer().unwrap_or(false);
+        self.clear();
+        if !good {
+            self.recover();
+        }
+        good
+    }
+
     /// The SCE's mode, enables and error flags, for the log.
     #[cfg(feature = "pke-bench")]
     pub fn state(&self) -> String {
@@ -461,6 +474,12 @@ impl Pke {
             return Err(Error::Modulus);
         }
         self.loaded.clear();
+        // Measured on a Dabao: without a reset, a modulus loaded after a
+        // longer one, or after another of the same length, gives wrong
+        // results. Going to a longer one works; with a reset every order does.
+        if !self.reset_cores() {
+            return Err(Error::Reset);
+        }
         self.flush()?;
         self.pke.wo(reg::SFR_MIMMCR, MIMMCR_FOUR);
         self.pke.wo(reg::SFR_OPTNW, bits);
@@ -500,6 +519,9 @@ impl Pke {
     pub fn ec_init(&mut self, curve: &Curve, mimmcr: u32) -> Result<(), Error> {
         let w = curve.words;
         self.loaded.clear();
+        if !self.reset_cores() {
+            return Err(Error::Reset);
+        }
         self.pke.wo(reg::SFR_MIMMCR, mimmcr);
         self.pke.wo(reg::SFR_OPTNW, curve.bits);
         self.pke.wo(reg::SFR_OPTEW, 0);
@@ -830,6 +852,8 @@ pub mod bench {
     }
 
     fn to_bytes(words: &[u32], len: usize) -> Vec<u8> {
+        let mut words = words.to_vec();
+        words.resize(words.len().max(len.div_ceil(4)), 0);
         let all: Vec<u8> = words.iter().rev().flat_map(|w| w.to_be_bytes()).collect();
         all[all.len() - len..].to_vec()
     }
@@ -859,6 +883,55 @@ pub mod bench {
             BoxedUint::from_words(p384::NistP384::ORDER.as_ref().to_words())
         } else {
             BoxedUint::from_words(p521::NistP521::ORDER.as_ref().to_words())
+        }
+    }
+
+    /// One exponentiation with a fresh random modulus of `bits` bits, and
+    /// whether it matches software.
+    fn one(pke: &mut Pke, bits: usize) -> Option<bool> {
+        let mut n = random(bits);
+        n[0] |= 1;
+        let x = random(bits - 1);
+        let e = random(bits);
+        let mut out = vec![0u32; n.len()];
+        if let Err(err) = pke.init(&n).and_then(|()| pke.exp(&x, &e, &mut out)) {
+            log::info!("BENCH switch {bits}: error {err:?}");
+            pke.recover();
+            return None;
+        }
+        Some(out == software(&params(&n), &x, &e))
+    }
+
+    /// Whether a modulus loaded after another, shorter or of the same
+    /// length, gives right answers, as key generation needs: it tries many
+    /// 1536- and 2048-bit candidates after 3072- and 4096-bit keys.
+    fn switching(pke: &mut Pke) {
+        let start = Instant::now();
+        for _ in 0..10 {
+            pke.reset_cores();
+        }
+        log::info!("BENCH core reset: {:?} each", start.elapsed() / 10);
+        for (first, then) in [
+            (1536, 2048),
+            (1536, 1536),
+            (2048, 1536),
+            (3072, 1536),
+            (4096, 2048),
+            (4096, 1024),
+        ] {
+            for reset in [false, true] {
+                let a = one(pke, first);
+                if reset {
+                    pke.reset_cores();
+                }
+                let b = one(pke, then);
+                let c = one(pke, then);
+                log::info!(
+                    "BENCH switch {first} then {then}{}: {a:?} {b:?} {c:?}; known answer {:?}",
+                    if reset { ", cores reset between" } else { "" },
+                    pke.known_answer()
+                );
+            }
         }
     }
 
@@ -1045,6 +1118,7 @@ pub mod bench {
             }
             timing(&mut pke, 1536, 1664);
         }
+        switching(&mut pke);
         // Point multiplication, with RSA between to see that each leaves
         // the engine fit for the other.
         for mimmcr in [0x103, 0x100, 0] {

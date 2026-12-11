@@ -15,9 +15,14 @@
 
 use alloc::vec::Vec;
 
+use core::num::NonZeroU32;
+
 use crypto_bigint::{
-    BoxedUint, Choice, ConcatenatingMul, CtAssign, CtEq, Limb, NonZero, RandomMod, Resize,
+    BitOps, BoxedUint, Choice, ConcatenatingMul, CtAssign, CtEq, Limb, NonZero, RandomBits,
+    RandomMod, Resize,
 };
+use crypto_primes::hazmat::SmallFactorsSieve;
+use crypto_primes::{Flavor, is_prime};
 use rsa::rand_core::TryCryptoRng;
 use sha2::Digest;
 use zeroize::Zeroizing;
@@ -28,14 +33,18 @@ pub trait ModExp {
     fn has_mod_exp(&self) -> bool;
 
     /// `base^exponent mod modulus`. All are big-endian; the modulus is odd,
-    /// 3072 or 4096 bits long, and the base is below it. The result is as
-    /// long as the modulus. `None` if it could not be computed.
+    /// 1536, 2048, 3072 or 4096 bits long with its top bit set, and the
+    /// base is below it. The result is as long as the modulus. `None` if it
+    /// could not be computed.
     fn mod_exp(
         &mut self,
         modulus: &[u8],
         base: &[u8],
         exponent: &[u8],
     ) -> Option<Zeroizing<Vec<u8>>>;
+
+    /// Drops what is kept of the last modulus, which was secret.
+    fn forget_modulus(&mut self) {}
 }
 
 /// The public exponent every key here has. It is prime.
@@ -131,6 +140,82 @@ fn engine<E: ModExp + ?Sized>(
     BoxedUint::from_be_slice(&result, key.bits())
         .ok()
         .map(Zeroizing::new)
+}
+
+/// Candidates the engine may turn down in a row before it is taken to be
+/// broken. About one in 54 survivors of the sieve is prime at 1536 bits and
+/// one in 72 at 2048, so a working engine gets here once in e^27 searches.
+const REJECTIONS: usize = 2000;
+
+/// A prime of `bits` bits with its top two bits set, found as the rsa crate
+/// finds one, but with the engine turning down most composites first: a
+/// candidate goes to the software test only if 2^(c-1) = 1 mod c on the
+/// engine. Every prime returned has passed the software test, so a wrong
+/// engine can waste time but cannot pass a composite. `None` if the engine
+/// failed or turned down too many.
+fn prime<R: TryCryptoRng + ModExp + ?Sized>(
+    rng: &mut R,
+    bits: u32,
+) -> Option<Zeroizing<BoxedUint>> {
+    let length = NonZeroU32::new(bits)?;
+    let two = BoxedUint::from(2u32).resize(bits).to_be_bytes();
+    let mut rejected = 0;
+    loop {
+        let mut start = Zeroizing::new(BoxedUint::try_random_bits(rng, bits).ok()?);
+        start.set_bit_vartime(0, true);
+        start.set_bit_vartime(bits - 1, true);
+        start.set_bit_vartime(bits - 2, true);
+        let sieve = SmallFactorsSieve::new((*start).clone(), length, false).ok()?;
+        for candidate in sieve {
+            let candidate = Zeroizing::new(candidate);
+            let modulus = Zeroizing::new(candidate.to_be_bytes());
+            let exponent = Zeroizing::new(candidate.wrapping_sub(BoxedUint::one()).to_be_bytes());
+            let power = rng.mod_exp(&modulus, &two, &exponent)?;
+            let is_one = power
+                .split_last()
+                .is_some_and(|(&last, rest)| last == 1 && rest.iter().all(|&byte| byte == 0));
+            if !is_one {
+                rejected += 1;
+                if rejected > REJECTIONS {
+                    return None;
+                }
+                continue;
+            }
+            if is_prime(Flavor::Any, &*candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+}
+
+/// The two primes of a new key of `bits` bits with public exponent 65537,
+/// each of half the bits. `None` if there is no engine or it failed; the
+/// caller then makes the key in software.
+pub fn generate<R: TryCryptoRng + ModExp + ?Sized>(
+    rng: &mut R,
+    bits: usize,
+) -> Option<(Zeroizing<BoxedUint>, Zeroizing<BoxedUint>)> {
+    if !rng.has_mod_exp() {
+        return None;
+    }
+    let half = u32::try_from(bits / 2).ok()?;
+    let found = (|| {
+        loop {
+            let p = prime(rng, half)?;
+            let q = prime(rng, half)?;
+            // With the top two bits of each set the modulus has all its
+            // bits. 65537 must have an inverse modulo (p-1)(q-1).
+            let e = NonZero::new(Limb::from(E)).into_option()?;
+            let one = BoxedUint::one();
+            let fits = |prime: &BoxedUint| prime.wrapping_sub(&one).rem_limb(e).0 != 0;
+            if *p != *q && fits(&p) && fits(&q) && p.concatenating_mul(&*q).bit_width() == 2 * half
+            {
+                return Some((p, q));
+            }
+        }
+    })();
+    rng.forget_modulus();
+    found
 }
 
 /// How many operations one blinding pair serves before a fresh one is made,

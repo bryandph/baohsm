@@ -64,6 +64,7 @@ dependencies = [
  "argon2",
  "baohsm-proto",
  "crypto-bigint",
+ "crypto-primes",
  "ed25519-dalek",
  "hkdf",
  "ml-dsa",

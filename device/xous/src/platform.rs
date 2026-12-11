@@ -83,4 +83,13 @@ impl Platform for Chip {
             .as_mut()?
             .mod_exp(modulus, base, exponent)
     }
+
+    fn forget_modulus(&mut self) {
+        if let Ok(mut engine) = engine().lock() {
+            if engine.as_mut().is_some_and(|pke| !pke.forget()) {
+                log::error!("public-key engine: not used from here on");
+                *engine = None;
+            }
+        }
+    }
 }

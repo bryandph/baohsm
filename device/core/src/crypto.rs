@@ -144,19 +144,30 @@ fn rsa_prime_len(bits: usize) -> usize {
 /// Generates an RSA key with public exponent 65537. It is stored as its two
 /// primes, `p` then `q`, each big-endian and half as long as the modulus;
 /// everything else is worked out from them when the key is used.
-pub fn rsa_generate<R: TryCryptoRng + ?Sized>(
+pub fn rsa_generate<R: TryCryptoRng + ModExp + ?Sized>(
     kind: KeyKind,
     rng: &mut R,
 ) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
     let bits = kind.rsa_bits().ok_or(ErrorCode::KeyTypeMismatch)?;
     let half = rsa_prime_len(bits);
-    let key = PrivateKey::new(rng, bits).map_err(|_| ErrorCode::Device)?;
-    if key.primes().len() != 2 || key.e() != &BoxedUint::from(RSA_PUBLIC_EXPONENT) {
-        return Err(ErrorCode::Device);
-    }
+    // With the platform's modular exponentiation to turn down composites,
+    // or all in software if there is none or it fails.
+    let primes = match rsa_engine::generate(rng, bits) {
+        Some((p, q)) => alloc::vec![p, q],
+        None => {
+            let key = PrivateKey::new(rng, bits).map_err(|_| ErrorCode::Device)?;
+            if key.primes().len() != 2 || key.e() != &BoxedUint::from(RSA_PUBLIC_EXPONENT) {
+                return Err(ErrorCode::Device);
+            }
+            let primes = key.primes().iter();
+            primes
+                .map(|prime| Zeroizing::new(prime.as_ref().clone()))
+                .collect()
+        }
+    };
     let mut secret = Zeroizing::new(Vec::with_capacity(2 * half));
-    for prime in key.primes() {
-        let bytes = Zeroizing::new(prime.as_ref().to_be_bytes());
+    for prime in &primes {
+        let bytes = Zeroizing::new(prime.to_be_bytes());
         let start = bytes.iter().position(|&b| b != 0).unwrap_or(bytes.len());
         let significant = &bytes[start..];
         if significant.len() > half {
@@ -166,6 +177,8 @@ pub fn rsa_generate<R: TryCryptoRng + ?Sized>(
         secret.resize(padded, 0);
         secret.extend_from_slice(significant);
     }
+    // What was made must be a key this crate will take back.
+    rsa_key(kind, &secret)?;
     Ok(secret)
 }
 
@@ -748,7 +761,7 @@ mod tests {
                 return None;
             }
             let bits = modulus.len() as u32 * 8;
-            assert!(bits == 3072 || bits == 4096);
+            assert!([1536, 2048, 3072, 4096].contains(&bits));
             assert_eq!(base.len(), modulus.len());
             let n = BoxedUint::from_be_slice(modulus, bits).unwrap();
             let base = BoxedUint::from_be_slice(base, bits).unwrap();
@@ -913,6 +926,36 @@ mod tests {
                     Engine::Failing => assert_eq!(rng.2, 10),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rsa_keys_are_made_with_or_without_an_engine() {
+        let kind = KeyKind::Rsa3072;
+        for engine in [Engine::Working, Engine::Wrong, Engine::Failing] {
+            let mut rng = TestRng::new(b"generate");
+            rng.1 = engine;
+            let secret = rsa_generate(kind, &mut rng).unwrap();
+            match engine {
+                // A working engine sees every candidate the sieve passes.
+                Engine::Working => assert!(rng.2 > 2),
+                // A wrong one turns candidates down until it is given up on.
+                Engine::Wrong => assert_eq!(rng.2, 2001),
+                // A failing one is given up on at once.
+                _ => assert_eq!(rng.2, 1),
+            }
+            // Whatever made them, the primes are prime and make a key.
+            let (p, q) = rsa_primes(kind, &secret).unwrap();
+            assert!(crypto_primes::is_prime(crypto_primes::Flavor::Any, &p));
+            assert!(crypto_primes::is_prime(crypto_primes::Flavor::Any, &q));
+            assert_ne!(p, q);
+            let public = rsa_public_key(kind, &secret);
+            rng.1 = Engine::Absent;
+            let mut blinding = Blinding::default();
+            let signature =
+                rsa_pkcs1_sign(kind, &secret, b"data", &mut rng, &mut blinding).unwrap();
+            let scheme = Pkcs1v15Sign::new_unprefixed();
+            assert!(public.verify(scheme, b"data", &signature).is_ok());
         }
     }
 

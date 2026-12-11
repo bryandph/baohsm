@@ -55,6 +55,10 @@ impl<P: Platform + ?Sized> crate::rsa_engine::ModExp for PlatformRng<'_, P> {
     ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         self.0.mod_exp(modulus, base, exponent)
     }
+
+    fn forget_modulus(&mut self) {
+        self.0.forget_modulus();
+    }
 }
 
 /// Identity and randomness.
@@ -89,6 +93,9 @@ pub trait Platform {
     ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         None
     }
+
+    /// Drops what the hardware keeps of the last modulus, which was secret.
+    fn forget_modulus(&mut self) {}
 }
 
 /// Key wrapping, persistent slots and one-way counters.

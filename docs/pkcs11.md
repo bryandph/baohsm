@@ -85,8 +85,9 @@ Set `BAOHSM_DEBUG=1` to see which attribute a refusal was about.
   request can go unseen until the module gives up.
 - The module gives up on an answer after 10 seconds, or 30 for an RSA signature or
   decryption, 15 minutes for making an RSA-3072 key and an hour for an RSA-4096 key,
-  and closes its sessions. Nothing is retried. Making an RSA-4096 key took 20 s to 8
-  minutes on a Dabao, and the port stays locked meanwhile.
+  and closes its sessions. Nothing is retried. Making an RSA-4096 key takes about 14 s
+  on a Dabao, or up to 8 minutes without the public-key engine, and the port stays
+  locked meanwhile.
 - A panic in the module, which would be a bug, does not reach the application: the
   call returns `CKR_GENERAL_ERROR`, and the module drops the link and closes its
   sessions as if the link had failed, since the panic may have come in the middle

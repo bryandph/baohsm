@@ -91,9 +91,9 @@ throughput at the median. `BENCHMARK.md` has the times measured on a Dabao.
 - `--rounds` (default 10) is the number of timed runs of each operation, after one
   untimed run. `--keygen-rounds` (default 3) is the number of keys of each kind it
   makes and destroys; RSA keys get no untimed run.
-- `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes 30 to 80 s
-  on a Dabao and each RSA-4096 key 20 s to 8 minutes, so
-  `--rsa 3072,4096 --keygen-rounds 1` is the shortest run that times both.
+- `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes about 6 s
+  on a Dabao and each RSA-4096 key about 14 s, or up to 80 s and 8 minutes if the
+  public-key engine is not working.
 - `--only` takes a comma-separated list of `session`, `aes`, `ecdsa`, `rsa`,
   `ed25519` and `mldsa`. `--json FILE` writes every time as well.
 - Keys it makes are labelled `bench-<run>` and destroyed, including any left after
