@@ -44,6 +44,55 @@ sealed under an Argon2id passphrase, and restores it onto another token.
 
 Still to come: the lockdown and countersigning boot path on A1 silicon.
 
+## BUILD
+
+With Nix (flakes enabled), from a checkout or from the repository's URL:
+
+```sh
+nix build                    # the PKCS#11 module: result/lib/libbaohsm_pkcs11.so (.dylib on macOS)
+nix build .#tool             # the baohsm command, for backups
+nix build .#emulator         # baohsm-emu
+nix build .#firmware         # the Xous application for the chip
+nix build .#uf2              # loader.uf2, xous.uf2 and apps.uf2 for a developer board
+nix build .#uf2-oem-test     # the same for a board in OEM mode with Baochip's test keys
+nix run .#interop            # the interoperability test
+nix run .#bench              # timings of each operation
+```
+
+The images are signed with the developer and test keys published in xous-core, so
+they protect nothing. They are built from the revision of the xous-core fork that
+`flake.nix` pins.
+
+Without Nix, the host programs need a stable Rust toolchain and nothing else:
+
+```sh
+cargo build --release -p baohsm-pkcs11     # target/release/libbaohsm_pkcs11.so or .dylib
+cargo build --release -p baohsm-tool -p baohsm-emu
+cargo test --workspace
+python3 scripts/bench.py --module target/release/libbaohsm_pkcs11.so \
+  --emulator target/release/baohsm-emu
+```
+
+The firmware needs Rust 1.98.0 exactly, with the `riscv32imac-unknown-none-elf`
+target, and the Xous standard library built for that release, unpacked into the
+toolchain's sysroot:
+
+```sh
+rustup toolchain install 1.98.0 --target riscv32imac-unknown-none-elf
+curl -LO https://github.com/betrusted-io/rust/releases/download/1.98.0.2/riscv32imac-unknown-xous_1.98.0.zip
+unzip -d "$(rustc +1.98.0 --print sysroot)" riscv32imac-unknown-xous_1.98.0.zip
+(cd device/xous && cargo +1.98.0 build --release --target riscv32imac-unknown-xous-elf)
+
+git clone -b thirdparty-xous-test https://github.com/bryandph/xous-core
+cd xous-core
+cargo +1.98.0 xtask dabao \
+  baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous \
+  --no-timestamp
+```
+
+The UF2 files are left in `target/riscv32imac-unknown-xous-elf/release/`. For a board in
+OEM mode, and for flashing, see [DEVELOPMENT.md](DEVELOPMENT.md).
+
 ## ENVIRONMENT
 
 - `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`.
@@ -58,6 +107,8 @@ Still to come: the lockdown and countersigning boot path on A1 silicon.
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
 - `host/tool/`: the `baohsm` command, for backups.
+- `scripts/`: the interoperability test and the benchmark.
+- `flake-parts/`: the Nix packages, apps and development shell.
 
 ## TRANSPARENCY
 

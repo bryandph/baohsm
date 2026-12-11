@@ -11,6 +11,8 @@ direnv allow                    # or: nix develop --no-pure-eval
 cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
 nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
+nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
+nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
 ```
@@ -72,6 +74,31 @@ destroyed when it ends. OpenBao listens on port 18299 and step-ca on 19443; set
 the whole run takes a few minutes, since every OpenBao and step-ca operation goes
 through the device.
 
+## BENCHMARK
+
+`nix run .#bench`, or `python3 scripts/bench.py --module PATH`, times each operation
+through the PKCS#11 module: random bytes, logging in, listing objects, AES-GCM at
+three sizes, and key generation and signing or decryption with every key type. It is
+plain Python with ctypes and needs no packages. Each time is the wall-clock time of
+the PKCS#11 call, link included. The table gives the number of runs, the minimum,
+median, mean, maximum and standard deviation, and for random bytes and AES-GCM the
+throughput at the median.
+
+- Without `--device` it starts an emulator with a new token; the emulator's times
+  are the host's, not the chip's. With `--device`, or `BAOHSM_DEVICE` set, it uses
+  the board's token, which must be initialised, and takes the user PIN from
+  `BAOHSM_PIN` or asks for it.
+- `--rounds` (default 10) is the number of timed runs of each operation, after one
+  untimed run. `--keygen-rounds` (default 3) is the number of keys of each kind it
+  makes and destroys; RSA keys get no untimed run.
+- `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes about a minute
+  on a Dabao and each RSA-4096 key 5 to 8 minutes, so
+  `--rsa 3072,4096 --keygen-rounds 1` is the shortest run that times both.
+- `--only` takes a comma-separated list of `session`, `aes`, `ecdsa`, `rsa`,
+  `ed25519` and `mldsa`. `--json FILE` writes every time as well.
+- Keys it makes are labelled `bench-<run>` and destroyed, including any left after
+  an interruption. Ctrl-C prints the results so far.
+
 ## XOUS APPLICATION
 
 `build-xous` builds `device/xous` for the chip. It is outside the Cargo workspace: it
@@ -102,6 +129,17 @@ Build variants:
   in memory and logs each one's time and free RAM.
 
 ## BOARD IMAGES
+
+`nix build .#uf2` and `nix build .#uf2-oem-test` build the images without a checkout
+of xous-core: `flake-parts/firmware.nix` builds the application with the pinned
+toolchain and runs xtask offline on the fork revision `flake.nix` names. Changing
+that revision, or the application's `Cargo.lock`, changes the vendored crates, so
+their hashes in `firmware.nix` must be updated: set the hash to `""`, build, and
+copy the hash Nix reports. Two quirks of xous-core are worked around there: the
+`locales` crate writes generated code beside itself, and its own lock file asks for
+versions the workspace does not have.
+
+The steps below do the same by hand, in a checkout.
 
 `cargo xtask` in xous-core builds the loader, the kernel and the services, signs them,
 and packs them with the application into UF2 files. Run it as `xous-xtask`, from the

@@ -11,6 +11,13 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # The xous-core revision the board images are built from: our fork's
+    # thirdparty-xous-test branch, which is baohsm-dabao (the revision
+    # device/xous/Cargo.toml pins) plus the OEM test-key option.
+    xous-core = {
+      url = "github:bryandph/xous-core/581397ae852b10d1c0a51929f904bd5e21906d2d";
+      flake = false;
+    };
   };
 
   nixConfig = {
@@ -33,6 +40,8 @@
         inputs.devenv.flakeModule
         ./flake-parts/treefmt.nix
         ./flake-parts/devenv.nix
+        ./flake-parts/packages.nix
+        ./flake-parts/firmware.nix
         ./flake-parts/interop.nix
       ];
 

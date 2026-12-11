@@ -4,15 +4,8 @@
     pkgs,
     ...
   }: let
-    # Xous is a tier-3 Rust target, so its standard library does not come
-    # with the toolchain. The Xous project publishes one per Rust release,
-    # and it only works with the compiler of exactly that version.
-    xousStd = pkgs.fetchzip {
-      url = "https://github.com/betrusted-io/rust/releases/download/1.98.0.2/riscv32imac-unknown-xous_1.98.0.zip";
-      hash = "sha256-6pAzMaLoyAW/086RZdtJsPsvpOltc1DId+CICSdNmbY=";
-      stripRoot = false;
-    };
-    xousTarget = "riscv32imac-unknown-xous-elf";
+    # The Xous standard library, pinned with the Rust release it is for.
+    inherit (import ./xous-toolchain.nix {inherit pkgs;}) xousStd xousTarget;
 
     # The compiler looks for a target's standard library in its own
     # installation, which is read-only here, so this lays the Xous one over a
@@ -23,7 +16,7 @@
       want="$(cat ${xousStd}/lib/rustlib/${xousTarget}/RUST_VERSION)"
       if [ "$have" != "$want" ]; then
         echo "The Xous standard library is for Rust $want, but rustc is $have." >&2
-        echo "Update xousStd in flake-parts/devenv.nix to the matching release." >&2
+        echo "Update flake-parts/xous-toolchain.nix to the matching release." >&2
         exit 1
       fi
       host="$(rustc --print sysroot)"

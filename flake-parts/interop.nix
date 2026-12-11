@@ -2,8 +2,8 @@
 # emulator, with every tool it drives. See scripts/interop.sh.
 {
   perSystem = {
+    config,
     pkgs,
-    lib,
     system,
     ...
   }: let
@@ -71,25 +71,7 @@
       doCheck = false;
     };
 
-    # The PKCS#11 module and the emulator, from this checkout.
-    host = pkgs.rustPlatform.buildRustPackage {
-      pname = "baohsm-host";
-      version = "0.1.0";
-      src = lib.fileset.toSource {
-        root = ../.;
-        fileset = lib.fileset.unions [
-          ../Cargo.toml
-          ../Cargo.lock
-          ../proto
-          ../device/core
-          ../device/emu
-          ../host
-        ];
-      };
-      cargoLock.lockFile = ../Cargo.lock;
-      cargoBuildFlags = ["-p" "baohsm-pkcs11" "-p" "baohsm-emu"];
-      doCheck = false;
-    };
+    inherit (config.packages) host;
 
     interop = pkgs.writeShellApplication {
       name = "baohsm-interop";
@@ -115,7 +97,7 @@
       text = builtins.readFile ../scripts/interop.sh;
     };
   in {
-    packages = {inherit host openbaoKmsPkcs11;};
+    packages = {inherit openbaoKmsPkcs11;};
     apps.interop = {
       type = "app";
       program = "${interop}/bin/baohsm-interop";
