@@ -1,8 +1,29 @@
-//! The chip's identity and random numbers.
+//! The chip's identity, random numbers and public-key engine.
 
 use bao1x_hal_service::trng::Trng;
 use baohsm_core::{Platform, PlatformError};
 use keystore::Keystore;
+use zeroize::Zeroizing;
+
+/// The one public-key engine, opened at first use and shared by every
+/// `Chip`. `None` if it is not usable, and RSA then runs in software. The
+/// benchmark has the engine to itself.
+fn engine() -> &'static std::sync::Mutex<Option<crate::pke::Pke>> {
+    static ENGINE: std::sync::OnceLock<std::sync::Mutex<Option<crate::pke::Pke>>> =
+        std::sync::OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let pke = if cfg!(feature = "pke-bench") {
+            None
+        } else {
+            crate::pke::Pke::start()
+        };
+        log::info!(
+            "public-key engine: {}",
+            if pke.is_some() { "in use" } else { "not used" }
+        );
+        std::sync::Mutex::new(pke)
+    })
+}
 
 pub struct Chip {
     trng: Trng,
@@ -19,6 +40,7 @@ impl Chip {
         // If the keystore cannot say, assume the worse: a developer board,
         // which cannot keep a secret.
         let developer = Keystore::new(names).is_developer().unwrap_or(true);
+        engine();
         Self {
             trng,
             serial,
@@ -43,5 +65,22 @@ impl Platform for Chip {
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), PlatformError> {
         self.trng.fill_bytes_via_next(buf);
         Ok(())
+    }
+
+    fn has_mod_exp(&self) -> bool {
+        engine().lock().is_ok_and(|pke| pke.is_some())
+    }
+
+    fn mod_exp(
+        &mut self,
+        modulus: &[u8],
+        base: &[u8],
+        exponent: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        engine()
+            .lock()
+            .ok()?
+            .as_mut()?
+            .mod_exp(modulus, base, exponent)
     }
 }

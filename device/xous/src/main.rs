@@ -21,7 +21,6 @@ macro_rules! trace {
 }
 
 mod keystore;
-#[cfg(feature = "pke-bench")]
 mod pke;
 mod platform;
 mod port;

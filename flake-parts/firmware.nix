@@ -6,6 +6,8 @@
 #   nix build .#uf2               images for a developer board
 #   nix build .#uf2-oem-test      images for a board in OEM mode with
 #                                 Baochip's published test keys
+#   nix build .#uf2-oem-test-self-test  the same, running the self-test in
+#                                 place of the token
 #   nix build .#uf2-oem-test-pke-bench  the same, running the public-key
 #                                 engine benchmark in place of the token
 #
@@ -127,6 +129,8 @@
       firmware-self-test = mkFirmware ["self-test"];
       uf2 = mkImages "baohsm-uf2" firmware [];
       uf2-oem-test = mkImages "baohsm-uf2-oem-test" firmware oemTest;
+      uf2-oem-test-self-test =
+        mkImages "baohsm-uf2-oem-test-self-test" (mkFirmware ["self-test"]) oemTest;
       uf2-oem-test-pke-bench =
         mkImages "baohsm-uf2-oem-test-pke-bench" (mkFirmware ["pke-bench"]) oemTest;
     };

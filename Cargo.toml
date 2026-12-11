@@ -53,6 +53,7 @@ rsa = { version = "0.10.0", default-features = false, features = ["pkcs1v15"] }
 # The big integers rsa works in.
 crypto-bigint = { version = "0.7.11", default-features = false, features = [
   "alloc",
+  "rand_core",
 ] }
 ed25519-dalek = { version = "3", default-features = false, features = [
   "zeroize",

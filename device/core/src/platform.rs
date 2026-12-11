@@ -42,6 +42,21 @@ impl<P: Platform + ?Sized> rsa::rand_core::TryRng for PlatformRng<'_, P> {
 
 impl<P: Platform + ?Sized> rsa::rand_core::TryCryptoRng for PlatformRng<'_, P> {}
 
+impl<P: Platform + ?Sized> crate::rsa_engine::ModExp for PlatformRng<'_, P> {
+    fn has_mod_exp(&self) -> bool {
+        self.0.has_mod_exp()
+    }
+
+    fn mod_exp(
+        &mut self,
+        modulus: &[u8],
+        base: &[u8],
+        exponent: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.0.mod_exp(modulus, base, exponent)
+    }
+}
+
 /// Identity and randomness.
 pub trait Platform {
     /// Hardware model, such as `Dabao`.
@@ -57,6 +72,23 @@ pub trait Platform {
 
     /// Fills `buf` from a cryptographic random number generator.
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), PlatformError>;
+
+    /// Whether [`Platform::mod_exp`] can work at all. A platform without a
+    /// public-key engine leaves both as they are, and RSA runs in software.
+    fn has_mod_exp(&self) -> bool {
+        false
+    }
+
+    /// `base^exponent mod modulus` in hardware, as
+    /// [`ModExp::mod_exp`](crate::rsa_engine::ModExp::mod_exp) describes.
+    fn mod_exp(
+        &mut self,
+        _modulus: &[u8],
+        _base: &[u8],
+        _exponent: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        None
+    }
 }
 
 /// Key wrapping, persistent slots and one-way counters.

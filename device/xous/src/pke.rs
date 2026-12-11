@@ -1,17 +1,18 @@
 //! Modular exponentiation on the public-key engine (PKE) in the chip's
-//! security engine (SCE), and a benchmark that times it against crypto-bigint.
+//! security engine (SCE), for RSA, and a benchmark that times it against
+//! crypto-bigint.
 //!
-//! Measurement only, for LAB-272: nothing in the device logic calls this yet.
 //! The register sequence follows Crossbar's C SDK, `crossbar-inc/daric-sdk`
 //! at `082321b`, `drivers/Src/sce/pke_rsa.c` (`bn_init` in advance mode and
 //! `bn_expo_mod_sn`), and xous-core's `primordial/src/sce_rsa.rs`, which
 //! found on silicon that the SDK's dummy 6144-bit multiply before each new
 //! modulus is needed: without it results come out wrong.
 //!
-//! This driver does not protect secrets. The engine runs for as many rounds
-//! as the exponent has bits, so the time gives away the exponent's length,
-//! and the bench measures whether it gives away more. Operands are left in
-//! SCE RAM until `clear`.
+//! The engine runs for as many rounds as the exponent has bits, so the time
+//! gives away the exponent's length; at 1 ms resolution it gives away nothing
+//! else. The caller blinds the base and the exponent and checks the result.
+//! Operands are zeroed in SCE RAM after each use, but what the engine keeps
+//! inside it between operations is not known.
 
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
@@ -51,6 +52,8 @@ const SUBEN_PKE: u32 = 1 << 2;
 /// in software takes seconds, and the engine should be faster.
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+// The fields are for the log, through `Debug`.
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum Error {
     Map(&'static str, xous::Error),
@@ -69,8 +72,9 @@ pub struct Pke {
     ram: *mut u32,
     /// The modulus `init` loaded: its length in words and bits.
     words: usize,
-    /// Whether `init` runs the dummy multiply first, as the SDK does.
-    pub flush_first: bool,
+    /// The modulus `init` last loaded, to load it once for a run of
+    /// exponentiations.
+    loaded: Vec<u32>,
 }
 
 fn map(name: &'static str, phys: usize, len: usize) -> Result<xous::MemoryRange, Error> {
@@ -91,13 +95,32 @@ pub fn bit_len(words: &[u32]) -> u32 {
     }
 }
 
-/// The PKE's clock, from the HAL service, which owns the clock registers.
+/// The fastest clock the engine is good for. bunnie: "supposedly this thing
+/// can clock up to 200MHz", guaranteed across corners.
+const MAX_HZ: u32 = 200_000_000;
+
+/// The PKE's clock gate setting and frequency, from the HAL service, which
+/// owns the clock registers.
 ///
 /// The PKE runs from PLL1 through a gate, `SFR_CGUFDPKE`, that drops ticks
 /// without widening them, so the gate must stay at 0xff and PLL1's two
 /// post-dividers, bits 10:8 and 14:12 of `SFR_IPCPLLQ`, each a divisor less
-/// one, set the frequency. The engine is good for about 200 MHz. With PLL1
-/// undivided at the 2.1 GHz VCO it hangs or returns at random.
+/// one, set the frequency. With PLL1 undivided at the 2.1 GHz VCO the engine
+/// hangs or returns at random.
+fn clock(clocks: &bao1x_hal_service::ClockManager) -> Option<(u8, u32)> {
+    let pke = clocks.get_pke().ok()?;
+    let q = pke.ipcpllq as u32;
+    let hz = clocks.get_vco() / (((q >> 8) & 7) + 1) / (((q >> 12) & 7) + 1);
+    Some((pke.divider, hz))
+}
+
+/// Whether the clock is one the engine works on.
+fn clock_usable(clocks: &bao1x_hal_service::ClockManager) -> bool {
+    matches!(clock(clocks), Some((0xff, hz)) if hz <= MAX_HZ)
+}
+
+/// The clock registers and measured frequencies, for the log.
+#[cfg(feature = "pke-bench")]
 pub fn clock_report(clocks: &bao1x_hal_service::ClockManager) -> String {
     match clocks.get_pke() {
         Ok(c) => format!(
@@ -107,6 +130,56 @@ pub fn clock_report(clocks: &bao1x_hal_service::ClockManager) -> String {
         Err(e) => format!("unknown: {e:?}"),
     }
 }
+
+/// Little-endian words of a big-endian number, without leading zeros.
+fn words(bytes: &[u8]) -> Vec<u32> {
+    let mut words: Vec<u32> = bytes
+        .rchunks(4)
+        .map(|chunk| chunk.iter().fold(0, |word, &byte| word << 8 | byte as u32))
+        .collect();
+    while words.last() == Some(&0) {
+        words.pop();
+    }
+    words
+}
+
+/// RSA-1024 known answer from xous-core's `primordial/src/sce_rsa.rs`: the
+/// modulus, d, m and m^d mod n, computed there with Python's `pow`.
+fn known_answer_vectors() -> [Vec<u32>; 4] {
+    fn hex(hex: &str) -> Vec<u32> {
+        let hex: String = hex.split_whitespace().collect();
+        hex.as_bytes()
+            .rchunks(8)
+            .map(|c| u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+    [
+        hex(
+            "a9d516433f4198f3d8e5a2081adb5e04f1c3460a532a070d08c7ebbc938720ea
+             ea97997251670d61e02df16d2e9cd568ec0ad9f6b3888276d7dde8eda59886dab3564e8ae4529f659bc432dd161dbb0b
+             9633cea9b40f75eb3fd53bb0379c7841d72ee1ceaaf8ab9cdb873b3b3f316ac517c3223a32aef40269a4d67ae935ab67",
+        ),
+        hex(
+            "126c17e721847717f46e2c5e5eb36f0670473360c956a4bf2835af7f9c2d2b47
+             f03c939b8ff2f2c3ac32af9e9d50cbe17ec14a957532189cd59bafb99f9de4fac4bb10546f17aab970c2758f747d0beb
+             57fb844da749c4c24739152d1eef9f982861b420f5720d862e894144471f8b1f6937c1c6e1f26692de7c1a46f8d75101",
+        ),
+        hex(
+            "0000000000000000000000000000000000000000000000000000000000007072
+             696d6f726469616c20504b4520776972696e67204b41543a205253412d3130323420726177206d5e64206d6f64204e
+             7072696d6f726469616c20504b4520776972696e67204b41543a205253412d3130323420726177206d5e64206d6f64204e",
+        ),
+        hex(
+            "9071790ebabe488da201221b434be78de74a45b13fb62e63747818965977ceff
+             d8754e287963f849e981d57310c9137a1f96833f04abf0c88ee79a9ada61f6988dc819a3e91c559945343443438c2567
+             6cac09ed0b01278bb7b9c9cf67558b0260953ade581c0e924f1df1ca2ae7b17e57f6330e878e7c6a22222ebd7d045296",
+        ),
+    ]
+}
+
+// The mappings are this process's own, and the engine is used by one thread
+// at a time, behind a lock.
+unsafe impl Send for Pke {}
 
 impl Pke {
     pub fn open() -> Result<Self, Error> {
@@ -118,7 +191,7 @@ impl Pke {
             glb: CSR::new(glb.as_mut_ptr() as *mut u32),
             ram: ram.as_mut_ptr() as *mut u32,
             words: 0,
-            flush_first: true,
+            loaded: Vec::new(),
         };
         // The loader turns on every SCE block; check rather than assume.
         let suben = this.glb.r(utra::sce_glbsfr::SFR_SUBEN);
@@ -128,7 +201,81 @@ impl Pke {
         Ok(this)
     }
 
+    /// Opens the engine for use, if its clock is right and it gets a known
+    /// answer right. Says in the log why not otherwise.
+    pub fn start() -> Option<Self> {
+        let clocks = bao1x_hal_service::ClockManager::new();
+        if !clock_usable(&clocks) {
+            log::warn!("no public-key engine: its clock is {:?}", clock(&clocks));
+            return None;
+        }
+        let mut pke = match Self::open() {
+            Ok(pke) => pke,
+            Err(e) => {
+                log::warn!("no public-key engine: {e:?}");
+                return None;
+            }
+        };
+        match pke.known_answer() {
+            Ok(true) => Some(pke),
+            other => {
+                log::warn!("no public-key engine: known answer {other:?}");
+                pke.recover();
+                None
+            }
+        }
+    }
+
+    /// Whether the engine gets an RSA-1024 private operation right.
+    pub fn known_answer(&mut self) -> Result<bool, Error> {
+        let [n, d, m, expect] = known_answer_vectors();
+        let mut out = vec![0u32; n.len()];
+        self.init(&n)?;
+        self.exp(&m, &d, &mut out)?;
+        self.clear();
+        Ok(out == expect)
+    }
+
+    /// `base^exponent mod modulus`, all big-endian, the result as long as
+    /// the modulus. `None` if the engine cannot take the modulus or failed.
+    /// The operands are zeroed in SCE RAM before this returns.
+    pub fn mod_exp(
+        &mut self,
+        modulus: &[u8],
+        base: &[u8],
+        exponent: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        use zeroize::Zeroizing;
+        let n = words(modulus);
+        let x = Zeroizing::new(words(base));
+        let e = Zeroizing::new(words(exponent));
+        if x.len() > n.len() || e.is_empty() || e.len() > PKB_WORDS {
+            return None;
+        }
+        let mut out = Zeroizing::new(vec![0u32; n.len()]);
+        let result = if self.loaded == n {
+            Ok(())
+        } else {
+            self.init(&n)
+        }
+        .and_then(|()| self.exp(&x, &e, &mut out));
+        self.clear();
+        if let Err(e) = result {
+            log::error!("public-key engine: {e:?}");
+            self.recover();
+            self.loaded.clear();
+            return None;
+        }
+        let mut bytes = Zeroizing::new(Vec::with_capacity(modulus.len()));
+        bytes.resize(modulus.len() - n.len() * 4, 0);
+        for word in out.iter().rev() {
+            bytes.extend_from_slice(&word.to_be_bytes());
+        }
+        Some(bytes)
+    }
+
     /// The SCE's mode, enables and error flags, for the log.
+    #[cfg(feature = "pke-bench")]
     pub fn state(&self) -> String {
         format!(
             "SCEMODE {:#x}, SUBEN {:#x}, FRERR {:#x}, OPTLTX {:#x}, OPTMASK {:#x}",
@@ -164,6 +311,7 @@ impl Pke {
     }
 
     /// Every SCE and PKE status register, for the log.
+    #[cfg(feature = "pke-bench")]
     pub fn probe(&self) -> String {
         use utra::sce_glbsfr as g;
         format!(
@@ -252,9 +400,8 @@ impl Pke {
         {
             return Err(Error::Modulus);
         }
-        if self.flush_first {
-            self.flush()?;
-        }
+        self.loaded.clear();
+        self.flush()?;
         self.pke.wo(reg::SFR_MIMMCR, MIMMCR_FOUR);
         self.pke.wo(reg::SFR_OPTNW, bits);
         self.pke.wo(reg::SFR_SEGPTR_PTRID_PCON, 0);
@@ -265,6 +412,7 @@ impl Pke {
         self.write(h + bits as usize / 32, &[1, 0]);
         self.run(RSA_INIT)?;
         self.words = n.len();
+        self.loaded = n.to_vec();
         Ok(())
     }
 
@@ -304,6 +452,7 @@ impl Pke {
     /// The SDK's whole start-up, `sce_Sysinit_Pke`: reset the cores, then
     /// have the hardware zero all of SCE RAM (`SCE_CLR_RAM`). That clears
     /// the RNG buffers too, so it is for the bench only.
+    #[cfg(feature = "pke-bench")]
     pub fn sysinit(&mut self) -> bool {
         use utra::sce_glbsfr as g;
         if !self.reset_cores() {
@@ -322,11 +471,12 @@ impl Pke {
 
 /// The benchmark: logs each result as `BENCH ...` and ends with
 /// `BENCH done`.
+#[cfg(feature = "pke-bench")]
 pub mod bench {
     use std::time::{Duration, Instant};
 
     use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
-    use crypto_bigint::{BoxedUint, Odd};
+    use crypto_bigint::{BoxedUint, Odd, Resize};
 
     use super::{Pke, bit_len, clock_report};
 
@@ -364,47 +514,18 @@ pub mod bench {
         times[times.len() / 2]
     }
 
-    /// RSA-1024 known answer from xous-core's `primordial/src/sce_rsa.rs`:
-    /// m^d mod n, computed there with Python's `pow`.
+    /// The driver's known answer, timed and logged.
     fn known_answer(pke: &mut Pke) -> bool {
-        fn words(hex: &str) -> Vec<u32> {
-            let hex: String = hex.split_whitespace().collect();
-            hex.as_bytes()
-                .rchunks(8)
-                .map(|c| u32::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
-                .collect()
-        }
-        let n = words(
-            "a9d516433f4198f3d8e5a2081adb5e04f1c3460a532a070d08c7ebbc938720ea
-             ea97997251670d61e02df16d2e9cd568ec0ad9f6b3888276d7dde8eda59886dab3564e8ae4529f659bc432dd161dbb0b
-             9633cea9b40f75eb3fd53bb0379c7841d72ee1ceaaf8ab9cdb873b3b3f316ac517c3223a32aef40269a4d67ae935ab67",
-        );
-        let d = words(
-            "126c17e721847717f46e2c5e5eb36f0670473360c956a4bf2835af7f9c2d2b47
-             f03c939b8ff2f2c3ac32af9e9d50cbe17ec14a957532189cd59bafb99f9de4fac4bb10546f17aab970c2758f747d0beb
-             57fb844da749c4c24739152d1eef9f982861b420f5720d862e894144471f8b1f6937c1c6e1f26692de7c1a46f8d75101",
-        );
-        let m = words(
-            "0000000000000000000000000000000000000000000000000000000000007072
-             696d6f726469616c20504b4520776972696e67204b41543a205253412d3130323420726177206d5e64206d6f64204e
-             7072696d6f726469616c20504b4520776972696e67204b41543a205253412d3130323420726177206d5e64206d6f64204e",
-        );
-        let expect = words(
-            "9071790ebabe488da201221b434be78de74a45b13fb62e63747818965977ceff
-             d8754e287963f849e981d57310c9137a1f96833f04abf0c88ee79a9ada61f6988dc819a3e91c559945343443438c2567
-             6cac09ed0b01278bb7b9c9cf67558b0260953ade581c0e924f1df1ca2ae7b17e57f6330e878e7c6a22222ebd7d045296",
-        );
-        let mut out = vec![0u32; n.len()];
         let start = Instant::now();
-        let result = pke.init(&n).and_then(|_| pke.exp(&m, &d, &mut out));
+        let result = pke.known_answer();
         let took = start.elapsed();
         match result {
-            Ok(()) => {
+            Ok(pass) => {
                 log::info!(
                     "BENCH known answer rsa1024 m^d mod n: {} in {took:?}",
-                    if out == expect { "pass" } else { "FAIL" }
+                    if pass { "pass" } else { "FAIL" }
                 );
-                out == expect
+                pass
             }
             Err(e) => {
                 log::info!("BENCH known answer rsa1024: error {e:?}; {}", pke.probe());
@@ -532,6 +653,47 @@ pub mod bench {
         }
     }
 
+    /// What the software around an RSA private operation costs on the chip.
+    fn software_costs(bits: usize) {
+        use crypto_bigint::NonZero;
+        let time = |name: &str, f: &mut dyn FnMut()| {
+            let start = Instant::now();
+            f();
+            log::info!("BENCH software {bits}: {name}: {:?}", start.elapsed());
+        };
+        let mut n = random(bits);
+        n[0] |= 1;
+        let n = BoxedUint::from_words(n);
+        let odd = Odd::new(n.clone()).unwrap();
+        let nz = NonZero::new(n.clone()).unwrap();
+        let x = BoxedUint::from_words(random(bits - 1));
+        let y = BoxedUint::from_words(random(bits - 1));
+        let e = BoxedUint::from(65537u32);
+        let mut p = None;
+        time("Montgomery parameters", &mut || {
+            p = Some(BoxedMontyParams::new(odd.clone()))
+        });
+        let p = p.unwrap();
+        time("inverse", &mut || {
+            let _ = x.invert_mod(&nz);
+        });
+        time("inverse of 65537", &mut || {
+            let _ = e.clone().resize(bits as u32).invert_mod(&nz);
+        });
+        time("x^65537", &mut || {
+            let _ = BoxedMontyForm::new(x.clone(), &p)
+                .pow_bounded_exp(&e, 17)
+                .retrieve();
+        });
+        time("multiply", &mut || {
+            let _ = x.mul_mod(&y, &nz);
+        });
+        time("multiply, Montgomery", &mut || {
+            let _ = (BoxedMontyForm::new(x.clone(), &p) * BoxedMontyForm::new(y.clone(), &p))
+                .retrieve();
+        });
+    }
+
     pub fn run() {
         log::info!("BENCH start");
         let clocks = bao1x_hal_service::ClockManager::new();
@@ -551,18 +713,16 @@ pub mod bench {
             }
         };
         log::info!("BENCH sce: {}", pke.state());
+        for bits in [1536, 3072, 4096] {
+            software_costs(bits);
+        }
         // The clock gate must pass every tick, and PLL1's post-dividers must
         // bring the VCO to 200 MHz or less: see `clock_report`.
-        let pll1 = clocks.get_pke().map(|c| {
-            let q = c.ipcpllq as u32;
-            (
-                c.divider,
-                clocks.get_vco() / (((q >> 8) & 7) + 1) / (((q >> 12) & 7) + 1),
-            )
-        });
-        log::info!("BENCH pke clock gate and PLL1 frequency from its dividers: {pll1:?}");
-        let clock_ok = matches!(pll1, Ok((0xff, hz)) if hz <= 200_000_000);
-        if !clock_ok {
+        log::info!(
+            "BENCH pke clock gate and PLL1 frequency: {:?}",
+            super::clock(&clocks)
+        );
+        if !super::clock_usable(&clocks) {
             log::info!("BENCH the PKE clock is not usable; trying anyway");
         }
         let mut good = trials(&mut pke, "as booted");

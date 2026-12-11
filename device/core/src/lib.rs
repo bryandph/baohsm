@@ -15,6 +15,7 @@ mod backup;
 mod crypto;
 mod objects;
 mod platform;
+mod rsa_engine;
 #[cfg(feature = "std")]
 pub mod serve;
 mod store;

@@ -92,7 +92,7 @@ throughput at the median. `BENCHMARK.md` has the times measured on a Dabao.
   untimed run. `--keygen-rounds` (default 3) is the number of keys of each kind it
   makes and destroys; RSA keys get no untimed run.
 - `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes 40 to 80 s
-  on a Dabao and each RSA-4096 key 2 to 8 minutes, so
+  on a Dabao and each RSA-4096 key 20 s to 8 minutes, so
   `--rsa 3072,4096 --keygen-rounds 1` is the shortest run that times both.
 - `--only` takes a comma-separated list of `session`, `aes`, `ecdsa`, `rsa`,
   `ed25519` and `mldsa`. `--json FILE` writes every time as well.
@@ -131,12 +131,14 @@ Build variants:
 - `build-xous --features usb-log`: runs the protocol for 150 s while recording the
   port's traffic, then puts the Xous log on USB serial, prints the record and restarts
   into the boot loader.
-- `build-xous --features self-test`: runs a fixed list of requests against keys held
-  in memory and logs each one's time and free RAM.
+- `build-xous --features self-test`, or `nix build .#uf2-oem-test-self-test`: runs a
+  fixed list of requests against keys held in memory and logs each one's time and
+  free RAM.
 - `build-xous --features pke-bench`, or `nix build .#uf2-oem-test-pke-bench`: times
   modular exponentiation on the chip's public-key engine against crypto-bigint,
-  checking every result, and whether the time depends on the exponent. Measurement
-  only; the token does not use the engine. `BENCHMARK.md` has its results.
+  checking every result, and whether the time depends on the exponent, and times
+  the software steps around an RSA private operation. `BENCHMARK.md` has its
+  results.
 
 ## BOARD IMAGES
 

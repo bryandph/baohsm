@@ -149,6 +149,14 @@ Cryptography is provided by the following external crates, all but one from the
 [RustCrypto](https://github.com/RustCrypto) project. None of them has been audited for
 this use, and their timing and power behaviour on the chip has not been measured.
 
+RSA private operations are the exception to software: the modular exponentiation
+runs on the chip's public-key engine, with this project's own padding and blinding
+around it (`device/core/src/rsa_engine.rs`). The base and the exponent are blinded
+and every result is checked before it is used. The engine's time follows the
+exponent's length and, at 1 ms resolution, nothing else; its power behaviour and
+what it keeps inside between operations are not known. If the engine fails its
+start-up check or an operation, RSA runs in software.
+
 * [aes-gcm](https://crates.io/crates/aes-gcm), with [aes](https://crates.io/crates/aes):
   AES-256-GCM for `CKM_AES_GCM`, for wrapping key records under the token key, and for
   sealing backups.

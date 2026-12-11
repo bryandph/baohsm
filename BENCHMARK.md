@@ -6,50 +6,57 @@ run both benchmarks.
 
 ## TOKEN
 
-`nix run .#bench -- --device PATH --rounds 5 --keygen-rounds 2 --rsa 3072,4096`
-against the firmware of commit `d6baced`. Each time is the wall-clock time of one
-PKCS#11 call on the host, USB link included. All arithmetic is in software on the
-chip.
+`nix run .#bench -- --device PATH --rounds 5 --keygen-rounds 2 --rsa 3072,4096`.
+Each time is the wall-clock time of one PKCS#11 call on the host, USB link
+included. RSA private operations use the chip's public-key engine; everything
+else, RSA key generation included, is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
-| random, 32 bytes | 5 | 416 µs | 419 µs | 464 µs | 74.5 KiB/s |
-| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.5 ms | 181.4 KiB/s |
-| logout and login | 5 | 4.1 ms | 4.1 ms | 4.1 ms | |
-| find all objects | 5 | 786 µs | 846 µs | 850 µs | |
-| AES-256 key generation | 2 | 4.9 ms | 5.0 ms | 5.0 ms | |
-| AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.1 ms | 29.3 KiB/s |
-| AES-GCM encrypt, 1 KiB | 5 | 4.1 ms | 4.1 ms | 4.2 ms | 242.2 KiB/s |
-| AES-GCM encrypt, 12 KiB | 5 | 28.5 ms | 28.6 ms | 28.6 ms | 420.1 KiB/s |
-| P-384 key generation | 2 | 153.6 ms | 155.8 ms | 158.1 ms | |
-| P-384 ECDSA sign, 1 KiB | 5 | 306.9 ms | 307.0 ms | 307.0 ms | |
-| P-521 key generation | 2 | 319.1 ms | 319.2 ms | 319.3 ms | |
-| P-521 ECDSA sign, 1 KiB | 5 | 639.8 ms | 640.0 ms | 640.2 ms | |
-| RSA-3072 key generation | 2 | 40.42 s | 61.37 s | 82.32 s | |
-| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 1.51 s | 1.51 s | 1.51 s | |
-| RSA-3072 PSS sign, SHA-256 | 5 | 1.51 s | 1.51 s | 1.51 s | |
-| RSA-3072 OAEP decrypt, SHA-256 | 5 | 1.51 s | 1.51 s | 1.51 s | |
-| RSA-4096 key generation | 2 | 139.73 s | 139.76 s | 139.78 s | |
-| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 3.15 s | 3.15 s | 3.15 s | |
-| RSA-4096 PSS sign, SHA-256 | 5 | 3.15 s | 3.15 s | 3.15 s | |
-| RSA-4096 OAEP decrypt, SHA-256 | 5 | 3.15 s | 3.15 s | 3.16 s | |
-| Ed25519 key generation | 2 | 21.9 ms | 22.0 ms | 22.0 ms | |
-| Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.2 ms | 36.3 ms | |
-| Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.3 ms | 39.3 ms | |
-| ML-DSA-44 key generation | 2 | 52.1 ms | 54.5 ms | 56.8 ms | |
-| ML-DSA-44 sign, 1 KiB | 5 | 63.6 ms | 144.7 ms | 177.2 ms | |
-| ML-DSA-65 key generation | 2 | 83.1 ms | 83.1 ms | 83.1 ms | |
-| ML-DSA-65 sign, 1 KiB | 5 | 251.2 ms | 273.6 ms | 601.5 ms | |
-| ML-DSA-87 key generation | 2 | 131.6 ms | 131.7 ms | 131.8 ms | |
-| ML-DSA-87 sign, 1 KiB | 5 | 153.0 ms | 188.5 ms | 338.7 ms | |
+| random, 32 bytes | 5 | 415 µs | 418 µs | 422 µs | 74.8 KiB/s |
+| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.5 ms | 181.8 KiB/s |
+| logout and login | 5 | 4.1 ms | 4.1 ms | 4.2 ms |  |
+| find all objects | 5 | 808 µs | 834 µs | 860 µs |  |
+| AES-256 key generation | 2 | 5.0 ms | 5.0 ms | 5.1 ms |  |
+| AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.2 ms | 29.1 KiB/s |
+| AES-GCM encrypt, 1 KiB | 5 | 4.1 ms | 4.1 ms | 4.2 ms | 242.4 KiB/s |
+| AES-GCM encrypt, 12 KiB | 5 | 28.3 ms | 28.4 ms | 28.4 ms | 422.5 KiB/s |
+| P-384 key generation | 2 | 154.0 ms | 154.0 ms | 154.0 ms |  |
+| P-384 ECDSA sign, 1 KiB | 5 | 307.4 ms | 307.4 ms | 307.4 ms |  |
+| P-521 key generation | 2 | 319.5 ms | 319.6 ms | 319.7 ms |  |
+| P-521 ECDSA sign, 1 KiB | 5 | 640.9 ms | 641.1 ms | 641.3 ms |  |
+| RSA-3072 key generation | 2 | 36.50 s | 54.75 s | 73.00 s |  |
+| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 142.4 ms | 142.5 ms | 146.9 ms |  |
+| RSA-3072 PSS sign, SHA-256 | 5 | 142.8 ms | 142.8 ms | 147.4 ms |  |
+| RSA-3072 OAEP decrypt, SHA-256 | 5 | 143.0 ms | 143.2 ms | 147.5 ms |  |
+| RSA-4096 key generation | 2 | 20.27 s | 127.01 s | 233.76 s |  |
+| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 271.6 ms | 275.8 ms | 280.9 ms |  |
+| RSA-4096 PSS sign, SHA-256 | 5 | 272.1 ms | 276.5 ms | 281.3 ms |  |
+| RSA-4096 OAEP decrypt, SHA-256 | 5 | 272.2 ms | 276.7 ms | 277.0 ms |  |
+| Ed25519 key generation | 2 | 22.1 ms | 22.1 ms | 22.1 ms |  |
+| Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.2 ms | 36.3 ms |  |
+| Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.3 ms | 39.3 ms |  |
+| ML-DSA-44 key generation | 2 | 52.6 ms | 52.6 ms | 52.6 ms |  |
+| ML-DSA-44 sign, 1 KiB | 5 | 63.8 ms | 80.1 ms | 259.3 ms |  |
+| ML-DSA-65 key generation | 2 | 83.3 ms | 83.3 ms | 83.4 ms |  |
+| ML-DSA-65 sign, 1 KiB | 5 | 142.4 ms | 186.7 ms | 472.3 ms |  |
+| ML-DSA-87 key generation | 2 | 132.2 ms | 132.2 ms | 132.3 ms |  |
+| ML-DSA-87 sign, 1 KiB | 5 | 153.6 ms | 215.6 ms | 309.3 ms |  |
 
 AES-GCM decryption takes the same time as encryption, and destroying a key takes
-2.3 to 6.4 ms. RSA key generation varies with how long the search for primes runs,
+2.2 to 6.2 ms. RSA key generation varies with how long the search for primes runs,
 and ML-DSA signing with how many attempts a signature takes.
+
+With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
+3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 10.6 and 11.4
+times faster. Of the 143 ms for RSA-3072, about 65 ms is the engine's long
+exponentiation, about 65 ms is inverting the blinding factor in software, and the
+rest is the link, two short exponentiations and a few multiplications.
 
 ## PUBLIC-KEY ENGINE
 
-`nix build .#uf2-oem-test-pke-bench`, flashed and run once. It times x^e mod n on
+`nix build .#uf2-oem-test-pke-bench`, flashed and run once, before the token used
+the engine. It times x^e mod n on
 the chip's public-key engine (PKE) and in software with crypto-bigint 0.7, on the
 same board, for a random odd modulus and random base and exponent. Times are
 measured on the chip around each operation, operand copies included, at 1 ms
@@ -70,6 +77,8 @@ The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
 | 4096 | 4096 | 134 ms (3) | 7.918 s (1) | 59.1 |
 
 - The spread of the PKE's times was 1 ms or less in every row.
+- In software a 3072-bit modular inverse takes 64 ms, x^65537 33 ms and a
+  multiplication 3 ms; at 4096 bits, 114 ms, 58 ms and 5 ms.
 - Loading a modulus takes 1 to 7 ms. It includes the 6144-bit dummy multiply the
   engine needs before each new modulus.
 - An RSA-1024 known answer, m^d mod n, passed three times out of three at 5 ms
@@ -77,8 +86,9 @@ The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
 - The rows with a 1664-bit and a 2176-bit exponent are what one half of a private
   operation costs as the `rsa` crate runs it with blinding: the exponent is 128
   bits longer than the prime, and the modulus is the prime times a random factor,
-  which the PKE pads to the next multiple of 256 bits. An RSA private operation is
-  two such halves.
+  which the PKE pads to the next multiple of 256 bits. An RSA private operation
+  done that way is two such halves. The token does not split the operation: it
+  runs one exponentiation over the whole modulus, the last two rows.
 - With a 1536-bit modulus and one base, a 1664-bit exponent took 12 ms whether it
   was random, had two bits set or had all bits set, and a 1109-bit exponent took
   8 ms. At this resolution the time follows the exponent's length and not its

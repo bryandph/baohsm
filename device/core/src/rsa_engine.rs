@@ -1,0 +1,330 @@
+//! RSA private operations whose modular exponentiations the platform does,
+//! for a chip with a public-key engine.
+//!
+//! The `rsa` crate keeps its padding to itself, so the padding here is this
+//! crate's own, after RFC 8017: EMSA-PKCS1-v1_5 without the `DigestInfo`,
+//! EMSA-PSS and EME-OAEP, the last following `rsa`'s decoding. The private
+//! operation is c^d mod n without the Chinese remainder theorem, with the
+//! protections `rsa` applies to that form: the base is multiplied by r^e for
+//! a random r, and the exponent has a random 128-bit multiple of the totient
+//! added. The result is raised to e, by the engine again, and compared with
+//! the input before anything is returned, so a fault in the engine is caught.
+//!
+//! Every function returns `None` when there is no engine or it failed or
+//! answered wrongly; the caller then does the whole operation in software.
+
+use alloc::vec::Vec;
+
+use crypto_bigint::{
+    BoxedUint, Choice, ConcatenatingMul, CtAssign, CtEq, Limb, NonZero, RandomMod, Resize,
+};
+use rsa::rand_core::TryCryptoRng;
+use sha2::Digest;
+use zeroize::Zeroizing;
+
+/// A modular exponentiation done outside this crate.
+pub trait ModExp {
+    /// Whether [`ModExp::mod_exp`] can work at all.
+    fn has_mod_exp(&self) -> bool;
+
+    /// `base^exponent mod modulus`. All are big-endian; the modulus is odd,
+    /// 3072 or 4096 bits long, and the base is below it. The result is as
+    /// long as the modulus. `None` if it could not be computed.
+    fn mod_exp(
+        &mut self,
+        modulus: &[u8],
+        base: &[u8],
+        exponent: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>>;
+}
+
+/// The public exponent every key here has. It is prime.
+const E: u32 = baohsm_proto::message::RSA_PUBLIC_EXPONENT;
+
+/// What the private operation needs of a key, worked out from its primes
+/// with nothing costlier than a multiplication.
+pub struct Key {
+    n: NonZero<BoxedUint>,
+    /// The modulus, big-endian.
+    modulus: Vec<u8>,
+    totient: Zeroizing<BoxedUint>,
+    d: Zeroizing<BoxedUint>,
+}
+
+impl Key {
+    /// `None` if there is no engine to use the key with, or the primes do
+    /// not make a key of `bits` bits with public exponent 65537.
+    pub fn new<E: ModExp + ?Sized>(
+        engine: &E,
+        p: &BoxedUint,
+        q: &BoxedUint,
+        bits: usize,
+    ) -> Option<Self> {
+        if !engine.has_mod_exp() {
+            return None;
+        }
+        let bits = u32::try_from(bits).ok()?;
+        let n = p.concatenating_mul(q);
+        if n.bit_width() != bits || n.bits_precision() != bits {
+            return None;
+        }
+        let one = BoxedUint::one();
+        let p_less_one = Zeroizing::new(p.wrapping_sub(&one).resize_unchecked(bits));
+        let q_less_one = Zeroizing::new(q.wrapping_sub(&one).resize_unchecked(bits));
+        let totient = Zeroizing::new(p_less_one.wrapping_mul(&*q_less_one));
+
+        // d = (1 + k * phi) / e, for the k below e that makes it whole:
+        // k = -1/phi mod e. This is 1/e mod phi without a long inversion.
+        let e = NonZero::new(Limb::from(E)).into_option()?;
+        // A limb is 32 bits on the chip and 64 on a workstation.
+        #[allow(clippy::useless_conversion)]
+        let residue = u64::from(totient.rem_limb(e).0);
+        // 1/residue mod e is residue^(e-2), e being prime.
+        let mut inverse = 1u64;
+        for bit in (0..17).rev() {
+            inverse = inverse * inverse % u64::from(E);
+            let multiplied = inverse * residue % u64::from(E);
+            inverse.ct_assign(&multiplied, Choice::from_u32_lsb((E - 2) >> bit));
+        }
+        if inverse * residue % u64::from(E) != 1 {
+            return None;
+        }
+        let k = u64::from(E) - inverse;
+        let wide = bits + 32;
+        let mut numerator = Zeroizing::new(
+            Resize::resize_unchecked(&*totient, wide)
+                .wrapping_mul(BoxedUint::from(k).resize_unchecked(wide)),
+        );
+        numerator.wrapping_add_assign(&one);
+        let (d, remainder) = numerator.div_rem_limb(e);
+        let d = Zeroizing::new(d);
+        if remainder.0 != 0 {
+            return None;
+        }
+        Some(Self {
+            modulus: n.to_be_bytes().into_vec(),
+            n: NonZero::new(n).into_option()?,
+            totient,
+            d: Zeroizing::new(Resize::resize_unchecked(&*d, bits)),
+        })
+    }
+
+    fn bits(&self) -> u32 {
+        self.n.bits_precision()
+    }
+
+    /// The modulus's length in bytes.
+    fn size(&self) -> usize {
+        self.modulus.len()
+    }
+}
+
+fn engine<E: ModExp + ?Sized>(
+    engine: &mut E,
+    key: &Key,
+    base: &BoxedUint,
+    exponent: &BoxedUint,
+) -> Option<Zeroizing<BoxedUint>> {
+    let base = Zeroizing::new(base.to_be_bytes());
+    let exponent = Zeroizing::new(exponent.to_be_bytes());
+    let result = engine.mod_exp(&key.modulus, &base, &exponent)?;
+    BoxedUint::from_be_slice(&result, key.bits())
+        .ok()
+        .map(Zeroizing::new)
+}
+
+/// c^d mod n for `c` below n, at the modulus's precision.
+fn private_op<R: TryCryptoRng + ModExp + ?Sized>(
+    key: &Key,
+    c: &BoxedUint,
+    rng: &mut R,
+) -> Option<Zeroizing<BoxedUint>> {
+    let n = &key.n;
+    if c.bits_precision() != key.bits() || c >= n.as_ref() {
+        return None;
+    }
+    let e = BoxedUint::from(E);
+
+    // The base goes to the engine as c * r^e, and r is divided out after.
+    let (r, r_inverse) = loop {
+        let r = Zeroizing::new(BoxedUint::try_random_mod_vartime(rng, n).ok()?);
+        if let Some(inverse) = Option::<BoxedUint>::from(r.invert_mod(n)) {
+            break (r, Zeroizing::new(inverse));
+        }
+    };
+    let r_to_e = engine(rng, key, &r, &e)?;
+    let blinded = Zeroizing::new(c.mul_mod(&r_to_e, n));
+
+    // The exponent goes as d + b * phi(n) for a fresh 128-bit b.
+    let mut b = Zeroizing::new([0u8; 16]);
+    rng.try_fill_bytes(b.as_mut()).ok()?;
+    let b = Zeroizing::new(BoxedUint::from_le_slice(b.as_ref(), 128).ok()?);
+    let mut exponent = Zeroizing::new(key.totient.concatenating_mul(&*b));
+    exponent.wrapping_add_assign(&*key.d);
+
+    let answer = engine(rng, key, &blinded, &exponent)?;
+    let m = Zeroizing::new(answer.mul_mod(&r_inverse, n));
+
+    // The engine checks its own work: a fault in the long exponentiation
+    // does not survive being raised to e.
+    let check = engine(rng, key, &m, &e)?;
+    (*check == *c).then_some(m)
+}
+
+/// The private operation on an encoded message as long as the modulus.
+fn private_op_bytes<R: TryCryptoRng + ModExp + ?Sized>(
+    key: &Key,
+    encoded: &[u8],
+    rng: &mut R,
+) -> Option<Zeroizing<Vec<u8>>> {
+    let c = Zeroizing::new(BoxedUint::from_be_slice(encoded, key.bits()).ok()?);
+    let m = private_op(key, &c, rng)?;
+    Some(Zeroizing::new(m.to_be_bytes().into_vec()))
+}
+
+/// XORs MGF1 of `seed` (RFC 8017, B.2.1) into `out`.
+fn mgf1_xor<D: Digest>(out: &mut [u8], seed: &[u8]) {
+    for (counter, block) in out.chunks_mut(<D as Digest>::output_size()).enumerate() {
+        let mut hash = D::new();
+        hash.update(seed);
+        hash.update((counter as u32).to_be_bytes());
+        for (out, mask) in block.iter_mut().zip(hash.finalize()) {
+            *out ^= mask;
+        }
+    }
+}
+
+/// RSASSA-PKCS1-v1_5 over `data`, which the caller has checked is at least
+/// 11 bytes shorter than the modulus.
+pub fn pkcs1_sign<R: TryCryptoRng + ModExp + ?Sized>(
+    key: &Key,
+    data: &[u8],
+    rng: &mut R,
+) -> Option<Vec<u8>> {
+    let k = key.size();
+    let padding = k.checked_sub(data.len() + 3).filter(|&len| len >= 8)?;
+    let mut encoded = Zeroizing::new(alloc::vec![0xff; k]);
+    encoded[0] = 0;
+    encoded[1] = 1;
+    encoded[2 + padding] = 0;
+    encoded[3 + padding..].copy_from_slice(data);
+    private_op_bytes(key, &encoded, rng).map(|s| s.to_vec())
+}
+
+/// RSASSA-PSS over a digest of `D`, with MGF1 on `D` and a fresh salt. The
+/// caller has checked the digest's length and that the salt fits.
+pub fn pss_sign<D: Digest, R: TryCryptoRng + ModExp + ?Sized>(
+    key: &Key,
+    salt_len: usize,
+    digest: &[u8],
+    rng: &mut R,
+) -> Option<Vec<u8>> {
+    let hash_len = <D as Digest>::output_size();
+    let encoded_bits = key.bits() as usize - 1;
+    let len = encoded_bits.div_ceil(8);
+    if digest.len() != hash_len || len != key.size() {
+        return None;
+    }
+    let db_len = len.checked_sub(hash_len + 1)?;
+    let salt_at = db_len.checked_sub(salt_len)?;
+    let one_at = salt_at.checked_sub(1)?;
+
+    let mut encoded = Zeroizing::new(alloc::vec![0u8; len]);
+    let (db, rest) = encoded.split_at_mut(db_len);
+    db[one_at] = 1;
+    rng.try_fill_bytes(&mut db[salt_at..]).ok()?;
+    let mut hash = D::new();
+    hash.update([0u8; 8]);
+    hash.update(digest);
+    hash.update(&db[salt_at..]);
+    rest[..hash_len].copy_from_slice(&hash.finalize());
+    rest[hash_len] = 0xbc;
+    mgf1_xor::<D>(db, &rest[..hash_len]);
+    db[0] &= 0xff >> (8 * len - encoded_bits);
+    private_op_bytes(key, &encoded, rng).map(|s| s.to_vec())
+}
+
+/// The padding of a decrypted message was wrong.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BadPadding;
+
+/// Removes EME-OAEP from `encoded`, in time that does not depend on where
+/// or whether the padding is wrong.
+fn oaep_decode<D: Digest>(encoded: &mut [u8], label: &[u8]) -> Result<Vec<u8>, BadPadding> {
+    let hash_len = <D as Digest>::output_size();
+    if encoded.len() < 2 * hash_len + 2 {
+        return Err(BadPadding);
+    }
+    let label_hash = D::digest(label);
+    let (first, rest) = encoded.split_at_mut(1);
+    let (seed, db) = rest.split_at_mut(hash_len);
+    mgf1_xor::<D>(seed, db);
+    mgf1_xor::<D>(db, seed);
+
+    // After the label's hash come zeros, a one and then the message.
+    let (hash, padded) = db.split_at(hash_len);
+    let mut looking = Choice::TRUE;
+    let mut one_at = 0u32;
+    let mut nonzero_before_one = Choice::FALSE;
+    for (i, byte) in padded.iter().enumerate() {
+        let is_one = byte.ct_eq(&1);
+        one_at.ct_assign(&(i as u32), looking & is_one);
+        looking &= !is_one;
+        nonzero_before_one |= looking & !byte.ct_eq(&0);
+    }
+    let valid = first[0].ct_eq(&0) & hash.ct_eq(&label_hash[..]) & !nonzero_before_one & !looking;
+    if !bool::from(valid) {
+        return Err(BadPadding);
+    }
+    Ok(padded[one_at as usize + 1..].to_vec())
+}
+
+/// RSAES-OAEP decryption with `D` for the label and for MGF1. The caller has
+/// checked that the ciphertext is as long as the modulus.
+pub fn oaep_decrypt<D: Digest, R: TryCryptoRng + ModExp + ?Sized>(
+    key: &Key,
+    label: &[u8],
+    ciphertext: &[u8],
+    rng: &mut R,
+) -> Option<Result<Vec<u8>, BadPadding>> {
+    let mut encoded = private_op_bytes(key, ciphertext, rng)?;
+    Some(oaep_decode::<D>(&mut encoded, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use sha2::Sha256;
+
+    use super::*;
+
+    /// EME-OAEP of `message` with an all-zero seed, as RFC 8017 lays it out.
+    fn oaep_encode(message: &[u8], label: &[u8], len: usize) -> Vec<u8> {
+        let mut encoded = alloc::vec![0u8; len];
+        let (seed, db) = encoded[1..].split_at_mut(32);
+        db[..32].copy_from_slice(&Sha256::digest(label));
+        let one_at = db.len() - message.len() - 1;
+        db[one_at] = 1;
+        db[one_at + 1..].copy_from_slice(message);
+        mgf1_xor::<Sha256>(db, seed);
+        mgf1_xor::<Sha256>(seed, db);
+        encoded
+    }
+
+    #[test]
+    fn oaep_decoding_accepts_only_whole_padding() {
+        for message in [&b""[..], b"k", &[7; 384 - 66]] {
+            let encoded = oaep_encode(message, b"label", 384);
+            let decode =
+                |mut encoded: Vec<u8>, label: &[u8]| oaep_decode::<Sha256>(&mut encoded, label);
+            assert_eq!(decode(encoded.clone(), b"label").unwrap(), message);
+            assert_eq!(decode(encoded.clone(), b"other"), Err(BadPadding));
+            // Any one bit wrong anywhere spoils it, the first byte included.
+            for at in [0, 1, 32, 33, 64, 65, 200, 383] {
+                let mut altered = encoded.clone();
+                altered[at] ^= 0x10;
+                assert_eq!(decode(altered, b"label"), Err(BadPadding), "byte {at}");
+            }
+        }
+        assert_eq!(oaep_decode::<Sha256>(&mut [0; 65], b""), Err(BadPadding));
+    }
+}

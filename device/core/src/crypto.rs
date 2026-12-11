@@ -17,6 +17,8 @@ use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss};
 use zeroize::Zeroizing;
 
+use crate::rsa_engine::{self, ModExp};
+
 fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> {
     if nonce.len() != GCM_NONCE_LEN || aad.len() > MAX_AAD_LEN {
         return Err(ErrorCode::InvalidArgument);
@@ -215,23 +217,39 @@ fn rsa_key(kind: KeyKind, secret: &[u8]) -> Result<PrivateKey, ErrorCode> {
 
 /// Signs with RSASSA-PKCS1-v1_5. `data` is what the padding wraps, normally
 /// a `DigestInfo`.
-pub fn rsa_pkcs1_sign<R: TryCryptoRng + ?Sized>(
+///
+/// This and the next two functions use the platform's modular exponentiation
+/// when `rng` offers one, and software otherwise or when that fails.
+pub fn rsa_pkcs1_sign<R: TryCryptoRng + ModExp + ?Sized>(
     kind: KeyKind,
     secret: &[u8],
     data: &[u8],
     rng: &mut R,
 ) -> Result<Vec<u8>, ErrorCode> {
-    let key = rsa_key(kind, secret)?;
-    if data.len() + 11 > key.size() {
+    let (bits, p, q) = rsa_parts(kind, secret)?;
+    if data.len() + 11 > bits / 8 {
         return Err(ErrorCode::InvalidArgument);
     }
-    key.sign_with_rng(rng, Pkcs1v15Sign::new_unprefixed(), data)
+    if let Some(signature) = rsa_engine::Key::new(rng, &p, &q, bits)
+        .and_then(|key| rsa_engine::pkcs1_sign(&key, data, rng))
+    {
+        return Ok(signature);
+    }
+    rsa_key(kind, secret)?
+        .sign_with_rng(rng, Pkcs1v15Sign::new_unprefixed(), data)
         .map_err(|_| ErrorCode::Device)
+}
+
+/// A stored key's size in bits and its primes.
+fn rsa_parts(kind: KeyKind, secret: &[u8]) -> Result<(usize, BoxedUint, BoxedUint), ErrorCode> {
+    let bits = kind.rsa_bits().ok_or(ErrorCode::KeyTypeMismatch)?;
+    let (p, q) = rsa_primes(kind, secret).ok_or(ErrorCode::KeyTypeMismatch)?;
+    Ok((bits, p, q))
 }
 
 /// Signs a digest with RSASSA-PSS, MGF1 using the same hash. Any salt length
 /// the key has room for is accepted.
-pub fn rsa_pss_sign<R: TryCryptoRng + ?Sized>(
+pub fn rsa_pss_sign<R: TryCryptoRng + ModExp + ?Sized>(
     kind: KeyKind,
     secret: &[u8],
     hash: HashAlg,
@@ -242,19 +260,25 @@ pub fn rsa_pss_sign<R: TryCryptoRng + ?Sized>(
     if hash == HashAlg::Sha1 || digest.len() != hash.output_len() {
         return Err(ErrorCode::InvalidArgument);
     }
-    let key = rsa_key(kind, secret)?;
+    let (bits, p, q) = rsa_parts(kind, secret)?;
     // The encoded message is one bit shorter than the modulus, which for
     // these sizes is still the whole length in bytes.
-    if salt_len + hash.output_len() + 2 > key.size() {
+    if salt_len + hash.output_len() + 2 > bits / 8 {
         return Err(ErrorCode::InvalidArgument);
     }
+    if let Some(signature) = rsa_engine::Key::new(rng, &p, &q, bits).and_then(
+        |key| with_hash!(hash, D => rsa_engine::pss_sign::<D, R>(&key, salt_len, digest, rng)),
+    ) {
+        return Ok(signature);
+    }
+    let key = rsa_key(kind, secret)?;
     with_hash!(hash, D => key.sign_with_rng(rng, Pss::<D>::new_with_salt(salt_len), digest))
         .map_err(|_| ErrorCode::Device)
 }
 
 /// Decrypts with RSAES-OAEP, MGF1 using the same hash. Any failure, bad
 /// padding included, is the same error.
-pub fn rsa_oaep_decrypt<R: TryCryptoRng + ?Sized>(
+pub fn rsa_oaep_decrypt<R: TryCryptoRng + ModExp + ?Sized>(
     kind: KeyKind,
     secret: &[u8],
     hash: HashAlg,
@@ -265,10 +289,16 @@ pub fn rsa_oaep_decrypt<R: TryCryptoRng + ?Sized>(
     if label.len() > MAX_OAEP_LABEL_LEN {
         return Err(ErrorCode::InvalidArgument);
     }
-    let key = rsa_key(kind, secret)?;
-    if ciphertext.len() != key.size() {
+    let (bits, p, q) = rsa_parts(kind, secret)?;
+    if ciphertext.len() != bits / 8 {
         return Err(ErrorCode::InvalidArgument);
     }
+    if let Some(result) = rsa_engine::Key::new(rng, &p, &q, bits).and_then(
+        |key| with_hash!(hash, D => rsa_engine::oaep_decrypt::<D, R>(&key, label, ciphertext, rng)),
+    ) {
+        return result.map_err(|_| ErrorCode::DecryptFailed);
+    }
+    let key = rsa_key(kind, secret)?;
     with_hash!(hash, D => key.decrypt_blinded(
         rng,
         Oaep::<D>::new_with_label(label.to_vec()),
@@ -673,14 +703,60 @@ mod tests {
         assert!(ml_dsa_public(KeyKind::Aes256, &seed).is_none());
     }
 
-    /// A deterministic generator, so that a failing test can be rerun.
-    struct TestRng(shake::Shake256Reader);
+    /// What stands for a public-key engine in a test.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Engine {
+        /// None: RSA runs in software.
+        Absent,
+        /// One that works, in software.
+        Working,
+        /// One that answers with the right number plus one.
+        Wrong,
+        /// One that fails every time.
+        Failing,
+    }
+
+    /// A deterministic generator, so that a failing test can be rerun, and an
+    /// engine that counts its calls.
+    struct TestRng(shake::Shake256Reader, Engine, usize);
 
     impl TestRng {
         fn new(seed: &[u8]) -> Self {
             let mut hasher = Shake256::default();
             hasher.update(seed);
-            Self(hasher.finalize_xof())
+            Self(hasher.finalize_xof(), Engine::Absent, 0)
+        }
+    }
+
+    impl ModExp for TestRng {
+        fn has_mod_exp(&self) -> bool {
+            self.1 != Engine::Absent
+        }
+
+        fn mod_exp(
+            &mut self,
+            modulus: &[u8],
+            base: &[u8],
+            exponent: &[u8],
+        ) -> Option<Zeroizing<Vec<u8>>> {
+            use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
+            self.2 += 1;
+            if self.1 == Engine::Failing {
+                return None;
+            }
+            let bits = modulus.len() as u32 * 8;
+            assert!(bits == 3072 || bits == 4096);
+            assert_eq!(base.len(), modulus.len());
+            let n = BoxedUint::from_be_slice(modulus, bits).unwrap();
+            let base = BoxedUint::from_be_slice(base, bits).unwrap();
+            assert!(base < n);
+            let exponent = BoxedUint::from_be_slice_vartime(exponent);
+            let params = BoxedMontyParams::new(crypto_bigint::Odd::new(n).unwrap());
+            let mut result = BoxedMontyForm::new(base, &params).pow(&exponent).retrieve();
+            if self.1 == Engine::Wrong {
+                result = result.wrapping_add(BoxedUint::one());
+            }
+            Some(Zeroizing::new(result.to_be_bytes().into_vec()))
         }
     }
 
@@ -729,55 +805,74 @@ mod tests {
             assert_eq!(public.size(), bits / 8);
             assert_eq!(rsa_public(kind, &secret).unwrap().len(), bits / 8);
 
-            let digest = Sha256::digest(b"baohsm");
-            let mut info = hex(SHA256_DIGEST_INFO);
-            info.extend_from_slice(&digest);
-            let signature = rsa_pkcs1_sign(kind, &secret, &info, &mut rng).unwrap();
-            assert_eq!(signature.len(), bits / 8);
-            assert!(
-                public
-                    .verify(Pkcs1v15Sign::new_unprefixed(), &info, &signature)
-                    .is_ok()
-            );
-            let mut other = info.clone();
-            other[25] ^= 1;
-            assert!(
-                public
-                    .verify(Pkcs1v15Sign::new_unprefixed(), &other, &signature)
-                    .is_err()
-            );
-
-            for salt_len in [0, 32, bits / 8 - 32 - 2] {
-                let signature =
-                    rsa_pss_sign(kind, &secret, HashAlg::Sha256, salt_len, &digest, &mut rng)
-                        .unwrap();
+            // With no engine, with one, with one that answers wrongly and
+            // with one that fails: the last two fall back to software.
+            for engine in [
+                Engine::Absent,
+                Engine::Working,
+                Engine::Wrong,
+                Engine::Failing,
+            ] {
+                rng.1 = engine;
+                rng.2 = 0;
+                let digest = Sha256::digest(b"baohsm");
+                let mut info = hex(SHA256_DIGEST_INFO);
+                info.extend_from_slice(&digest);
+                let signature = rsa_pkcs1_sign(kind, &secret, &info, &mut rng).unwrap();
                 assert_eq!(signature.len(), bits / 8);
-                let scheme = Pss::<sha2::Sha256>::new_with_salt(salt_len);
-                assert!(public.verify(scheme, &digest, &signature).is_ok());
-            }
+                assert!(
+                    public
+                        .verify(Pkcs1v15Sign::new_unprefixed(), &info, &signature)
+                        .is_ok()
+                );
+                let mut other = info.clone();
+                other[25] ^= 1;
+                assert!(
+                    public
+                        .verify(Pkcs1v15Sign::new_unprefixed(), &other, &signature)
+                        .is_err()
+                );
 
-            for (hash, label) in [(HashAlg::Sha256, &b""[..]), (HashAlg::Sha1, b"label")] {
-                let ciphertext = with_hash!(hash, D => public.encrypt(
-                    &mut rng,
-                    Oaep::<D>::new_with_label(label.to_vec()),
-                    b"a data encryption key"
-                ))
-                .unwrap();
-                assert_eq!(
-                    rsa_oaep_decrypt(kind, &secret, hash, label, &ciphertext, &mut rng).unwrap(),
-                    b"a data encryption key"
-                );
-                let failed = Err(ErrorCode::DecryptFailed);
-                let mut altered = ciphertext.clone();
-                altered[40] ^= 1;
-                assert_eq!(
-                    rsa_oaep_decrypt(kind, &secret, hash, label, &altered, &mut rng),
-                    failed
-                );
-                assert_eq!(
-                    rsa_oaep_decrypt(kind, &secret, hash, b"other", &ciphertext, &mut rng),
-                    failed
-                );
+                for salt_len in [0, 32, bits / 8 - 32 - 2] {
+                    let signature =
+                        rsa_pss_sign(kind, &secret, HashAlg::Sha256, salt_len, &digest, &mut rng)
+                            .unwrap();
+                    assert_eq!(signature.len(), bits / 8);
+                    let scheme = Pss::<sha2::Sha256>::new_with_salt(salt_len);
+                    assert!(public.verify(scheme, &digest, &signature).is_ok());
+                }
+
+                for (hash, label) in [(HashAlg::Sha256, &b""[..]), (HashAlg::Sha1, b"label")] {
+                    let ciphertext = with_hash!(hash, D => public.encrypt(
+                        &mut rng,
+                        Oaep::<D>::new_with_label(label.to_vec()),
+                        b"a data encryption key"
+                    ))
+                    .unwrap();
+                    assert_eq!(
+                        rsa_oaep_decrypt(kind, &secret, hash, label, &ciphertext, &mut rng)
+                            .unwrap(),
+                        b"a data encryption key"
+                    );
+                    let failed = Err(ErrorCode::DecryptFailed);
+                    let mut altered = ciphertext.clone();
+                    altered[40] ^= 1;
+                    assert_eq!(
+                        rsa_oaep_decrypt(kind, &secret, hash, label, &altered, &mut rng),
+                        failed
+                    );
+                    assert_eq!(
+                        rsa_oaep_decrypt(kind, &secret, hash, b"other", &ciphertext, &mut rng),
+                        failed
+                    );
+                }
+                match engine {
+                    Engine::Absent => assert_eq!(rng.2, 0),
+                    // Three exponentiations for each of the ten private
+                    // operations; a wrong answer is found by the third.
+                    Engine::Working | Engine::Wrong => assert_eq!(rng.2, 30),
+                    Engine::Failing => assert_eq!(rng.2, 10),
+                }
             }
         }
     }
