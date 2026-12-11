@@ -134,6 +134,8 @@ fn bring_up() {
     use std::time::Duration;
 
     std::panic::set_hook(Box::new(|info| {
+        // Logged now as well, since the trace goes out only at the end.
+        log::error!("panic: {info}");
         if let Ok(mut trace) = TRACE.try_lock() {
             trace.push(format!("panic: {info}"));
         }
