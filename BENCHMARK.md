@@ -14,55 +14,55 @@ an EC public key use the chip's public-key engine; everything else is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
-| random, 32 bytes | 5 | 415 µs | 418 µs | 422 µs | 74.8 KiB/s |
-| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.5 ms | 181.8 KiB/s |
-| logout and login | 5 | 4.1 ms | 4.1 ms | 4.2 ms |  |
-| find all objects | 5 | 808 µs | 834 µs | 860 µs |  |
-| AES-256 key generation | 2 | 5.0 ms | 5.0 ms | 5.1 ms |  |
-| AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.2 ms | 29.1 KiB/s |
-| AES-GCM encrypt, 1 KiB | 5 | 4.1 ms | 4.1 ms | 4.2 ms | 242.4 KiB/s |
-| AES-GCM encrypt, 12 KiB | 5 | 28.3 ms | 28.4 ms | 28.4 ms | 422.5 KiB/s |
-| P-384 key generation | 4 | 16.9 ms | 17.0 ms | 17.2 ms |  |
-| P-384 ECDSA sign, 1 KiB | 5 | 21.3 ms | 21.3 ms | 21.3 ms |  |
-| P-521 key generation | 4 | 30.6 ms | 30.8 ms | 31.0 ms |  |
-| P-521 ECDSA sign, 1 KiB | 5 | 37.3 ms | 37.3 ms | 37.4 ms |  |
-| RSA-3072 key generation | 6 | 5.08 s | 5.64 s | 6.20 s |  |
-| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 40 | 77.1 ms | 83.0 ms | 152.5 ms |  |
-| RSA-3072 PSS sign, SHA-256 | 40 | 77.6 ms | 83.4 ms | 148.6 ms |  |
-| RSA-3072 OAEP decrypt, SHA-256 | 40 | 77.5 ms | 83.5 ms | 153.2 ms |  |
-| RSA-4096 key generation | 6 | 10.82 s | 13.49 s | 16.62 s |  |
-| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 40 | 157.0 ms | 166.6 ms | 281.8 ms |  |
-| RSA-4096 PSS sign, SHA-256 | 40 | 157.4 ms | 167.1 ms | 286.7 ms |  |
-| RSA-4096 OAEP decrypt, SHA-256 | 40 | 157.6 ms | 167.3 ms | 286.4 ms |  |
-| Ed25519 key generation | 2 | 22.1 ms | 22.1 ms | 22.1 ms |  |
-| Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.2 ms | 36.3 ms |  |
-| Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.3 ms | 39.3 ms |  |
-| ML-DSA-44 key generation | 2 | 52.6 ms | 52.6 ms | 52.6 ms |  |
-| ML-DSA-44 sign, 1 KiB | 10 | 41.4 ms | 65.7 ms | 106.3 ms |  |
-| ML-DSA-65 key generation | 2 | 83.3 ms | 83.3 ms | 83.4 ms |  |
-| ML-DSA-65 sign, 1 KiB | 10 | 33.8 ms | 99.5 ms | 450.5 ms |  |
-| ML-DSA-87 key generation | 2 | 132.2 ms | 132.2 ms | 132.3 ms |  |
-| ML-DSA-87 sign, 1 KiB | 10 | 46.4 ms | 108.6 ms | 295.1 ms |  |
+| random, 32 bytes | 5 | 417 µs | 422 µs | 460 µs | 74.0 KiB/s |
+| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.5 ms | 180.9 KiB/s |
+| logout and login | 5 | 4.3 ms | 4.3 ms | 4.4 ms |  |
+| find all objects | 5 | 3.3 ms | 3.3 ms | 3.3 ms |  |
+| AES-256 key generation | 2 | 5.3 ms | 5.3 ms | 5.4 ms |  |
+| AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.1 ms | 29.2 KiB/s |
+| AES-GCM encrypt, 1 KiB | 5 | 4.2 ms | 4.2 ms | 4.2 ms | 240.4 KiB/s |
+| AES-GCM encrypt, 12 KiB | 5 | 28.4 ms | 28.4 ms | 28.5 ms | 422.7 KiB/s |
+| P-384 key generation | 2 | 16.8 ms | 16.9 ms | 17.0 ms |  |
+| P-384 ECDSA sign, 1 KiB | 5 | 21.2 ms | 21.3 ms | 21.3 ms |  |
+| P-521 key generation | 2 | 30.6 ms | 30.7 ms | 30.8 ms |  |
+| P-521 ECDSA sign, 1 KiB | 5 | 37.3 ms | 37.3 ms | 37.3 ms |  |
+| RSA-3072 key generation | 2 | 4.20 s | 5.89 s | 7.58 s |  |
+| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 83.1 ms | 83.2 ms | 83.2 ms |  |
+| RSA-3072 PSS sign, SHA-256 | 5 | 83.5 ms | 83.6 ms | 88.0 ms |  |
+| RSA-3072 OAEP decrypt, SHA-256 | 5 | 83.7 ms | 83.8 ms | 83.8 ms |  |
+| RSA-4096 key generation | 2 | 9.96 s | 11.23 s | 12.50 s |  |
+| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 166.5 ms | 166.6 ms | 166.6 ms |  |
+| RSA-4096 PSS sign, SHA-256 | 5 | 167.0 ms | 167.1 ms | 167.2 ms |  |
+| RSA-4096 OAEP decrypt, SHA-256 | 5 | 167.1 ms | 167.3 ms | 167.3 ms |  |
+| Ed25519 key generation | 2 | 22.3 ms | 22.3 ms | 22.4 ms |  |
+| Ed25519 sign, 64 bytes | 5 | 36.1 ms | 36.2 ms | 36.2 ms |  |
+| Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.2 ms | 39.2 ms |  |
+| ML-DSA-44 key generation | 2 | 52.5 ms | 54.8 ms | 57.1 ms |  |
+| ML-DSA-44 sign, 1 KiB | 5 | 41.3 ms | 90.3 ms | 219.9 ms |  |
+| ML-DSA-65 key generation | 2 | 83.1 ms | 83.1 ms | 83.1 ms |  |
+| ML-DSA-65 sign, 1 KiB | 5 | 33.9 ms | 121.4 ms | 428.7 ms |  |
+| ML-DSA-87 key generation | 2 | 131.7 ms | 131.7 ms | 131.7 ms |  |
+| ML-DSA-87 sign, 1 KiB | 5 | 46.5 ms | 113.1 ms | 326.2 ms |  |
 
-AES-GCM decryption takes the same time as encryption, and destroying a key takes
-2.2 to 6.2 ms. RSA key generation varies with how long the search for primes runs,
-and ML-DSA signing with how many attempts a signature takes.
+Every row is from one run, at commit `b2e24b0`. AES-GCM decryption takes the same
+time as encryption, and destroying a key takes 2.3 to 6.2 ms. RSA key generation
+varies with how long the search for primes runs, and ML-DSA signing with how many
+attempts a signature takes: with five signatures a median moves a lot, and a run of
+ten (`--only mldsa --rounds 10`) gave medians of 66 ms, 100 ms and 109 ms. The
+first ML-DSA signature with a key includes expanding it; the token keeps expanded
+keys between signatures. Finding all objects took 0.83 ms at commit `147cf8e`;
+how many objects the token held then was not recorded, and it held 10 for this run.
 
-The RSA sign and decrypt rows are from a second run of 40 rounds
-(`--only rsa --rounds 40`), after the token began keeping a blinding pair for each
-key. Their maximum is the one operation in 32 that makes a fresh pair. The RSA key
-generation rows are from a third run (`--only rsa --keygen-rounds 6`), after the
-engine began screening prime candidates. In software, at commit `1501486`, an
-RSA-3072 key took 28 s to 73 s and an RSA-4096 key 20 s to 4 minutes. The
-ECDSA rows are from a fourth run (`--only ecdsa,rsa --rounds 5`), after signing
-moved its point multiplication to the engine. In software, at commit `664aa29`,
-a signature took 306 ms on P-384 and 637 ms on P-521. The EC key generation
-rows are from a fifth run (`--only ecdsa --keygen-rounds 4`), after the public
-key moved to the engine; in software a key took 154 ms and 320 ms. The ML-DSA
-signing rows are from a sixth run (`--only mldsa --rounds 10`), after the token
-began keeping expanded ML-DSA keys between signatures; the first signature with
-each key includes the expansion. Expanding the key for every signature, at commit
-`9d47d79`, the medians of five were 80 ms, 187 ms and 216 ms.
+Each RSA key keeps a blinding pair, and one operation in 32 makes a fresh one: in a
+run of 40 at commit `1501486`, those took 150 ms at 3072 bits and 280 ms at 4096.
+Times before an operation moved to the chip's public-key engine, all in software:
+
+- RSA key generation, at commit `1501486`: 28 s to 73 s at 3072 bits, 20 s to 4
+  minutes at 4096.
+- ECDSA signing, at commit `664aa29`: 306 ms on P-384 and 637 ms on P-521.
+- EC key generation, at commit `7e74d97`: 154 ms and 320 ms.
+- ML-DSA signing, expanding the key for every signature, at commit `9d47d79`:
+  medians of 80 ms, 187 ms and 216 ms.
 
 With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
 3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 18 and 19 times
