@@ -1,4 +1,6 @@
 //! Reaching the device: over USB serial, or the emulator's Unix socket.
+//!
+//! Shared by the PKCS#11 module and the `baohsm` tool.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};

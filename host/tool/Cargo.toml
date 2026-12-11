@@ -1,0 +1,22 @@
+[package]
+name = "baohsm-tool"
+description = "The baohsm command: what the token offers outside PKCS#11, such as backups"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "baohsm"
+path = "src/main.rs"
+
+[dependencies]
+baohsm-link.workspace = true
+baohsm-proto = { workspace = true, features = ["std"] }
+libc.workspace = true
+
+[dev-dependencies]
+baohsm-emu.workspace = true
+
+[lints]
+workspace = true

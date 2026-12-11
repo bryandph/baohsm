@@ -25,6 +25,7 @@ zeroize.workspace = true
 ml-dsa.workspace = true
 shake.workspace = true
 aes-gcm.workspace = true
+argon2.workspace = true
 
 [lints]
 workspace = true

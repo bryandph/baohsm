@@ -11,6 +11,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod backup;
 mod crypto;
 mod objects;
 mod platform;
@@ -26,9 +27,9 @@ use alloc::vec::Vec;
 
 use baohsm_proto::frame;
 use baohsm_proto::message::{
-    self, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN,
-    MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ObjectInfo, Request, Response, Role, StatusInfo, Usage,
-    Version,
+    self, BACKUP_CHUNK_LEN, ErrorCode, HelloInfo, KeyFamily, KeyKind, MAX_BACKUP_LEN,
+    MAX_CRYPT_LEN, MAX_KEY_ID_LEN, MAX_LABEL_LEN, MAX_OBJECT_LABEL_LEN, MAX_RANDOM, ObjectInfo,
+    Request, Response, Role, StatusInfo, Usage, Version,
 };
 use zeroize::Zeroizing;
 
@@ -66,6 +67,14 @@ struct Signing {
     message: crypto::MlDsaMessage,
 }
 
+/// A backup on its way out or in.
+enum Transfer {
+    /// Sealed by `BackupRead` at offset 0, and read out in pieces.
+    Export(Vec<u8>),
+    /// Collected by `RestoreWrite`, for `RestoreFinish`.
+    Import(Vec<u8>),
+}
+
 /// The HSM state machine.
 pub struct Hsm<P, K> {
     platform: P,
@@ -85,6 +94,8 @@ pub struct Hsm<P, K> {
     token_key: Option<TokenKey>,
     /// A message being signed in parts. Ends with the login.
     signing: Option<Signing>,
+    /// A backup being read or written. Ends with the login.
+    transfer: Option<Transfer>,
 }
 
 impl<P: Platform, K: KeyStore> Hsm<P, K> {
@@ -106,6 +117,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             login: None,
             token_key: None,
             signing: None,
+            transfer: None,
         }
     }
 
@@ -119,6 +131,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.login = None;
         self.token_key = None;
         self.signing = None;
+        self.transfer = None;
     }
 
     /// Handles one request.
@@ -209,6 +222,10 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 .require_user()
                 .and_then(|()| self.signing.take().ok_or(ErrorCode::NoOperation))
                 .and_then(|signing| self.ml_dsa_finish(signing)),
+            Request::SetBackupPassphrase { old, new } => self.set_backup_passphrase(&old, &new),
+            Request::BackupRead { offset } => self.backup_read(offset),
+            Request::RestoreWrite { offset, data } => self.restore_write(offset, data),
+            Request::RestoreFinish { passphrase } => self.restore_finish(&passphrase),
         };
         result.unwrap_or_else(Response::Error)
     }
@@ -387,6 +404,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             user: None,
             last_handle: 0,
             device_secret: *device_secret,
+            backup: None,
         });
         self.persist()?;
         self.settle(Role::SecurityOfficer, tally)?;
@@ -467,13 +485,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         if label.len() > MAX_OBJECT_LABEL_LEN || key_id.len() > MAX_KEY_ID_LEN {
             return Err(ErrorCode::InvalidArgument);
         }
-        let usage_fits = match kind.family() {
-            KeyFamily::Aes => !(usage.sign || usage.verify),
-            KeyFamily::Ec | KeyFamily::MlDsa => {
-                !(usage.encrypt || usage.decrypt || usage.wrap || usage.unwrap)
-            }
-        };
-        if !usage_fits {
+        if !objects::usage_fits(kind, &usage) {
             return Err(ErrorCode::InvalidArgument);
         }
         if self.objects.is_full() {
@@ -603,6 +615,171 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     fn destroy_object(&mut self, handle: u32) -> Result<Response, ErrorCode> {
         self.require_user()?;
         self.objects.destroy(&mut self.keystore, handle)?;
+        Ok(Response::Ok)
+    }
+
+    /// Backups are the officer's. The officer's PIN opens the token key
+    /// already, so this gives the role nothing it could not reach.
+    fn require_officer(&self) -> Result<&TokenKey, ErrorCode> {
+        match (self.login, &self.token_key) {
+            (Some(Role::SecurityOfficer), Some(key)) => Ok(key),
+            _ => Err(ErrorCode::NotLoggedIn),
+        }
+    }
+
+    /// The officer's login does not read the keys, so a backup reads them
+    /// first.
+    fn index_keys(&mut self) -> Result<(), ErrorCode> {
+        let token_key = self.require_officer()?.clone();
+        self.objects.unlock(&mut self.keystore, &token_key)
+    }
+
+    fn set_backup_passphrase(&mut self, old: &[u8], new: &[u8]) -> Result<Response, ErrorCode> {
+        self.require_officer()?;
+        backup::check_passphrase_length(new)?;
+        if let Some(current) = &self.state()?.backup {
+            if !current.matches(old)? {
+                return Err(ErrorCode::PassphraseIncorrect);
+            }
+        }
+        let mut salt = [0u8; backup::SALT_LEN];
+        self.platform
+            .fill_random(&mut salt)
+            .map_err(|_| ErrorCode::Device)?;
+        let key = backup::BackupKey::derive(new, backup::MEMORY_KIB, backup::PASSES, salt)?;
+        self.state_mut()?.backup = Some(key);
+        self.persist()?;
+        Ok(Response::Ok)
+    }
+
+    /// Seals every key into a new backup.
+    fn seal_backup(&mut self) -> Result<Vec<u8>, ErrorCode> {
+        let key = self
+            .state()?
+            .backup
+            .clone()
+            .ok_or(ErrorCode::NoBackupPassphrase)?;
+        self.index_keys()?;
+        let token_key = self.require_officer()?.clone();
+        let mut keys = Vec::new();
+        for handle in self.objects.handles() {
+            let info = self.objects.get(handle)?.clone();
+            let secret = self
+                .objects
+                .secret(&mut self.keystore, &token_key, handle)?;
+            keys.push(backup::Entry {
+                handle,
+                kind: info.kind,
+                label: info.label,
+                key_id: info.key_id,
+                usage: info.usage,
+                secret: secret.to_vec(),
+            });
+        }
+        let contents = backup::Contents {
+            last_handle: self.state()?.last_handle,
+            keys,
+        };
+        let mut nonce = [0u8; backup::NONCE_LEN];
+        self.platform
+            .fill_random(&mut nonce)
+            .map_err(|_| ErrorCode::Device)?;
+        backup::seal(&key, nonce, &contents)
+    }
+
+    fn backup_read(&mut self, offset: u32) -> Result<Response, ErrorCode> {
+        self.require_officer()?;
+        if offset == 0 {
+            self.transfer = None;
+            let blob = self.seal_backup()?;
+            self.transfer = Some(Transfer::Export(blob));
+        }
+        let Some(Transfer::Export(blob)) = &self.transfer else {
+            return Err(ErrorCode::NoOperation);
+        };
+        let start = offset as usize;
+        let chunk = blob
+            .get(start..blob.len().min(start.saturating_add(BACKUP_CHUNK_LEN)))
+            .ok_or(ErrorCode::InvalidArgument)?;
+        Ok(Response::Data(chunk.to_vec()))
+    }
+
+    fn restore_write(&mut self, offset: u32, data: Vec<u8>) -> Result<Response, ErrorCode> {
+        self.require_officer()?;
+        if data.len() > BACKUP_CHUNK_LEN {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        if offset == 0 {
+            self.transfer = Some(Transfer::Import(Vec::new()));
+        }
+        let Some(Transfer::Import(blob)) = &mut self.transfer else {
+            return Err(ErrorCode::NoOperation);
+        };
+        if offset as usize != blob.len() || blob.len() + data.len() > MAX_BACKUP_LEN {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        blob.extend_from_slice(&data);
+        Ok(Response::Ok)
+    }
+
+    /// Stores the keys of the backup that was sent.
+    ///
+    /// Only a token on which no key has been made since it was initialised
+    /// takes a backup, so handles cannot collide. A restore that power cut
+    /// short can be run again: keys already there are left as they are.
+    fn restore_finish(&mut self, passphrase: &[u8]) -> Result<Response, ErrorCode> {
+        self.require_officer()?;
+        let blob = match self.transfer.take() {
+            Some(Transfer::Import(blob)) => blob,
+            _ => return Err(ErrorCode::NoOperation),
+        };
+        if self.state()?.last_handle != 0 {
+            return Err(ErrorCode::TokenNotEmpty);
+        }
+        let (key, contents) = backup::open(passphrase, &blob)?;
+        let publics = contents.check()?;
+        self.index_keys()?;
+
+        let mut missing = Vec::new();
+        for (entry, public) in contents.keys.iter().zip(publics) {
+            let info = ObjectInfo {
+                handle: entry.handle,
+                kind: entry.kind,
+                label: entry.label.clone(),
+                key_id: entry.key_id.clone(),
+                usage: entry.usage,
+                public,
+            };
+            match self.objects.get(entry.handle) {
+                Ok(there) if *there == info => {}
+                Ok(_) => return Err(ErrorCode::TokenNotEmpty),
+                Err(_) => missing.push((info, &entry.secret)),
+            }
+        }
+        if self.objects.free() < missing.len() {
+            return Err(ErrorCode::StorageFull);
+        }
+        let token_key = self.require_officer()?.clone();
+        for (info, secret) in missing {
+            let mut nonce = [0u8; objects::NONCE_LEN];
+            self.platform
+                .fill_random(&mut nonce)
+                .map_err(|_| ErrorCode::Device)?;
+            self.objects
+                .create(&mut self.keystore, &token_key, nonce, info, secret)?;
+        }
+
+        // Handles go on from the highest the backup's token gave out, or
+        // from a key a restore cut short left behind, if that is higher.
+        let highest = self.objects.handles().into_iter().max().unwrap_or(0);
+        let state = self.state_mut()?;
+        state.last_handle = contents.last_handle.max(highest);
+        // The passphrase that opened the backup protects the next one too,
+        // unless the officer has set another.
+        if state.backup.is_none() {
+            state.backup = Some(key);
+        }
+        self.persist()?;
         Ok(Response::Ok)
     }
 }
@@ -1900,5 +2077,323 @@ mod tests {
             login(&mut hsm, Role::SecurityOfficer, b"a-new-officer"),
             Response::Ok
         );
+    }
+
+    const PASSPHRASE: &[u8] = b"correct horse battery staple";
+
+    fn set_passphrase(hsm: &mut TestHsm, old: &[u8], new: &[u8]) -> Response {
+        hsm.handle(Request::SetBackupPassphrase {
+            old: old.to_vec(),
+            new: new.to_vec(),
+        })
+    }
+
+    /// Reads a whole backup, as the host does.
+    fn take_backup(hsm: &mut TestHsm) -> Result<Vec<u8>, ErrorCode> {
+        let mut blob = Vec::new();
+        loop {
+            let offset = blob.len() as u32;
+            match hsm.handle(Request::BackupRead { offset }) {
+                Response::Data(chunk) => {
+                    let last = chunk.len() < BACKUP_CHUNK_LEN;
+                    blob.extend_from_slice(&chunk);
+                    if last {
+                        return Ok(blob);
+                    }
+                }
+                Response::Error(code) => return Err(code),
+                other => panic!("expected data, got {other:?}"),
+            }
+        }
+    }
+
+    fn restore(hsm: &mut TestHsm, blob: &[u8], passphrase: &[u8]) -> Response {
+        for (i, chunk) in blob.chunks(BACKUP_CHUNK_LEN).enumerate() {
+            let write = Request::RestoreWrite {
+                offset: (i * BACKUP_CHUNK_LEN) as u32,
+                data: chunk.to_vec(),
+            };
+            assert_eq!(hsm.handle(write), Response::Ok);
+        }
+        hsm.handle(Request::RestoreFinish {
+            passphrase: passphrase.to_vec(),
+        })
+    }
+
+    /// A token with a few keys and a backup passphrase, the officer logged
+    /// in.
+    fn with_keys() -> (TestHsm, Vec<ObjectInfo>) {
+        let mut hsm = unlocked();
+        let keys = [
+            KeyKind::Aes256,
+            KeyKind::EcP384,
+            KeyKind::MlDsa44,
+            KeyKind::EcP521,
+        ]
+        .into_iter()
+        .map(|kind| object(generate(&mut hsm, kind, "kept")))
+        .collect::<Vec<_>>();
+        // A destroyed key stays out of the backup, and its handle unused.
+        let gone = object(generate(&mut hsm, KeyKind::EcP256, "gone"));
+        assert_eq!(
+            hsm.handle(Request::DestroyObject {
+                handle: gone.handle
+            }),
+            Response::Ok
+        );
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(set_passphrase(&mut hsm, b"", PASSPHRASE), Response::Ok);
+        (hsm, keys)
+    }
+
+    /// A newly initialised token on another device, the officer logged in.
+    fn other_token() -> TestHsm {
+        let other = TestPlatform {
+            rng_ok: true,
+            next: 100,
+        };
+        let mut hsm = Hsm::new(other, MemoryKeyStore::new());
+        let init = Request::InitToken {
+            so_pin: b"other-officer".to_vec(),
+            label: "spare".into(),
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, b"other-officer"),
+            Response::Ok
+        );
+        assert_eq!(
+            hsm.handle(Request::InitPin {
+                pin: b"other-user".to_vec()
+            }),
+            Response::Ok
+        );
+        hsm
+    }
+
+    fn listed(hsm: &mut TestHsm) -> Vec<ObjectInfo> {
+        let Response::ObjectHandles(handles) = hsm.handle(Request::ListObjects) else {
+            panic!("expected handles");
+        };
+        handles
+            .into_iter()
+            .map(|handle| object(hsm.handle(Request::GetObject { handle })))
+            .collect()
+    }
+
+    #[test]
+    fn backups_are_the_officers() {
+        let mut hsm = unlocked();
+        let refused = error(ErrorCode::NotLoggedIn);
+        assert_eq!(set_passphrase(&mut hsm, b"", PASSPHRASE), refused);
+        assert_eq!(take_backup(&mut hsm), Err(ErrorCode::NotLoggedIn));
+        let write = Request::RestoreWrite {
+            offset: 0,
+            data: vec![1],
+        };
+        assert_eq!(hsm.handle(write), refused);
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(set_passphrase(&mut hsm, b"", PASSPHRASE), refused);
+
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(take_backup(&mut hsm), Err(ErrorCode::NoBackupPassphrase));
+        assert_eq!(
+            set_passphrase(&mut hsm, b"", b"too short"),
+            error(ErrorCode::PinLength)
+        );
+    }
+
+    #[test]
+    fn a_backup_restores_onto_another_token() {
+        let (mut hsm, keys) = with_keys();
+        let blob = take_backup(&mut hsm).unwrap();
+
+        let mut spare = other_token();
+        assert_eq!(restore(&mut spare, &blob, PASSPHRASE), Response::Ok);
+        assert_eq!(spare.handle(Request::Logout), Response::Ok);
+        let mut spare = power_cycle(spare);
+        assert_eq!(login(&mut spare, Role::User, b"other-user"), Response::Ok);
+        assert_eq!(listed(&mut spare), keys);
+
+        // The same keys: what one token encrypts the other decrypts.
+        let encrypt = Request::AesGcmEncrypt {
+            handle: keys[0].handle,
+            nonce: vec![3; 12],
+            aad: vec![],
+            plaintext: b"unseal".to_vec(),
+        };
+        let Response::Data(ciphertext) = spare.handle(encrypt) else {
+            panic!("expected ciphertext");
+        };
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        let decrypt = Request::AesGcmDecrypt {
+            handle: keys[0].handle,
+            nonce: vec![3; 12],
+            aad: vec![],
+            ciphertext,
+        };
+        assert_eq!(hsm.handle(decrypt), Response::Data(b"unseal".to_vec()));
+
+        // Handles carry on past every handle the first token gave out.
+        let next = object(generate(&mut spare, KeyKind::Aes256, "new"));
+        assert_eq!(next.handle, 6);
+    }
+
+    #[test]
+    fn a_restored_token_keeps_the_passphrase() {
+        let (mut hsm, _) = with_keys();
+        let blob = take_backup(&mut hsm).unwrap();
+        let mut spare = other_token();
+        assert_eq!(restore(&mut spare, &blob, PASSPHRASE), Response::Ok);
+        let again = take_backup(&mut spare).unwrap();
+        let mut third = other_token();
+        assert_eq!(restore(&mut third, &again, PASSPHRASE), Response::Ok);
+    }
+
+    #[test]
+    fn a_long_backup_comes_in_pieces() {
+        let mut hsm = unlocked();
+        let label = "l".repeat(MAX_OBJECT_LABEL_LEN);
+        for _ in 0..150 {
+            object(generate(&mut hsm, KeyKind::Aes256, &label));
+        }
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(set_passphrase(&mut hsm, b"", PASSPHRASE), Response::Ok);
+        let blob = take_backup(&mut hsm).unwrap();
+        assert!(blob.len() > BACKUP_CHUNK_LEN);
+
+        let mut spare = other_token();
+        assert_eq!(restore(&mut spare, &blob, PASSPHRASE), Response::Ok);
+        assert_eq!(spare.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut spare, Role::User, b"other-user"), Response::Ok);
+        assert_eq!(status(&mut spare).objects, 150);
+    }
+
+    #[test]
+    fn the_passphrase_is_needed_to_restore_or_replace_it() {
+        let (mut hsm, _) = with_keys();
+        let blob = take_backup(&mut hsm).unwrap();
+        let mut spare = other_token();
+        assert_eq!(
+            restore(&mut spare, &blob, b"not the passphrase"),
+            error(ErrorCode::PassphraseIncorrect)
+        );
+        // A failed restore needs the backup sent again.
+        assert_eq!(
+            spare.handle(Request::RestoreFinish {
+                passphrase: PASSPHRASE.to_vec()
+            }),
+            error(ErrorCode::NoOperation)
+        );
+
+        assert_eq!(
+            set_passphrase(&mut hsm, b"not the passphrase", b"a whole new passphrase"),
+            error(ErrorCode::PassphraseIncorrect)
+        );
+        assert_eq!(
+            set_passphrase(&mut hsm, PASSPHRASE, b"a whole new passphrase"),
+            Response::Ok
+        );
+        let blob = take_backup(&mut hsm).unwrap();
+        assert_eq!(
+            restore(&mut spare, &blob, PASSPHRASE),
+            error(ErrorCode::PassphraseIncorrect)
+        );
+        assert_eq!(
+            restore(&mut spare, &blob, b"a whole new passphrase"),
+            Response::Ok
+        );
+    }
+
+    #[test]
+    fn only_a_token_without_keys_takes_a_backup() {
+        let (mut hsm, _) = with_keys();
+        let blob = take_backup(&mut hsm).unwrap();
+        assert_eq!(
+            restore(&mut hsm, &blob, PASSPHRASE),
+            error(ErrorCode::TokenNotEmpty)
+        );
+
+        // Keys made and destroyed still count: their handles were given out.
+        let mut spare = other_token();
+        assert_eq!(spare.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut spare, Role::User, b"other-user"), Response::Ok);
+        let made = object(generate(&mut spare, KeyKind::Aes256, "x"));
+        assert_eq!(
+            spare.handle(Request::DestroyObject {
+                handle: made.handle
+            }),
+            Response::Ok
+        );
+        assert_eq!(spare.handle(Request::Logout), Response::Ok);
+        assert_eq!(
+            login(&mut spare, Role::SecurityOfficer, b"other-officer"),
+            Response::Ok
+        );
+        assert_eq!(
+            restore(&mut spare, &blob, PASSPHRASE),
+            error(ErrorCode::TokenNotEmpty)
+        );
+    }
+
+    #[test]
+    fn a_restore_cut_short_can_be_run_again() {
+        let (mut hsm, keys) = with_keys();
+        let blob = take_backup(&mut hsm).unwrap();
+        let mut spare = other_token();
+        let fresh = snapshot(&mut spare);
+        assert_eq!(restore(&mut spare, &blob, PASSPHRASE), Response::Ok);
+        // Put the token state back as it was before the restore, as if power
+        // had failed after the keys were written and before the state was.
+        let mut spare = roll_back(spare, &fresh);
+        assert_eq!(
+            login(&mut spare, Role::SecurityOfficer, b"other-officer"),
+            Response::Ok
+        );
+        assert_eq!(restore(&mut spare, &blob, PASSPHRASE), Response::Ok);
+        assert_eq!(spare.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut spare, Role::User, b"other-user"), Response::Ok);
+        assert_eq!(listed(&mut spare), keys);
+    }
+
+    #[test]
+    fn a_backup_ends_with_the_login() {
+        let (mut hsm, _) = with_keys();
+        let Response::Data(_) = hsm.handle(Request::BackupRead { offset: 0 }) else {
+            panic!("expected data");
+        };
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::BackupRead { offset: 1 }),
+            error(ErrorCode::NoOperation)
+        );
+        // Pieces of a restore have to follow on from each other.
+        let write = |offset, data: &[u8]| Request::RestoreWrite {
+            offset,
+            data: data.to_vec(),
+        };
+        assert_eq!(hsm.handle(write(0, b"abc")), Response::Ok);
+        assert_eq!(
+            hsm.handle(write(2, b"d")),
+            error(ErrorCode::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn reinitialising_forgets_the_passphrase() {
+        let (mut hsm, _) = with_keys();
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        let init = Request::InitToken {
+            so_pin: SO_PIN.to_vec(),
+            label: "again".into(),
+        };
+        assert_eq!(hsm.handle(init), Response::Ok);
+        assert_eq!(login(&mut hsm, Role::SecurityOfficer, SO_PIN), Response::Ok);
+        assert_eq!(take_backup(&mut hsm), Err(ErrorCode::NoBackupPassphrase));
     }
 }

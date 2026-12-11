@@ -74,6 +74,10 @@ the end.
 | 17 | `MlDsaSignUpdate` | `data: bytes` | user |
 | 18 | `MlDsaSignFinal` | | user |
 | 19 | `Reset` | | nothing |
+| 20 | `SetBackupPassphrase` | `old: bytes`, `new: bytes` | officer |
+| 21 | `BackupRead` | `offset: u32` | officer |
+| 22 | `RestoreWrite` | `offset: u32`, `data: bytes` | officer |
+| 23 | `RestoreFinish` | `passphrase: bytes` | officer |
 
 `Reset` ends any login and any operation in progress, as closing the link would.
 
@@ -107,8 +111,8 @@ the end.
   `usage: Usage`, `public: bytes`. `public` is the uncompressed SEC1 point of an EC
   key, the encoded public key of an ML-DSA key, and empty for an AES key.
 
-Limits: a PIN is 6 to 64 bytes; a token label at most 32 bytes; an object label at
-most 64; a key id at most 32.
+Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at most
+32 bytes; an object label at most 64; a key id at most 32.
 
 ## ERRORS
 
@@ -132,12 +136,15 @@ most 64; a key id at most 32.
 | 15 | `KeyNotPermitted` | The key's usage flags forbid it. | `CKR_KEY_FUNCTION_NOT_PERMITTED` |
 | 16 | `DecryptFailed` | The tag did not verify. | `CKR_ENCRYPTED_DATA_INVALID` |
 | 17 | `NoOperation` | No multi-part operation to continue. | `CKR_DEVICE_ERROR` |
+| 18 | `NoBackupPassphrase` | No backup passphrase is set. | `CKR_FUNCTION_FAILED` |
+| 19 | `PassphraseIncorrect` | Wrong passphrase, or a damaged backup. | `CKR_PIN_INCORRECT` |
+| 20 | `TokenNotEmpty` | Keys have been made since initialisation. | `CKR_FUNCTION_FAILED` |
 
 ## TOKEN
 
 The device holds one token with two roles: the security officer, who sets the token
-up and manages the user PIN, and the user, who creates and uses keys. The officer is
-refused every key operation. One login exists per link; it lasts until `Logout`,
+up, manages the user PIN and takes backups, and the user, who creates and uses keys.
+The officer is refused every key operation. One login exists per link; it lasts until `Logout`,
 `Reset`, or the link closing.
 
 - `InitToken` on a fresh token sets the officer PIN and the label. On an initialised
@@ -186,8 +193,8 @@ refused every key operation. One login exists per link; it lasts until `Logout`,
   replace a lost user PIN without losing keys. The two roles are separated by
   firmware policy, not by cryptography.
 - Changing a PIN re-encrypts one record. Initialising the token draws a new token key
-  and device secret and raises both roles' counters, so old storage is useless
-  afterwards.
+  and device secret, forgets the backup passphrase and raises both roles' counters,
+  so old storage is useless afterwards.
 - On a Dabao the root key is the Xous keystore's master key. On a chip in OEM mode the
   patched keystore mixes the chip's collateral keys into it, and boot0 erases those
   keys when a boot1 not signed by the third party is loaded. On a chip in developer
@@ -233,7 +240,61 @@ the first, and the operation ends with the login. The context string is up to 25
 bytes. Every signature mixes in 32 fresh random bytes; deterministic signing is not
 offered.
 
-Keys never leave the device. No request returns a secret.
+No request returns a secret, except inside a backup sealed under the officer's
+passphrase (see BACKUP).
+
+## BACKUP
+
+A backup holds every key on the token with its label, id and usage, and the last
+handle given out. It holds no PIN, token label or device secret, so it can be
+restored onto any baohsm token, which keeps its own PINs.
+
+- The officer sets the passphrase with `SetBackupPassphrase`. Replacing one needs
+  the current one in `old`; while none is set `old` is ignored. The token keeps the
+  key derived from the passphrase, not the passphrase, so taking a backup needs only
+  the officer's login, but the officer cannot choose what it is sealed under without
+  knowing the passphrase already.
+- The key is Argon2id (version 0x13, one lane) over the passphrase with a 16-byte
+  random salt, 256 KiB of memory and 64 passes, about 2 s on a Dabao. Cost and salt
+  are kept with the key and written into every backup.
+- `BackupRead` at offset 0 seals a new backup and returns its first 12 KiB; later
+  offsets read on in the same backup. An answer shorter than 12 KiB is the last.
+- `RestoreWrite` sends a backup in pieces of up to 12 KiB, each at the offset where
+  the last ended; offset 0 starts afresh. A backup is at most 64 KiB.
+  `RestoreFinish` opens it and stores its keys under their original handles. Only a
+  token on which no key has been made since initialisation takes a restore; if
+  power cuts one short, running it again finishes it. A token with no backup
+  passphrase takes on the one that opened the backup.
+- A backup in progress ends with the login.
+
+The file, integers little-endian:
+
+| Field | Size |
+|---|---|
+| magic `BAOHSMBK` | 8 |
+| format, `1` | 1 |
+| Argon2id memory, KiB | 4 |
+| Argon2id passes | 4 |
+| salt | 16 |
+| nonce | 12 |
+| AES-256-GCM ciphertext and tag | rest |
+
+The header is the additional data. The plaintext is the `postcard` encoding of
+`last_handle: u32` and a list of keys, each `handle: u32`, `kind: KeyKind`,
+`label: string`, `key_id: bytes`, `usage: Usage` and `secret: bytes`, the secret as
+stored (see STORAGE). A device refuses a backup that asks for more than 512 KiB or
+256 passes, and any key it could not have made itself.
+
+The `baohsm` command (`host/tool`) drives these requests:
+
+```sh
+baohsm backup-passphrase     # officer PIN, current passphrase, new one twice
+baohsm backup FILE           # officer PIN; never overwrites FILE
+baohsm restore FILE          # officer PIN, passphrase
+```
+
+It reads PINs and passphrases from the terminal without echo, or a line each from
+standard input, and finds the device as the PKCS#11 module does.
 
 ## TRANSPORT
 
@@ -310,6 +371,11 @@ a refusal was about.
   back destroyed keys for anyone who knows the PIN. If power fails between storing a
   new PIN and raising its counter, the record it replaced keeps its remaining
   attempts until the new PIN is next tried.
+- A backup is only as strong as its passphrase. Argon2id at 256 KiB is a modest cost
+  for a determined attacker with a copy of the file; use a long random passphrase.
+- The backup passphrase crosses the link in the clear, as PINs do. Someone with the
+  officer PIN can take a backup, and test guesses at the passphrase on the device at
+  the speed of one Argon2id run each, no faster than offline.
 - Damaged key records are reused silently, and buffers that held a PIN are not zeroed.
 - The cryptography is RustCrypto (`aes-gcm`, `p256`, `p384`, `p521`, `ml-dsa`). None of
   it has been audited for this use, and its timing and power behaviour on the chip

@@ -18,7 +18,8 @@ PKCS#11 for software flexibility.
 
 The device generates AES-256, EC P-256/P-384/P-521 and ML-DSA-44/65/87 keys. AES keys
 encrypt and decrypt with AES-GCM, EC keys sign with ECDSA and ML-DSA keys sign with
-ML-DSA. No key leaves the device.
+ML-DSA. No key leaves the device except in a backup sealed under a passphrase the
+security officer sets.
 
 Every key is encrypted under a token key that only a correct PIN opens. On a chip in
 OEM mode, the record that holds the token is wrapped under a master key derived from the
@@ -37,10 +38,10 @@ in a stock boot1 made the token unreadable. The board's A0 silicon lets boot0 it
 be rewritten, so the device protects nothing yet. Nothing is audited.
 
 PIN attempts are counted on the chip's one-way counters, so restoring an older copy
-of storage does not give back guesses.
+of storage does not give back guesses. The `baohsm` command takes a backup of every key,
+sealed under an Argon2id passphrase, and restores it onto another token.
 
-Still to come: wrapped key backup, and the lockdown and countersigning boot path on A1
-silicon.
+Still to come: the lockdown and countersigning boot path on A1 silicon.
 
 ## ENVIRONMENT
 
@@ -56,7 +57,9 @@ silicon.
 - `device/core/`: the HSM logic, independent of the platform it runs on.
 - `device/emu/`: that logic on a Unix socket or a pseudo-terminal.
 - `device/xous/`: the Xous application for the Dabao.
+- `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
+- `host/tool/`: the `baohsm` command, for backups.
 
 ## TRANSPARENCY
 

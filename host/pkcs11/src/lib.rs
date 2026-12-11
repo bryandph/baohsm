@@ -15,8 +15,8 @@
 
 pub mod generated;
 mod objects;
-mod transport;
 
+use baohsm_link as transport;
 use std::collections::BTreeMap;
 use std::ptr;
 use std::slice;
@@ -220,6 +220,9 @@ fn device_error(code: ErrorCode) -> CK_RV {
         // The module only continues operations it started in the same call,
         // so the device losing one means something went wrong there.
         ErrorCode::NoOperation => CKR_DEVICE_ERROR,
+        // Backups go through the `baohsm` tool, not this module.
+        ErrorCode::PassphraseIncorrect => CKR_PIN_INCORRECT,
+        ErrorCode::NoBackupPassphrase | ErrorCode::TokenNotEmpty => CKR_FUNCTION_FAILED,
     }
 }
 

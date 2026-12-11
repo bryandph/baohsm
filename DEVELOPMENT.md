@@ -29,6 +29,7 @@ pkcs11-tool --module $M --login --pin 123456 --keygen --key-type AES:32 --label 
 pkcs11-tool --module $M --login --pin 123456 --keypairgen --key-type EC:secp384r1 \
   --usage-sign --label ca
 pkcs11-tool --module $M --login --pin 123456 --list-objects
+cargo run -p baohsm-tool -- backup-passphrase    # then: backup FILE, restore FILE
 ```
 
 The module uses `BAOHSM_DEVICE` if set, else the emulator socket at `BAOHSM_SOCKET`

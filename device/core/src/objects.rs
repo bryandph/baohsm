@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
-use baohsm_proto::message::{ErrorCode, KeyKind, ObjectInfo, Usage};
+use baohsm_proto::message::{ErrorCode, KeyFamily, KeyKind, ObjectInfo, Usage};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -86,6 +86,16 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
         }
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
             crate::crypto::ml_dsa_public(kind, secret)
+        }
+    }
+}
+
+/// Whether `usage` makes sense for a key of this kind.
+pub fn usage_fits(kind: KeyKind, usage: &Usage) -> bool {
+    match kind.family() {
+        KeyFamily::Aes => !(usage.sign || usage.verify),
+        KeyFamily::Ec | KeyFamily::MlDsa => {
+            !(usage.encrypt || usage.decrypt || usage.wrap || usage.unwrap)
         }
     }
 }
@@ -198,6 +208,11 @@ impl ObjectStore {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Room for this many more keys.
+    pub fn free(&self) -> usize {
+        self.extents.saturating_sub(self.entries.len())
     }
 
     pub fn is_full(&self) -> bool {

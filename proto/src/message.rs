@@ -27,6 +27,15 @@ pub const GCM_NONCE_LEN: usize = 12;
 pub const GCM_TAG_LEN: usize = 16;
 /// Longest ML-DSA context string, in bytes. FIPS 204 fixes this.
 pub const MAX_ML_DSA_CONTEXT_LEN: usize = 255;
+/// Shortest backup passphrase the device accepts, in bytes.
+pub const MIN_PASSPHRASE_LEN: usize = 16;
+/// Longest backup passphrase the device accepts, in bytes.
+pub const MAX_PASSPHRASE_LEN: usize = 256;
+/// Most bytes of a backup one [`Request::BackupRead`] returns or one
+/// [`Request::RestoreWrite`] carries.
+pub const BACKUP_CHUNK_LEN: usize = 12 * 1024;
+/// Longest backup the device will take back, in bytes.
+pub const MAX_BACKUP_LEN: usize = 64 * 1024;
 
 /// Who is authenticating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +148,30 @@ pub enum Request {
     /// the host closes it, so the host says so, when it opens the port and
     /// when it is done. Needs no login.
     Reset,
+    /// Set the passphrase backups are sealed under. Needs the security
+    /// officer logged in. `old` must be the current passphrase, and is
+    /// ignored while none is set.
+    SetBackupPassphrase {
+        old: Vec<u8>,
+        new: Vec<u8>,
+    },
+    /// Read the backup of every key, from `offset` on. Offset 0 seals a new
+    /// backup; later offsets read the same one. An answer shorter than
+    /// [`BACKUP_CHUNK_LEN`] is the last. Needs the security officer.
+    BackupRead {
+        offset: u32,
+    },
+    /// Send part of a backup to restore. `offset` must be where the last
+    /// part ended; offset 0 starts afresh. Needs the security officer.
+    RestoreWrite {
+        offset: u32,
+        data: Vec<u8>,
+    },
+    /// Open the backup sent with `RestoreWrite` and store its keys. The token
+    /// must have had no key made since it was initialised.
+    RestoreFinish {
+        passphrase: Vec<u8>,
+    },
 }
 
 /// What kind of key an object is.
@@ -295,6 +328,13 @@ pub enum ErrorCode {
     DecryptFailed,
     /// There is no operation in progress to continue or finish.
     NoOperation,
+    /// No backup passphrase has been set.
+    NoBackupPassphrase,
+    /// The passphrase is wrong, or the backup is damaged or not a backup.
+    PassphraseIncorrect,
+    /// The token holds keys made since it was initialised, so a backup
+    /// cannot be restored onto it.
+    TokenNotEmpty,
 }
 
 /// A message could not be serialised or parsed.
@@ -387,6 +427,18 @@ mod tests {
                 nonce: vec![0; GCM_NONCE_LEN],
                 aad: vec![],
                 ciphertext: vec![3; 56],
+            },
+            Request::SetBackupPassphrase {
+                old: vec![],
+                new: vec![b'p'; MIN_PASSPHRASE_LEN],
+            },
+            Request::BackupRead { offset: 12_288 },
+            Request::RestoreWrite {
+                offset: 0,
+                data: vec![1; 30],
+            },
+            Request::RestoreFinish {
+                passphrase: vec![b'p'; MIN_PASSPHRASE_LEN],
             },
         ];
         for request in requests {

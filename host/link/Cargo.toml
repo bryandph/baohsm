@@ -1,0 +1,14 @@
+[package]
+name = "baohsm-link"
+description = "The host end of the link to a baohsm device: USB serial or the emulator's socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+baohsm-proto = { workspace = true, features = ["std"] }
+libc.workspace = true
+
+[lints]
+workspace = true

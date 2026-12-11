@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::backup::BackupKey;
 use crate::tries::Tally;
 
 /// Wrong user PIN attempts allowed before the PIN locks.
@@ -130,6 +131,19 @@ pub struct TokenState {
     /// Mixed into every PIN key. Drawn afresh each time the token is
     /// initialised.
     pub device_secret: [u8; KEY_LEN],
+    /// What backups are sealed under, once the officer has set a passphrase.
+    pub backup: Option<BackupKey>,
+}
+
+/// The state as written before backups existed. Read so that a token keeps
+/// its keys across the upgrade.
+#[derive(Deserialize)]
+struct TokenStateBeforeBackup {
+    label: String,
+    so: Option<PinRecord>,
+    user: Option<PinRecord>,
+    last_handle: u32,
+    device_secret: [u8; KEY_LEN],
 }
 
 impl TokenState {
@@ -152,7 +166,19 @@ impl TokenState {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ErrorCode> {
-        postcard::from_bytes(bytes).map_err(|_| ErrorCode::StorageCorrupt)
+        if let Ok(state) = postcard::from_bytes(bytes) {
+            return Ok(state);
+        }
+        let old: TokenStateBeforeBackup =
+            postcard::from_bytes(bytes).map_err(|_| ErrorCode::StorageCorrupt)?;
+        Ok(Self {
+            label: old.label,
+            so: old.so,
+            user: old.user,
+            last_handle: old.last_handle,
+            device_secret: old.device_secret,
+            backup: None,
+        })
     }
 }
 
@@ -210,6 +236,35 @@ mod tests {
         let mut altered = record;
         altered.sealed[0] ^= 1;
         assert!(altered.open(&SECRET, Role::User, b"123456").is_none());
+    }
+
+    #[test]
+    fn state_from_before_backups_is_read() {
+        #[derive(Serialize)]
+        struct Old<'a> {
+            label: &'a str,
+            so: Option<PinRecord>,
+            user: Option<PinRecord>,
+            last_handle: u32,
+            device_secret: [u8; KEY_LEN],
+        }
+        let (so, _) = record(Role::SecurityOfficer, b"so-secret");
+        let bytes = postcard::to_allocvec(&Old {
+            label: "old",
+            so: Some(so),
+            user: None,
+            last_handle: 9,
+            device_secret: SECRET,
+        })
+        .unwrap();
+        let state = TokenState::decode(&bytes).unwrap();
+        assert_eq!(
+            (state.label.as_str(), state.last_handle, state.device_secret),
+            ("old", 9, SECRET)
+        );
+        assert!(state.so.is_some() && state.user.is_none() && state.backup.is_none());
+        let again = TokenState::decode(&state.encode().unwrap()).unwrap();
+        assert_eq!(again.last_handle, 9);
     }
 
     #[test]
