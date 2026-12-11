@@ -36,6 +36,16 @@ const POB_WORDS: usize = 1024 / 4;
 const PKE_END: usize = 0x1c00 / 4;
 
 /// Operations, from `enum PIR_CFUN` in `auth.h`.
+#[cfg(feature = "pke-bench")]
+const EC_INIT: u32 = 0x01;
+#[cfg(feature = "pke-bench")]
+const EC_TO_MONTGOMERY_FOR_DOUBLE: u32 = 0x04;
+#[cfg(feature = "pke-bench")]
+const EC_DOUBLE: u32 = 0x06;
+#[cfg(feature = "pke-bench")]
+const EC_FROM_MONTGOMERY: u32 = 0x07;
+#[cfg(feature = "pke-bench")]
+const EC_MULTIPLY: u32 = 0x0b;
 const RSA_INIT: u32 = 0x11;
 const RSA_MOD_MUL: u32 = 0x12;
 const RSA_MOD_EXP: u32 = 0x13;
@@ -65,6 +75,56 @@ pub enum Error {
         glb_err: u32,
     },
 }
+
+/// A curve y^2 = x^3 + ax + b over a prime field, as the engine takes it.
+#[cfg(feature = "pke-bench")]
+pub struct Curve {
+    pub name: &'static str,
+    /// The prime's length.
+    pub bits: u32,
+    /// Words a coordinate takes in the engine's buffers: a whole number of
+    /// 64-bit words.
+    pub words: usize,
+    /// Words that hold a coordinate.
+    pub coord: usize,
+    /// The prime and a, each `words` long.
+    pub p: &'static [u32],
+    pub a: &'static [u32],
+}
+
+#[cfg(feature = "pke-bench")]
+pub const P384: Curve = Curve {
+    name: "P-384",
+    bits: 384,
+    words: 12,
+    coord: 12,
+    p: &[
+        0xffffffff, 0, 0, 0xffffffff, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff,
+    ],
+    a: &[
+        0xfffffffc, 0, 0, 0xffffffff, 0xfffffffe, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff,
+    ],
+};
+
+#[cfg(feature = "pke-bench")]
+pub const P521: Curve = Curve {
+    name: "P-521",
+    bits: 521,
+    words: 18,
+    coord: 17,
+    p: &[
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0x1ff, 0,
+    ],
+    a: &[
+        0xfffffffc, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
+        0xffffffff, 0xffffffff, 0x1ff, 0,
+    ],
+};
 
 pub struct Pke {
     pke: CSR<u32>,
@@ -434,6 +494,74 @@ impl Pke {
         Ok(())
     }
 
+    /// `pke_init` in the SDK's `pke_curve.c`: loads a curve's prime and its
+    /// coefficient a, with H = 2^bits after them.
+    #[cfg(feature = "pke-bench")]
+    pub fn ec_init(&mut self, curve: &Curve, mimmcr: u32) -> Result<(), Error> {
+        let w = curve.words;
+        self.loaded.clear();
+        self.pke.wo(reg::SFR_MIMMCR, mimmcr);
+        self.pke.wo(reg::SFR_OPTNW, curve.bits);
+        self.pke.wo(reg::SFR_OPTEW, 0);
+        self.pke.wo(reg::SFR_OPTLTX, 0);
+        self.zero(PCON, 3 * w + 2);
+        self.write(PCON, curve.p);
+        self.write(PCON + w, curve.a);
+        self.write(
+            PCON + 2 * w + curve.bits as usize / 32,
+            &[1 << (curve.bits % 32)],
+        );
+        self.pke.wo(reg::SFR_SEGPTR_PTRID_PCON, 0);
+        self.run(EC_INIT)
+    }
+
+    /// Copies a point in the engine's own form from the output buffer to
+    /// the input buffer, as the SDK's `Ich_TranData` has the SCE do.
+    #[cfg(feature = "pke-bench")]
+    fn ec_feed(&mut self, to: usize, len: usize) {
+        let mut point = vec![0u32; len];
+        self.read(POB, &mut point);
+        self.write(PIB + to, &point);
+    }
+
+    /// `ecc_PointMul`: k times the point (x, y), for the curve `ec_init`
+    /// loaded. `stop_after` ends early, for bring-up, and the output buffer
+    /// is returned as it is.
+    #[cfg(feature = "pke-bench")]
+    pub fn ec_mul(
+        &mut self,
+        curve: &Curve,
+        k: &[u32],
+        x: &[u32],
+        y: &[u32],
+    ) -> Result<(Vec<u32>, Vec<u32>), Error> {
+        let w = curve.words;
+        self.pke.wo(reg::SFR_OPTEW, bit_len(k));
+        self.zero(PKB, 2 * w);
+        self.write(PKB, k);
+        self.zero(PIB, 6 * w);
+        self.zero(POB, 3 * w);
+        self.write(PIB, x);
+        self.write(PIB + w, y);
+        self.pke.wo(reg::SFR_OPTLTX, 0);
+        self.pke.wo(reg::SFR_SEGPTR_PTRID_PKB, 0);
+        self.pke.wo(reg::SFR_SEGPTR_PTRID_PIB0, 0);
+        self.pke.wo(reg::SFR_SEGPTR_PTRID_POB, 0);
+        self.run(EC_TO_MONTGOMERY_FOR_DOUBLE)?;
+        self.ec_feed(0, 3 * w);
+        self.run(EC_DOUBLE)?;
+        self.ec_feed(3 * w, 3 * w);
+        self.pke.wo(reg::SFR_SEGPTR_PTRID_PIB1, 3 * w as u32);
+        self.run(EC_MULTIPLY)?;
+        self.ec_feed(0, 3 * w);
+        self.run(EC_FROM_MONTGOMERY)?;
+        let mut out = (vec![0; curve.coord], vec![0; curve.coord]);
+        self.read(POB, &mut out.0);
+        self.read(POB + w, &mut out.1);
+        self.zero(PKB, 2 * w);
+        Ok(out)
+    }
+
     /// Zeroes the PKE's segments, from the constants to the end of the
     /// output buffer.
     pub fn clear(&mut self) {
@@ -478,7 +606,7 @@ pub mod bench {
     use crypto_bigint::modular::{BoxedMontyForm, BoxedMontyParams};
     use crypto_bigint::{BoxedUint, Odd, Resize};
 
-    use super::{Pke, bit_len, clock_report};
+    use super::{Curve, P384, P521, Pke, bit_len, clock_report};
 
     /// A random number of exactly `bits` bits.
     fn random(bits: usize) -> Vec<u32> {
@@ -694,6 +822,173 @@ pub mod bench {
         });
     }
 
+    /// Big-endian bytes as little-endian words.
+    fn to_words(bytes: &[u8], words: usize) -> Vec<u32> {
+        let mut out = super::words(bytes);
+        out.resize(words, 0);
+        out
+    }
+
+    fn to_bytes(words: &[u32], len: usize) -> Vec<u8> {
+        let all: Vec<u8> = words.iter().rev().flat_map(|w| w.to_be_bytes()).collect();
+        all[all.len() - len..].to_vec()
+    }
+
+    /// k times the base point in software, and the group order.
+    fn soft_base(curve: &Curve, k: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
+        let len = (curve.bits as usize).div_ceil(8);
+        let k = to_bytes(k, len);
+        let point = if curve.bits == 384 {
+            use p384::elliptic_curve::sec1::ToSec1Point;
+            let key = p384::SecretKey::from_slice(&k).ok()?;
+            key.public_key().to_sec1_point(false).as_bytes().to_vec()
+        } else {
+            use p521::elliptic_curve::sec1::ToSec1Point;
+            let key = p521::SecretKey::from_slice(&k).ok()?;
+            key.public_key().to_sec1_point(false).as_bytes().to_vec()
+        };
+        Some((
+            to_words(&point[1..1 + len], curve.coord),
+            to_words(&point[1 + len..], curve.coord),
+        ))
+    }
+
+    fn order(curve: &Curve) -> BoxedUint {
+        use p384::elliptic_curve::Curve as _;
+        if curve.bits == 384 {
+            BoxedUint::from_words(p384::NistP384::ORDER.as_ref().to_words())
+        } else {
+            BoxedUint::from_words(p521::NistP521::ORDER.as_ref().to_words())
+        }
+    }
+
+    /// Point multiplication on the engine for one curve.
+    fn curve(pke: &mut Pke, curve: &Curve, mimmcr: u32) -> bool {
+        let name = curve.name;
+        let tag = format!("BENCH {name} MIMMCR {mimmcr:#x}");
+        let start = Instant::now();
+        if let Err(e) = pke.ec_init(curve, mimmcr) {
+            log::info!("{tag}: init failed: {e:?}");
+            return false;
+        }
+        log::info!(
+            "{tag}: init {:?}, FRERR {:#x}",
+            start.elapsed(),
+            pke.errors()
+        );
+        let one = [1u32];
+        let g = soft_base(curve, &one).expect("the base point");
+        let n = order(curve);
+        let bits = curve.bits as usize;
+        let mul = |pke: &mut Pke, k: &[u32], point: &(Vec<u32>, Vec<u32>)| {
+            let start = Instant::now();
+            let out = pke.ec_mul(curve, k, &point.0, &point.1);
+            (out, start.elapsed())
+        };
+
+        // Small multiples, then random scalars of full length.
+        let mut good = 0;
+        let mut tried = 0;
+        let mut scalars: Vec<Vec<u32>> = [2u32, 3, 5, 0xffff].iter().map(|&k| vec![k]).collect();
+        for _ in 0..4 {
+            scalars.push(random(bits));
+        }
+        scalars.push(random(200));
+        for k in &scalars {
+            tried += 1;
+            let (out, took) = mul(pke, k, &g);
+            let expected = soft_base(curve, k);
+            match out {
+                Ok(out) if Some(&out) == expected.as_ref() => good += 1,
+                Ok(out) => log::info!(
+                    "{tag}: {}-bit k: wrong in {took:?}: x {:08x?} for {:08x?}",
+                    bit_len(k),
+                    &out.0[..2],
+                    expected.map(|e| e.0[..2].to_vec())
+                ),
+                Err(e) => {
+                    log::info!("{tag}: {}-bit k: {e:?}", bit_len(k));
+                    return false;
+                }
+            }
+        }
+        log::info!("{tag}: {good}/{tried} multiples of the base point right");
+        if good != tried {
+            return false;
+        }
+
+        // Times, and whether they depend on the scalar's bits.
+        let mut sparse = vec![0u32; bits.div_ceil(32)];
+        sparse[0] = 1;
+        sparse[(bits - 1) / 32] |= 1 << ((bits - 1) % 32);
+        let mut dense = vec![u32::MAX; bits.div_ceil(32)];
+        if bits % 32 != 0 {
+            *dense.last_mut().unwrap() = (1 << (bits % 32)) - 1;
+        }
+        for (label, k) in [
+            ("random", random(bits)),
+            ("two bits set", sparse),
+            ("all bits set", dense),
+            ("random, 200 bits", random(200)),
+            ("random, 64 bits", random(64)),
+        ] {
+            let mut times: Vec<Duration> = (0..5).map(|_| mul(pke, &k, &g).1).collect();
+            times.sort();
+            log::info!(
+                "{tag}: {label}: median {:?} ({:?} to {:?})",
+                times[2],
+                times[0],
+                times[4]
+            );
+        }
+        let k = random(bits);
+        let start = Instant::now();
+        let _ = soft_base(curve, &k);
+        log::info!("{tag}: software: {:?}", start.elapsed());
+
+        // k + n, one bit longer than the order, and n - k.
+        let wide = (bits as u32 + 64).next_multiple_of(64);
+        let k = BoxedUint::from_words(random(bits - 2)).resize(wide);
+        let n_wide = n.clone().resize(wide);
+        let expected = soft_base(curve, &k.as_words()[..bits.div_ceil(32)]);
+        let longer = k.wrapping_add(&n_wide);
+        let (out, took) = mul(pke, &longer.as_words()[..(bits + 1).div_ceil(32)], &g);
+        log::info!(
+            "{tag}: k + n, {} bits: {} in {took:?}",
+            longer.bit_width(),
+            if out.ok() == expected {
+                "right"
+            } else {
+                "wrong"
+            }
+        );
+        let negated = n_wide.wrapping_sub(&k);
+        let (out, _) = mul(pke, &negated.as_words()[..bits.div_ceil(32)], &g);
+        log::info!(
+            "{tag}: n - k: x {}",
+            if out.ok().map(|o| o.0) == expected.clone().map(|e| e.0) {
+                "the same"
+            } else {
+                "differs"
+            }
+        );
+
+        // A point other than the base point: k2 * (k1 * G).
+        let k1 = BoxedUint::from_words(random(bits - 2)).resize(wide);
+        let k2 = BoxedUint::from_words(random(bits - 2)).resize(wide);
+        let product = k1.mul_mod(&k2, &crypto_bigint::NonZero::new(n_wide).unwrap());
+        let coord = bits.div_ceil(32);
+        let expected = soft_base(curve, &product.as_words()[..coord]);
+        let q = mul(pke, &k1.as_words()[..coord], &g).0.ok();
+        let out = q.and_then(|q| mul(pke, &k2.as_words()[..coord], &q).0.ok());
+        log::info!(
+            "{tag}: another point: {}; FRERR {:#x}",
+            if out == expected { "right" } else { "wrong" },
+            pke.errors()
+        );
+        true
+    }
+
     pub fn run() {
         log::info!("BENCH start");
         let clocks = bao1x_hal_service::ClockManager::new();
@@ -749,6 +1044,17 @@ pub mod bench {
                 size(&mut pke, bits, bits, 3, 1);
             }
             timing(&mut pke, 1536, 1664);
+        }
+        // Point multiplication, with RSA between to see that each leaves
+        // the engine fit for the other.
+        for mimmcr in [0x103, 0x100, 0] {
+            for c in [&P384, &P521] {
+                curve(&mut pke, c, mimmcr);
+            }
+            log::info!(
+                "BENCH RSA known answer after curves: {:?}",
+                pke.known_answer()
+            );
         }
         pke.clear();
         log::info!("BENCH sce after: {}", pke.state());

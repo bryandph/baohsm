@@ -250,6 +250,8 @@ dependencies = [
  "getrandom",
  "keystore",
  "log",
+ "p384",
+ "p521",
  "usb-bao1x",
  "utralib",
  "xous",
