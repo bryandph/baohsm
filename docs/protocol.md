@@ -321,10 +321,9 @@ standard input, and finds the device as the PKCS#11 module does.
   `Reset` when it opens the port and when it releases it. Before the first it sends a
   zero byte to end any partial frame, and discards anything that arrives before the
   answer.
-- While waiting for an answer on a serial port the module sends a lone zero byte after
-  5 ms and then at growing intervals up to 250 ms. The Xous USB serial service hands
-  received bytes to the application only when more bytes arrive, so without this a
-  request could go unseen.
+- The device firmware needs the fork's USB serial fixes (see DEVELOPMENT.md). Without
+  xous-core pull request 1032, bytes that arrive while the application is busy wait
+  until more bytes follow, and a request can go unseen until the module gives up.
 - The module gives up on an answer after 10 seconds and closes its sessions. Nothing
   is retried. A request too large for one message is refused with
   `CKR_DATA_LEN_RANGE` and changes nothing.

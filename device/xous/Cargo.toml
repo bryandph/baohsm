@@ -10,8 +10,9 @@ publish = false
 # riscv32imac-unknown-xous-elf`. The Xous crates are pinned to one revision
 # of xous-core, and the image on the board has to be built from the same one.
 # That revision is on the `baohsm-dabao` branch of our fork: upstream `dev`
-# plus two fixes to the USB serial service, open upstream as pull requests
-# 1031 and 1032. Go back to upstream once both are merged.
+# plus three fixes to the USB serial service, open upstream as pull requests
+# 1031, 1032 and 1034, and the OEM collateral keystore change. Go back to
+# upstream once the fixes are merged; the keystore change stays ours.
 [workspace]
 
 [dependencies]

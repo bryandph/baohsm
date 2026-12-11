@@ -53,7 +53,9 @@ That revision is on the `baohsm-dabao` branch of `github.com/bryandph/xous-core`
 upstream `dev` plus
 
 - USB serial fixes, open upstream as pull requests 1031, 1032 and 1034. Without them
-  multi-packet input is corrupted and long replies can stall for good.
+  multi-packet input is corrupted, a request that arrives while the application is
+  busy waits for more input, and long replies can stall for good. The host module
+  relies on all three.
 - `keystore-oem-collateral`, which mixes the collateral keys into the keystore master
   key in OEM mode and leaves it unchanged otherwise.
 
