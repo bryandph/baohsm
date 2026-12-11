@@ -83,6 +83,10 @@ upstream `dev` plus
   multi-packet input is corrupted, a request that arrives while the application is
   busy waits for more input, and long replies can stall for good. The host module
   relies on all three.
+- `getrandom-trngbuf-signature`, two fixes to `getrandom`. It declares the TRNG
+  buffer exactly as the TRNG service does; without that the service refuses, and
+  panics on, any request of 64 bytes or more. And it fills large requests in chunks
+  the buffer holds; without that a request of 4,096 bytes or more panics.
 - `keystore-oem-collateral`, which mixes the collateral keys into the keystore master
   key in OEM mode and leaves it unchanged otherwise.
 

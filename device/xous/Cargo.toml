@@ -11,8 +11,9 @@ publish = false
 # of xous-core, and the image on the board has to be built from the same one.
 # That revision is on the `baohsm-dabao` branch of our fork: upstream `dev`
 # plus three fixes to the USB serial service, open upstream as pull requests
-# 1031, 1032 and 1034, and the OEM collateral keystore change. Go back to
-# upstream once the fixes are merged; the keystore change stays ours.
+# 1031, 1032 and 1034, a fix to getrandom's TRNG buffer, and the OEM
+# collateral keystore change. Go back to upstream once the fixes are merged;
+# the keystore change stays ours.
 [workspace]
 
 [dependencies]
@@ -28,15 +29,15 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
-bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb" }
-bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
+bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052" }
+bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
   "board-dabao",
 ] }
-keystore = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
+keystore = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
   "board-dabao",
   "bao1x",
 ] }
-usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb", features = [
+usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "d753d350317f54871331931514bdaca5e9322052", features = [
   "board-dabao",
   "bao1x",
 ] }
@@ -53,11 +54,11 @@ self-test = ["usb-log", "baohsm-core/emulation"]
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]
 git = "https://github.com/bryandph/xous-core"
-rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb"
+rev = "d753d350317f54871331931514bdaca5e9322052"
 
 [patch.crates-io.xous]
 git = "https://github.com/bryandph/xous-core"
-rev = "ceb2ba0d74099aa6cc39cd2b4028c675913439eb"
+rev = "d753d350317f54871331931514bdaca5e9322052"
 
 [profile.release]
 opt-level = "s"

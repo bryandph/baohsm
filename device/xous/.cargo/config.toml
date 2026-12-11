@@ -1,0 +1,5 @@
+# Fetch the xous-core fork with the git command, so it honours the user's git
+# configuration (an SSH rewrite of GitHub URLs, for one). Cargo's own git
+# client cannot authenticate over SSH and fails on revisions it has not seen.
+[net]
+git-fetch-with-cli = true
