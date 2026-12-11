@@ -87,7 +87,9 @@ This work is built on the shoulders of giants. With all respect to the authors o
 ## SEE ALSO
 
 - [DEVELOPMENT.md](DEVELOPMENT.md): building, the emulator and flashing a board.
-- [docs/protocol.md](docs/protocol.md): the wire protocol, token model and PKCS#11 module.
+- [docs/protocol.md](docs/protocol.md): the wire protocol.
+- [docs/token.md](docs/token.md): roles, PINs, key hierarchy, storage and backup.
+- [docs/pkcs11.md](docs/pkcs11.md): the PKCS#11 module and its link to the device.
 
 ## LICENSE
 

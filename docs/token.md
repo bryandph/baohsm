@@ -1,0 +1,169 @@
+# TOKEN
+
+## NAME
+
+token - the baohsm token: roles, PINs, key hierarchy, storage and backup
+
+## DESCRIPTION
+
+The device holds one token. This document describes what the token keeps, how it
+protects it, and how its keys are backed up. The requests named here are defined in
+[protocol.md](protocol.md).
+
+## ROLES
+
+The token has two roles: the security officer, who sets the token up, manages the
+user PIN and takes backups, and the user, who creates and uses keys. The officer is
+refused every key operation. One login exists per link; it lasts until
+`Logout`, `Reset`, or the link closing.
+
+- `InitToken` on a fresh token sets the officer PIN and the label. On an initialised
+  token it needs the officer PIN and then destroys every key and the user PIN. On a
+  token whose storage cannot be read it needs no PIN, since none can be checked, and
+  starts again from nothing; the host module reports such a token as uninitialised.
+- `InitPin` sets or replaces the user PIN, which also clears a locked user PIN.
+- `SetPin` changes the PIN of the role logged in, or the user PIN if nobody is.
+- The user PIN locks after 5 wrong attempts in a row and the officer PIN after 10.
+  Nothing clears a locked officer PIN: re-initialising needs it too.
+- Attempts are counted on the chip's one-way counters (see PIN ATTEMPTS), so neither
+  cutting power nor putting back an older copy of storage buys a free guess.
+
+## PIN ATTEMPTS
+
+- Each role has a bank of 16 one-way counters: application counters 0 to 15 for the
+  user, 16 to 31 for the officer. A PIN record names one counter and a baseline,
+  the counter's value when the PIN was set or last worked. Attempts used are the
+  counter less the baseline.
+- An attempt raises the counter before the PIN is tried. A PIN that works sets the
+  baseline to the counter and writes the token state once.
+- Setting a PIN sets its baseline 5 (user) or 10 (officer) past the counter, writes
+  the token state, then raises the counter to meet it. Every older record of the role,
+  including those holding the PINs replaced, then reads as locked. If power fails
+  before the counter is raised, the next attempt raises it first.
+- A counter wears out at 10,000. When a PIN works and its counter is at 9,000 or more,
+  the role moves to the next counter in its bank, set up as for a new PIN. A record
+  whose counter's successor has moved reads as locked, so the move retires the old
+  counter. The bank lasts about 144,000 attempts per role.
+- Counter values are not secret and are readable by other firmware on the chip, which
+  can also raise them. That can lock a PIN, never unlock one.
+
+## KEY HIERARCHY
+
+- Every key record is encrypted with AES-256-GCM under one random 32-byte token key.
+  The token key is never stored in the clear and is held in memory only while the
+  user is logged in.
+- Each PIN has a record holding the token key encrypted under a key derived from that
+  PIN: HKDF-SHA-256 with a 32-byte device secret as salt, the PIN as input, and
+  `baohsm.pin.v2`, a role byte (1 user, 2 officer) and a 16-byte random salt as info.
+  Checking a PIN means opening its record; there is no stored hash to compare.
+- The device secret is part of the token state, which the platform wraps under its
+  root key. Guessing a PIN offline therefore needs the chip's root key as well as a
+  copy of its storage.
+- The officer's record also holds the token key, which is what lets the officer
+  replace a lost user PIN without losing keys. The two roles are separated by
+  firmware policy, not by cryptography.
+- Changing a PIN re-encrypts one record. Initialising the token draws a new token key
+  and device secret, forgets the backup passphrase and raises both roles' counters,
+  so old storage is useless afterwards.
+- On a Dabao the root key is the Xous keystore's master key. On a chip in OEM mode the
+  patched keystore mixes the chip's collateral keys into it, and boot0 erases those
+  keys when a boot1 not signed by the third party is loaded. On a chip in developer
+  mode, and in the emulator, the root key is not secret.
+
+## STORAGE
+
+The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
+
+- Slots 0 to 31 hold the token state as two copies of 16 slots. Each copy is a 2-byte
+  length followed by the wrapped `sequence (u32, LE) | state`, in the domain
+  `baohsm.token-state.v3`. A save overwrites the older copy, so a write cut short
+  leaves the previous state readable. If the slots hold data but neither copy can be
+  read, the token reports `StorageCorrupt`; it never falls back to looking fresh.
+- Each key takes the next free run of 8 slots: a 2-byte length, a 12-byte random
+  nonce, and the AES-256-GCM ciphertext and tag of the serialised record, with
+  `baohsm.object.v2` as additional data. A Dabao has room for 188 keys.
+- A key record is written once and destroyed by overwriting; it is never changed in
+  place. A run of slots that does not decrypt is treated as free.
+- ML-DSA keys are stored as their 32-byte seed. EC keys are stored as their scalar.
+- The index of keys is built at the first user login after power-up, by decrypting
+  every record and recomputing each public key, and kept until power is lost.
+- Handles count up and are not reused until the token is initialised again.
+
+## BACKUP
+
+A backup holds every key on the token with its label, id and usage, and the last
+handle given out. It holds no PIN, token label or device secret, so it can be
+restored onto any baohsm token, which keeps its own PINs.
+
+- The officer sets the passphrase with `SetBackupPassphrase`. Replacing one needs
+  the current one in `old`; while none is set `old` is ignored. The token keeps the
+  key derived from the passphrase, not the passphrase, so taking a backup needs only
+  the officer's login, but the officer cannot choose what it is sealed under without
+  knowing the passphrase already.
+- The key is Argon2id (version 0x13, one lane) over the passphrase with a 16-byte
+  random salt, 256 KiB of memory and 64 passes, about 2 s on a Dabao. Cost and salt
+  are kept with the key and written into every backup.
+- `BackupRead` at offset 0 seals a new backup and returns its first 12 KiB; later
+  offsets read on in the same backup. An answer shorter than 12 KiB is the last.
+- `RestoreWrite` sends a backup in pieces of up to 12 KiB, each at the offset where
+  the last ended; offset 0 starts afresh. A backup is at most 64 KiB.
+  `RestoreFinish` opens it and stores its keys under their original handles. Only a
+  token on which no key has been made since initialisation takes a restore; if
+  power cuts one short, running it again finishes it. A token with no backup
+  passphrase takes on the one that opened the backup.
+- A backup in progress ends with the login.
+
+The file, integers little-endian:
+
+| Field | Size |
+|---|---|
+| magic `BAOHSMBK` | 8 |
+| format, `1` | 1 |
+| Argon2id memory, KiB | 4 |
+| Argon2id passes | 4 |
+| salt | 16 |
+| nonce | 12 |
+| AES-256-GCM ciphertext and tag | rest |
+
+The header is the additional data. The plaintext is the `postcard` encoding of
+`last_handle: u32` and a list of keys, each `handle: u32`, `kind: KeyKind`,
+`label: string`, `key_id: bytes`, `usage: Usage` and `secret: bytes`, the secret as
+stored (see STORAGE). A device refuses a backup that asks for more than 512 KiB or
+256 passes, and any key it could not have made itself.
+
+The `baohsm` command (`host/tool`) drives these requests:
+
+```sh
+baohsm backup-passphrase     # officer PIN, current passphrase, new one twice
+baohsm backup FILE           # officer PIN; never overwrites FILE
+baohsm restore FILE          # officer PIN, passphrase
+```
+
+It reads PINs and passphrases from the terminal without echo, or a line each from
+standard input, and finds the device as the PKCS#11 module does.
+
+## SECURITY CONSIDERATIONS
+
+- The PIN key is one HKDF step with no work factor. A short PIN falls quickly to
+  anyone who has the device secret.
+- Each login attempt raises a one-way counter and each successful one writes the
+  token state, which spends the chip's write endurance. See PIN ATTEMPTS for the
+  counters' lifetime.
+- Putting back an older copy of storage never gives back attempts, but it can bring
+  back destroyed keys for anyone who knows the PIN. If power fails between storing a
+  new PIN and raising its counter, the record it replaced keeps its remaining
+  attempts until the new PIN is next tried.
+- A backup is only as strong as its passphrase. Argon2id at 256 KiB is a modest cost
+  for a determined attacker with a copy of the file; use a long random passphrase.
+- The backup passphrase crosses the link in the clear, as PINs do. Someone with the
+  officer PIN can take a backup, and test guesses at the passphrase on the device at
+  the speed of one Argon2id run each, no faster than offline.
+- Damaged key records are reused silently, and buffers that held a PIN are not zeroed.
+- The cryptography is from RustCrypto; [README.md](../README.md) lists the crates.
+  None of it has been audited for this use, and its timing and power behaviour on the
+  chip have not been measured.
+
+## SEE ALSO
+
+[protocol.md](protocol.md), [pkcs11.md](pkcs11.md),
+[README.md](../README.md), [DEVELOPMENT.md](../DEVELOPMENT.md).

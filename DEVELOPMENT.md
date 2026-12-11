@@ -161,4 +161,5 @@ provisions the collateral; both are permanent.
 
 ## SEE ALSO
 
-[README.md](README.md), [docs/protocol.md](docs/protocol.md).
+[README.md](README.md), [docs/protocol.md](docs/protocol.md), [docs/token.md](docs/token.md),
+[docs/pkcs11.md](docs/pkcs11.md).
