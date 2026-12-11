@@ -287,9 +287,10 @@ Objects: an AES key is one secret key object; a key pair is a private and a publ
 object, and destroying the private key destroys the pair. Every key is a token object
 that is private, sensitive and not extractable. `CKA_VALUE` of an ML-DSA public key is
 its encoding; the private `CKA_VALUE` and `CKA_SEED` cannot be read. A template that
-asks for something the token cannot do (extractable, derivable, a session object) is
-refused. One that only asks for weaker protection (not sensitive, not private) is
-accepted and the key is protected anyway. Set `BAOHSM_DEBUG=1` to see which attribute
+asks for something the token cannot do (extractable, a session object) is refused.
+One that only asks for weaker protection (not sensitive, not private) is accepted and
+the key is protected anyway. `CKA_DERIVE` true, which `pkcs11-tool` asks for on every
+EC key, is accepted and ignored; the key cannot derive and `CKA_DERIVE` reads false. Set `BAOHSM_DEBUG=1` to see which attribute
 a refusal was about.
 
 ## SECURITY CONSIDERATIONS

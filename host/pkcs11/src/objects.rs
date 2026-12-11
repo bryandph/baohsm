@@ -6,12 +6,13 @@
 //!
 //! Every key is a token object, private, sensitive and not extractable. A
 //! template that asks for a capability the token lacks, such as an
-//! extractable key or key derivation, is refused, so that no caller is told
-//! it got something it did not. A template that only asks for weaker
-//! protection, such as a key that is not sensitive, is accepted and the key
-//! gets the stronger protection anyway; common tools ask for that by
-//! default without meaning it, and the attributes read back say what the
-//! key really is.
+//! extractable key, is refused, so that no caller is told it got something
+//! it did not. Key derivation is the exception: `pkcs11-tool` and others ask
+//! for it on every EC key by default, so it is accepted and ignored. A
+//! template that only asks for weaker protection, such as a key that is not
+//! sensitive, is accepted and the key gets the stronger protection anyway;
+//! common tools ask for that by default without meaning it. Either way the
+//! attributes read back say what the key really is.
 
 use std::mem::size_of;
 use std::slice;
@@ -365,7 +366,10 @@ impl Spec {
                 CKA_PRIVATE => drop(read_bool(value)?),
                 CKA_SENSITIVE if !public => drop(read_bool(value)?),
                 CKA_EXTRACTABLE if !public => fixed(value, false)?,
-                CKA_MODIFIABLE | CKA_COPYABLE | CKA_DERIVE => fixed(value, false)?,
+                CKA_MODIFIABLE | CKA_COPYABLE => fixed(value, false)?,
+                // Asked for by default; the key cannot derive and reads back
+                // as such.
+                CKA_DERIVE => drop(read_bool(value)?),
                 CKA_SIGN_RECOVER | CKA_VERIFY_RECOVER | CKA_ALWAYS_AUTHENTICATE => {
                     fixed(value, false)?
                 }
@@ -616,11 +620,7 @@ mod tests {
             Some(CKR_ATTRIBUTE_VALUE_INVALID)
         );
         // Asking for a key that could leave the token is refused, not ignored.
-        for (kind, value) in [
-            (CKA_EXTRACTABLE, TRUE),
-            (CKA_DERIVE, TRUE),
-            (CKA_SIGN, TRUE),
-        ] {
+        for (kind, value) in [(CKA_EXTRACTABLE, TRUE), (CKA_SIGN, TRUE)] {
             let template = [(CKA_TOKEN, TRUE), (CKA_VALUE_LEN, &len[..]), (kind, value)];
             assert_eq!(parse(&template), Some(CKR_ATTRIBUTE_VALUE_INVALID));
         }
@@ -632,6 +632,13 @@ mod tests {
             (CKA_PRIVATE, FALSE),
         ];
         assert_eq!(parse(&weaker), None);
+        // Derivation is asked for by default and ignored.
+        let derive = [
+            (CKA_TOKEN, TRUE),
+            (CKA_VALUE_LEN, &len[..]),
+            (CKA_DERIVE, TRUE),
+        ];
+        assert_eq!(parse(&derive), None);
         let unknown = [
             (CKA_TOKEN, TRUE),
             (CKA_VALUE_LEN, &len[..]),
