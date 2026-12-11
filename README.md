@@ -152,7 +152,9 @@ this use, and their timing and power behaviour on the chip has not been measured
 RSA private operations are the exception to software: the modular exponentiation
 runs on the chip's public-key engine, with this project's own padding and blinding
 around it (`device/core/src/rsa_engine.rs`). The base and the exponent are blinded
-and every result is checked before it is used. The engine's time follows the
+and every result is checked before it is used. The exponent's blinding is fresh
+each time; the base's is squared from one operation to the next and made afresh
+every 32, as OpenSSL does, and is forgotten at logout. The engine's time follows the
 exponent's length and, at 1 ms resolution, nothing else; its power behaviour and
 what it keeps inside between operations are not known. If the engine fails its
 start-up check or an operation, RSA runs in software.

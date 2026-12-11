@@ -26,13 +26,13 @@ else, RSA key generation included, is software.
 | P-521 key generation | 2 | 319.5 ms | 319.6 ms | 319.7 ms |  |
 | P-521 ECDSA sign, 1 KiB | 5 | 640.9 ms | 641.1 ms | 641.3 ms |  |
 | RSA-3072 key generation | 2 | 36.50 s | 54.75 s | 73.00 s |  |
-| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 142.4 ms | 142.5 ms | 146.9 ms |  |
-| RSA-3072 PSS sign, SHA-256 | 5 | 142.8 ms | 142.8 ms | 147.4 ms |  |
-| RSA-3072 OAEP decrypt, SHA-256 | 5 | 143.0 ms | 143.2 ms | 147.5 ms |  |
+| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 40 | 77.1 ms | 83.0 ms | 152.5 ms |  |
+| RSA-3072 PSS sign, SHA-256 | 40 | 77.6 ms | 83.4 ms | 148.6 ms |  |
+| RSA-3072 OAEP decrypt, SHA-256 | 40 | 77.5 ms | 83.5 ms | 153.2 ms |  |
 | RSA-4096 key generation | 2 | 20.27 s | 127.01 s | 233.76 s |  |
-| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 271.6 ms | 275.8 ms | 280.9 ms |  |
-| RSA-4096 PSS sign, SHA-256 | 5 | 272.1 ms | 276.5 ms | 281.3 ms |  |
-| RSA-4096 OAEP decrypt, SHA-256 | 5 | 272.2 ms | 276.7 ms | 277.0 ms |  |
+| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 40 | 157.0 ms | 166.6 ms | 281.8 ms |  |
+| RSA-4096 PSS sign, SHA-256 | 40 | 157.4 ms | 167.1 ms | 286.7 ms |  |
+| RSA-4096 OAEP decrypt, SHA-256 | 40 | 157.6 ms | 167.3 ms | 286.4 ms |  |
 | Ed25519 key generation | 2 | 22.1 ms | 22.1 ms | 22.1 ms |  |
 | Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.2 ms | 36.3 ms |  |
 | Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.3 ms | 39.3 ms |  |
@@ -47,11 +47,17 @@ AES-GCM decryption takes the same time as encryption, and destroying a key takes
 2.2 to 6.2 ms. RSA key generation varies with how long the search for primes runs,
 and ML-DSA signing with how many attempts a signature takes.
 
+The RSA sign and decrypt rows are from a second run of 40 rounds
+(`--only rsa --rounds 40`), after the token began keeping a blinding pair for each
+key. Their maximum is the one operation in 32 that makes a fresh pair.
+
 With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
-3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 10.6 and 11.4
-times faster. Of the 143 ms for RSA-3072, about 65 ms is the engine's long
-exponentiation, about 65 ms is inverting the blinding factor in software, and the
-rest is the link, two short exponentiations and a few multiplications.
+3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 18 and 19 times
+faster. Of the 83 ms for RSA-3072, about 65 ms is the engine's long
+exponentiation; the rest is the link, a short exponentiation that checks the
+result and a few multiplications. Making a blinding pair adds an inversion in
+software, about 65 ms at 3072 bits and 115 ms at 4096. With a fresh pair for
+every operation, at commit `147cf8e`, the medians were 143 ms and 276 ms.
 
 ## PUBLIC-KEY ENGINE
 

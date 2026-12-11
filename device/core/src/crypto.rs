@@ -17,7 +17,7 @@ use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss};
 use zeroize::Zeroizing;
 
-use crate::rsa_engine::{self, ModExp};
+use crate::rsa_engine::{self, Blinding, ModExp};
 
 fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> {
     if nonce.len() != GCM_NONCE_LEN || aad.len() > MAX_AAD_LEN {
@@ -225,13 +225,14 @@ pub fn rsa_pkcs1_sign<R: TryCryptoRng + ModExp + ?Sized>(
     secret: &[u8],
     data: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Result<Vec<u8>, ErrorCode> {
     let (bits, p, q) = rsa_parts(kind, secret)?;
     if data.len() + 11 > bits / 8 {
         return Err(ErrorCode::InvalidArgument);
     }
     if let Some(signature) = rsa_engine::Key::new(rng, &p, &q, bits)
-        .and_then(|key| rsa_engine::pkcs1_sign(&key, data, rng))
+        .and_then(|key| rsa_engine::pkcs1_sign(&key, data, rng, blinding))
     {
         return Ok(signature);
     }
@@ -256,6 +257,7 @@ pub fn rsa_pss_sign<R: TryCryptoRng + ModExp + ?Sized>(
     salt_len: usize,
     digest: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Result<Vec<u8>, ErrorCode> {
     if hash == HashAlg::Sha1 || digest.len() != hash.output_len() {
         return Err(ErrorCode::InvalidArgument);
@@ -267,7 +269,7 @@ pub fn rsa_pss_sign<R: TryCryptoRng + ModExp + ?Sized>(
         return Err(ErrorCode::InvalidArgument);
     }
     if let Some(signature) = rsa_engine::Key::new(rng, &p, &q, bits).and_then(
-        |key| with_hash!(hash, D => rsa_engine::pss_sign::<D, R>(&key, salt_len, digest, rng)),
+        |key| with_hash!(hash, D => rsa_engine::pss_sign::<D, R>(&key, salt_len, digest, rng, blinding)),
     ) {
         return Ok(signature);
     }
@@ -285,6 +287,7 @@ pub fn rsa_oaep_decrypt<R: TryCryptoRng + ModExp + ?Sized>(
     label: &[u8],
     ciphertext: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Result<Vec<u8>, ErrorCode> {
     if label.len() > MAX_OAEP_LABEL_LEN {
         return Err(ErrorCode::InvalidArgument);
@@ -294,7 +297,7 @@ pub fn rsa_oaep_decrypt<R: TryCryptoRng + ModExp + ?Sized>(
         return Err(ErrorCode::InvalidArgument);
     }
     if let Some(result) = rsa_engine::Key::new(rng, &p, &q, bits).and_then(
-        |key| with_hash!(hash, D => rsa_engine::oaep_decrypt::<D, R>(&key, label, ciphertext, rng)),
+        |key| with_hash!(hash, D => rsa_engine::oaep_decrypt::<D, R>(&key, label, ciphertext, rng, blinding)),
     ) {
         return result.map_err(|_| ErrorCode::DecryptFailed);
     }
@@ -815,10 +818,12 @@ mod tests {
             ] {
                 rng.1 = engine;
                 rng.2 = 0;
+                let mut blinding = Blinding::default();
                 let digest = Sha256::digest(b"baohsm");
                 let mut info = hex(SHA256_DIGEST_INFO);
                 info.extend_from_slice(&digest);
-                let signature = rsa_pkcs1_sign(kind, &secret, &info, &mut rng).unwrap();
+                let signature =
+                    rsa_pkcs1_sign(kind, &secret, &info, &mut rng, &mut blinding).unwrap();
                 assert_eq!(signature.len(), bits / 8);
                 assert!(
                     public
@@ -834,9 +839,16 @@ mod tests {
                 );
 
                 for salt_len in [0, 32, bits / 8 - 32 - 2] {
-                    let signature =
-                        rsa_pss_sign(kind, &secret, HashAlg::Sha256, salt_len, &digest, &mut rng)
-                            .unwrap();
+                    let signature = rsa_pss_sign(
+                        kind,
+                        &secret,
+                        HashAlg::Sha256,
+                        salt_len,
+                        &digest,
+                        &mut rng,
+                        &mut blinding,
+                    )
+                    .unwrap();
                     assert_eq!(signature.len(), bits / 8);
                     let scheme = Pss::<sha2::Sha256>::new_with_salt(salt_len);
                     assert!(public.verify(scheme, &digest, &signature).is_ok());
@@ -850,27 +862,54 @@ mod tests {
                     ))
                     .unwrap();
                     assert_eq!(
-                        rsa_oaep_decrypt(kind, &secret, hash, label, &ciphertext, &mut rng)
-                            .unwrap(),
+                        rsa_oaep_decrypt(
+                            kind,
+                            &secret,
+                            hash,
+                            label,
+                            &ciphertext,
+                            &mut rng,
+                            &mut blinding
+                        )
+                        .unwrap(),
                         b"a data encryption key"
                     );
                     let failed = Err(ErrorCode::DecryptFailed);
                     let mut altered = ciphertext.clone();
                     altered[40] ^= 1;
                     assert_eq!(
-                        rsa_oaep_decrypt(kind, &secret, hash, label, &altered, &mut rng),
+                        rsa_oaep_decrypt(
+                            kind,
+                            &secret,
+                            hash,
+                            label,
+                            &altered,
+                            &mut rng,
+                            &mut blinding
+                        ),
                         failed
                     );
                     assert_eq!(
-                        rsa_oaep_decrypt(kind, &secret, hash, b"other", &ciphertext, &mut rng),
+                        rsa_oaep_decrypt(
+                            kind,
+                            &secret,
+                            hash,
+                            b"other",
+                            &ciphertext,
+                            &mut rng,
+                            &mut blinding
+                        ),
                         failed
                     );
                 }
                 match engine {
                     Engine::Absent => assert_eq!(rng.2, 0),
-                    // Three exponentiations for each of the ten private
-                    // operations; a wrong answer is found by the third.
-                    Engine::Working | Engine::Wrong => assert_eq!(rng.2, 30),
+                    // Ten private operations. Each is two exponentiations
+                    // and the first a third, for its blinding pair.
+                    Engine::Working => assert_eq!(rng.2, 21),
+                    // A wrong answer is found by the third exponentiation
+                    // and the pair is not kept.
+                    Engine::Wrong => assert_eq!(rng.2, 30),
                     Engine::Failing => assert_eq!(rng.2, 10),
                 }
             }
@@ -878,18 +917,56 @@ mod tests {
     }
 
     #[test]
+    fn a_blinding_pair_serves_32_operations() {
+        let kind = KeyKind::Rsa3072;
+        let mut rng = TestRng::new(b"blinding");
+        let secret = rsa_generate(kind, &mut rng).unwrap();
+        let public = rsa_public_key(kind, &secret);
+        rng.1 = Engine::Working;
+        let mut blinding = Blinding::default();
+        let sign = |rng: &mut TestRng, blinding: &mut Blinding| {
+            let before = rng.2;
+            let signature = rsa_pkcs1_sign(kind, &secret, b"data", rng, blinding).unwrap();
+            let scheme = Pkcs1v15Sign::new_unprefixed();
+            assert!(public.verify(scheme, b"data", &signature).is_ok());
+            rng.2 - before
+        };
+        // Making a pair is one more exponentiation.
+        assert_eq!(sign(&mut rng, &mut blinding), 3);
+        for _ in 1..32 {
+            assert_eq!(sign(&mut rng, &mut blinding), 2);
+        }
+        assert_eq!(sign(&mut rng, &mut blinding), 3);
+        assert_eq!(sign(&mut rng, &mut blinding), 2);
+        blinding.clear();
+        assert_eq!(sign(&mut rng, &mut blinding), 3);
+    }
+
+    #[test]
     fn rsa_checks_its_input() {
         let kind = KeyKind::Rsa3072;
         let mut rng = TestRng::new(b"input");
+        let mut blinding = Blinding::default();
         let secret = rsa_generate(kind, &mut rng).unwrap();
         let invalid = Err(ErrorCode::InvalidArgument);
         // PKCS#1 v1.5 needs 11 bytes of padding.
-        assert!(rsa_pkcs1_sign(kind, &secret, &[1; 373], &mut rng).is_ok());
-        assert_eq!(rsa_pkcs1_sign(kind, &secret, &[1; 374], &mut rng), invalid);
+        assert!(rsa_pkcs1_sign(kind, &secret, &[1; 373], &mut rng, &mut blinding).is_ok());
+        assert_eq!(
+            rsa_pkcs1_sign(kind, &secret, &[1; 374], &mut rng, &mut blinding),
+            invalid
+        );
         // A PSS digest must be as long as its hash, SHA-1 is refused, and the
         // salt must fit.
         let pss = |hash, salt_len, digest: &[u8], rng: &mut TestRng| {
-            rsa_pss_sign(kind, &secret, hash, salt_len, digest, rng)
+            rsa_pss_sign(
+                kind,
+                &secret,
+                hash,
+                salt_len,
+                digest,
+                rng,
+                &mut Blinding::default(),
+            )
         };
         assert_eq!(pss(HashAlg::Sha256, 32, &[0; 48], &mut rng), invalid);
         assert_eq!(pss(HashAlg::Sha1, 20, &[0; 20], &mut rng), invalid);
@@ -900,7 +977,15 @@ mod tests {
         );
         // OAEP ciphertext is exactly as long as the modulus.
         assert_eq!(
-            rsa_oaep_decrypt(kind, &secret, HashAlg::Sha256, b"", &[1; 383], &mut rng),
+            rsa_oaep_decrypt(
+                kind,
+                &secret,
+                HashAlg::Sha256,
+                b"",
+                &[1; 383],
+                &mut rng,
+                &mut blinding
+            ),
             invalid
         );
         assert_eq!(
@@ -910,7 +995,8 @@ mod tests {
                 HashAlg::Sha256,
                 &vec![0; MAX_OAEP_LABEL_LEN + 1],
                 &[1; 384],
-                &mut rng
+                &mut rng,
+                &mut blinding,
             ),
             invalid
         );
@@ -920,7 +1006,7 @@ mod tests {
         assert!(rsa_public(KeyKind::Rsa4096, &secret).is_none());
         assert!(rsa_public(kind, &[0; 384]).is_none());
         assert_eq!(
-            rsa_pkcs1_sign(KeyKind::EcP384, &secret, &[1; 32], &mut rng),
+            rsa_pkcs1_sign(KeyKind::EcP384, &secret, &[1; 32], &mut rng, &mut blinding),
             Err(ErrorCode::KeyTypeMismatch)
         );
     }

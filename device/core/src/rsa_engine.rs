@@ -133,27 +133,90 @@ fn engine<E: ModExp + ?Sized>(
         .map(Zeroizing::new)
 }
 
+/// How many operations one blinding pair serves before a fresh one is made,
+/// as in OpenSSL.
+const PAIR_USES: u8 = 32;
+
+/// How many keys have a blinding pair kept for them.
+const PAIRS_KEPT: usize = 4;
+
+/// A blinding factor r^e and what divides it out again, 1/r.
+struct Pair {
+    /// The modulus of the key it is for, big-endian.
+    modulus: Vec<u8>,
+    factor: Zeroizing<BoxedUint>,
+    unblind: Zeroizing<BoxedUint>,
+    uses_left: u8,
+}
+
+/// Blinding pairs kept between operations. Making one takes an inversion,
+/// which costs as much as the engine's whole exponentiation, so a pair is
+/// squared after each use and serves [`PAIR_USES`] operations. The pairs
+/// are as secret as the keys' results in transit: whoever holds this clears
+/// it when the keys go out of reach.
+#[derive(Default)]
+pub struct Blinding(Vec<Pair>);
+
+impl Blinding {
+    /// Forgets every pair.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// The pair kept for `key`, taken out of the store, or a fresh one.
+    fn take<R: TryCryptoRng + ModExp + ?Sized>(&mut self, key: &Key, rng: &mut R) -> Option<Pair> {
+        if let Some(at) = self.0.iter().position(|pair| pair.modulus == key.modulus) {
+            return Some(self.0.remove(at));
+        }
+        let n = &key.n;
+        let (r, unblind) = loop {
+            let r = Zeroizing::new(BoxedUint::try_random_mod_vartime(rng, n).ok()?);
+            if let Some(inverse) = Option::<BoxedUint>::from(r.invert_mod(n)) {
+                break (r, Zeroizing::new(inverse));
+            }
+        };
+        Some(Pair {
+            modulus: key.modulus.clone(),
+            factor: engine(rng, key, &r, &BoxedUint::from(E))?,
+            unblind,
+            uses_left: PAIR_USES,
+        })
+    }
+
+    /// Keeps a pair that has just served an operation whose result checked
+    /// out, squared so that the next operation is blinded differently.
+    fn keep(&mut self, mut pair: Pair, key: &Key) {
+        pair.uses_left -= 1;
+        if pair.uses_left == 0 {
+            return;
+        }
+        pair.factor = Zeroizing::new(pair.factor.mul_mod(&pair.factor, &key.n));
+        pair.unblind = Zeroizing::new(pair.unblind.mul_mod(&pair.unblind, &key.n));
+        if self.0.len() == PAIRS_KEPT {
+            // The one used longest ago.
+            self.0.remove(0);
+        }
+        self.0.push(pair);
+    }
+}
+
 /// c^d mod n for `c` below n, at the modulus's precision.
 fn private_op<R: TryCryptoRng + ModExp + ?Sized>(
     key: &Key,
     c: &BoxedUint,
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Option<Zeroizing<BoxedUint>> {
     let n = &key.n;
     if c.bits_precision() != key.bits() || c >= n.as_ref() {
         return None;
     }
-    let e = BoxedUint::from(E);
 
     // The base goes to the engine as c * r^e, and r is divided out after.
-    let (r, r_inverse) = loop {
-        let r = Zeroizing::new(BoxedUint::try_random_mod_vartime(rng, n).ok()?);
-        if let Some(inverse) = Option::<BoxedUint>::from(r.invert_mod(n)) {
-            break (r, Zeroizing::new(inverse));
-        }
-    };
-    let r_to_e = engine(rng, key, &r, &e)?;
-    let blinded = Zeroizing::new(c.mul_mod(&r_to_e, n));
+    // The pair is out of the store until the result has checked out, so
+    // one that served a failed operation is not used again.
+    let pair = blinding.take(key, rng)?;
+    let blinded = Zeroizing::new(c.mul_mod(&pair.factor, n));
 
     // The exponent goes as d + b * phi(n) for a fresh 128-bit b.
     let mut b = Zeroizing::new([0u8; 16]);
@@ -163,12 +226,16 @@ fn private_op<R: TryCryptoRng + ModExp + ?Sized>(
     exponent.wrapping_add_assign(&*key.d);
 
     let answer = engine(rng, key, &blinded, &exponent)?;
-    let m = Zeroizing::new(answer.mul_mod(&r_inverse, n));
+    let m = Zeroizing::new(answer.mul_mod(&pair.unblind, n));
 
     // The engine checks its own work: a fault in the long exponentiation
     // does not survive being raised to e.
-    let check = engine(rng, key, &m, &e)?;
-    (*check == *c).then_some(m)
+    let check = engine(rng, key, &m, &BoxedUint::from(E))?;
+    if *check != *c {
+        return None;
+    }
+    blinding.keep(pair, key);
+    Some(m)
 }
 
 /// The private operation on an encoded message as long as the modulus.
@@ -176,9 +243,10 @@ fn private_op_bytes<R: TryCryptoRng + ModExp + ?Sized>(
     key: &Key,
     encoded: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Option<Zeroizing<Vec<u8>>> {
     let c = Zeroizing::new(BoxedUint::from_be_slice(encoded, key.bits()).ok()?);
-    let m = private_op(key, &c, rng)?;
+    let m = private_op(key, &c, rng, blinding)?;
     Some(Zeroizing::new(m.to_be_bytes().into_vec()))
 }
 
@@ -200,6 +268,7 @@ pub fn pkcs1_sign<R: TryCryptoRng + ModExp + ?Sized>(
     key: &Key,
     data: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Option<Vec<u8>> {
     let k = key.size();
     let padding = k.checked_sub(data.len() + 3).filter(|&len| len >= 8)?;
@@ -208,7 +277,7 @@ pub fn pkcs1_sign<R: TryCryptoRng + ModExp + ?Sized>(
     encoded[1] = 1;
     encoded[2 + padding] = 0;
     encoded[3 + padding..].copy_from_slice(data);
-    private_op_bytes(key, &encoded, rng).map(|s| s.to_vec())
+    private_op_bytes(key, &encoded, rng, blinding).map(|s| s.to_vec())
 }
 
 /// RSASSA-PSS over a digest of `D`, with MGF1 on `D` and a fresh salt. The
@@ -218,6 +287,7 @@ pub fn pss_sign<D: Digest, R: TryCryptoRng + ModExp + ?Sized>(
     salt_len: usize,
     digest: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Option<Vec<u8>> {
     let hash_len = <D as Digest>::output_size();
     let encoded_bits = key.bits() as usize - 1;
@@ -241,7 +311,7 @@ pub fn pss_sign<D: Digest, R: TryCryptoRng + ModExp + ?Sized>(
     rest[hash_len] = 0xbc;
     mgf1_xor::<D>(db, &rest[..hash_len]);
     db[0] &= 0xff >> (8 * len - encoded_bits);
-    private_op_bytes(key, &encoded, rng).map(|s| s.to_vec())
+    private_op_bytes(key, &encoded, rng, blinding).map(|s| s.to_vec())
 }
 
 /// The padding of a decrypted message was wrong.
@@ -286,8 +356,9 @@ pub fn oaep_decrypt<D: Digest, R: TryCryptoRng + ModExp + ?Sized>(
     label: &[u8],
     ciphertext: &[u8],
     rng: &mut R,
+    blinding: &mut Blinding,
 ) -> Option<Result<Vec<u8>, BadPadding>> {
-    let mut encoded = private_op_bytes(key, ciphertext, rng)?;
+    let mut encoded = private_op_bytes(key, ciphertext, rng, blinding)?;
     Some(oaep_decode::<D>(&mut encoded, label))
 }
 

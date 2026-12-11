@@ -94,6 +94,8 @@ pub struct Hsm<P, K> {
     /// The key the objects are encrypted under, opened by the PIN of whoever
     /// is logged in. Present exactly when `login` is.
     token_key: Option<TokenKey>,
+    /// RSA blinding pairs, kept while someone is logged in.
+    blinding: rsa_engine::Blinding,
     /// A message being signed in parts. Ends with the login.
     signing: Option<Signing>,
     /// A backup being read or written. Ends with the login.
@@ -118,6 +120,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             objects,
             login: None,
             token_key: None,
+            blinding: rsa_engine::Blinding::default(),
             signing: None,
             transfer: None,
         }
@@ -132,6 +135,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     fn end_login(&mut self) {
         self.login = None;
         self.token_key = None;
+        self.blinding.clear();
         self.signing = None;
         self.transfer = None;
     }
@@ -236,7 +240,13 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                     |usage| usage.sign,
                 )
                 .and_then(|(kind, key)| {
-                    crypto::rsa_pkcs1_sign(kind, &key, &data, &mut PlatformRng(&mut self.platform))
+                    crypto::rsa_pkcs1_sign(
+                        kind,
+                        &key,
+                        &data,
+                        &mut PlatformRng(&mut self.platform),
+                        &mut self.blinding,
+                    )
                 })
                 .map(Response::Data),
             Request::RsaPssSign {
@@ -258,6 +268,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                         usize::from(salt_len),
                         &digest,
                         &mut PlatformRng(&mut self.platform),
+                        &mut self.blinding,
                     )
                 })
                 .map(Response::Data),
@@ -280,6 +291,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                         &label,
                         &ciphertext,
                         &mut PlatformRng(&mut self.platform),
+                        &mut self.blinding,
                     )
                 })
                 .map(Response::Data),
@@ -704,6 +716,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     fn destroy_object(&mut self, handle: u32) -> Result<Response, ErrorCode> {
         self.require_user()?;
         self.objects.destroy(&mut self.keystore, handle)?;
+        self.blinding.clear();
         Ok(Response::Ok)
     }
 
