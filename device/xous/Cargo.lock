@@ -216,12 +216,15 @@ dependencies = [
  "baohsm-proto",
  "crypto-bigint",
  "crypto-primes",
+ "ecdsa",
  "ed25519-dalek",
+ "elliptic-curve",
  "hkdf 0.13.0",
  "ml-dsa",
  "p384",
  "p521",
  "postcard",
+ "rfc6979",
  "rsa",
  "serde",
  "sha1",
@@ -251,6 +254,7 @@ dependencies = [
  "getrandom",
  "keystore",
  "log",
+ "p256",
  "p384",
  "p521",
  "usb-bao1x",
@@ -1301,6 +1305,17 @@ name = "option-block"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0f2c5d345596a14d7c8b032a68f437955f0059f2eb9a5972371c84f7eef3227"
+
+[[package]]
+name = "p256"
+version = "0.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
+dependencies = [
+ "elliptic-curve",
+ "primefield",
+ "primeorder",
+]
 
 [[package]]
 name = "p384"

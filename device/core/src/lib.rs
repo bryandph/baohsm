@@ -13,6 +13,7 @@ extern crate std;
 
 mod backup;
 mod crypto;
+mod ecdsa_engine;
 mod objects;
 mod platform;
 mod rsa_engine;
@@ -202,7 +203,9 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                     |kind| kind.family() == KeyFamily::Ec,
                     |usage| usage.sign,
                 )
-                .and_then(|(kind, key)| crypto::ecdsa_sign(kind, &key, &digest))
+                .and_then(|(kind, key)| {
+                    crypto::ecdsa_sign(kind, &key, &digest, &mut PlatformRng(&mut self.platform))
+                })
                 .map(Response::Data),
             Request::MlDsaSign {
                 handle,

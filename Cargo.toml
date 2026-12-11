@@ -58,6 +58,14 @@ crypto-bigint = { version = "0.7.11", default-features = false, features = [
 # The sieve and primality test rsa makes its primes with, for making them
 # with the platform's help.
 crypto-primes = { version = "0.7.2", default-features = false }
+# The pieces of p384 and p521's ECDSA that signing with the engine reuses.
+ecdsa = { version = "0.17.1", default-features = false, features = [
+  "algorithm",
+] }
+elliptic-curve = { version = "0.14.3", default-features = false, features = [
+  "arithmetic",
+] }
+rfc6979 = { version = "0.6", default-features = false }
 ed25519-dalek = { version = "3", default-features = false, features = [
   "zeroize",
 ] }

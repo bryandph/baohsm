@@ -159,6 +159,15 @@ exponent's length and, at 1 ms resolution, nothing else; its power behaviour and
 what it keeps inside between operations are not known. If the engine fails its
 start-up check or an operation, RSA runs in software.
 
+ECDSA signing on P-384 and P-521 multiplies the base point by the nonce on the
+engine (`device/core/src/ecdsa_engine.rs`); the nonce (RFC 6979) and the rest of
+the signature are worked out in software with the ecdsa crate's own arithmetic, so
+the signature is the one software makes. The engine is given k + n or k + 2n,
+whichever is one bit longer than the group order n, so its time is the same for
+every nonce. The point it returns must lie on the curve, and the engine must get a
+known answer on each curve at start-up; otherwise the signature is made in
+software. The nonce, which is secret, passes through the engine.
+
 RSA key generation uses the engine to turn down composite candidates (a Fermat test
 to base 2); every candidate it lets through is then tested in software, as the rsa
 crate tests its primes, so a faulty engine can slow key generation down but cannot

@@ -8,6 +8,15 @@ use zeroize::Zeroizing;
 /// The one public-key engine, opened at first use and shared by every
 /// `Chip`. `None` if it is not usable, and RSA then runs in software. The
 /// benchmark has the engine to itself.
+/// The field size of a curve the engine signs on.
+fn curve_bits(kind: baohsm_proto::message::KeyKind) -> Option<u32> {
+    match kind {
+        baohsm_proto::message::KeyKind::EcP384 => Some(384),
+        baohsm_proto::message::KeyKind::EcP521 => Some(521),
+        _ => None,
+    }
+}
+
 fn engine() -> &'static std::sync::Mutex<Option<crate::pke::Pke>> {
     static ENGINE: std::sync::OnceLock<std::sync::Mutex<Option<crate::pke::Pke>>> =
         std::sync::OnceLock::new();
@@ -19,7 +28,11 @@ fn engine() -> &'static std::sync::Mutex<Option<crate::pke::Pke>> {
         };
         log::info!(
             "public-key engine: {}",
-            if pke.is_some() { "in use" } else { "not used" }
+            match &pke {
+                Some(pke) if pke.curves => "in use, with curves",
+                Some(_) => "in use, without curves",
+                None => "not used",
+            }
         );
         std::sync::Mutex::new(pke)
     })
@@ -82,6 +95,25 @@ impl Platform for Chip {
             .ok()?
             .as_mut()?
             .mod_exp(modulus, base, exponent)
+    }
+
+    fn has_base_mul(&self, kind: baohsm_proto::message::KeyKind) -> bool {
+        curve_bits(kind).is_some()
+            && engine()
+                .lock()
+                .is_ok_and(|pke| pke.as_ref().is_some_and(|pke| pke.curves))
+    }
+
+    fn base_mul(&mut self, kind: baohsm_proto::message::KeyKind, k: &[u8]) -> Option<Vec<u8>> {
+        let point = engine()
+            .lock()
+            .ok()?
+            .as_mut()?
+            .base_mul(curve_bits(kind)?, k);
+        if point.is_none() {
+            log::warn!("public-key engine: no point for {kind:?}");
+        }
+        point
     }
 
     fn forget_modulus(&mut self) {

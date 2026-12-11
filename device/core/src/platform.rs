@@ -59,6 +59,14 @@ impl<P: Platform + ?Sized> crate::rsa_engine::ModExp for PlatformRng<'_, P> {
     fn forget_modulus(&mut self) {
         self.0.forget_modulus();
     }
+
+    fn has_base_mul(&self, kind: crate::KeyKind) -> bool {
+        self.0.has_base_mul(kind)
+    }
+
+    fn base_mul(&mut self, kind: crate::KeyKind, k: &[u8]) -> Option<Vec<u8>> {
+        self.0.base_mul(kind, k)
+    }
 }
 
 /// Identity and randomness.
@@ -96,6 +104,17 @@ pub trait Platform {
 
     /// Drops what the hardware keeps of the last modulus, which was secret.
     fn forget_modulus(&mut self) {}
+
+    /// Whether `base_mul` can do points on the curve of `kind`.
+    fn has_base_mul(&self, _kind: crate::KeyKind) -> bool {
+        false
+    }
+
+    /// The base point times `k` in hardware, as
+    /// [`ModExp::base_mul`](crate::rsa_engine::ModExp::base_mul) describes.
+    fn base_mul(&mut self, _kind: crate::KeyKind, _k: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// Key wrapping, persistent slots and one-way counters.

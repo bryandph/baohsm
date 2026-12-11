@@ -45,6 +45,19 @@ pub trait ModExp {
 
     /// Drops what is kept of the last modulus, which was secret.
     fn forget_modulus(&mut self) {}
+
+    /// Whether `base_mul` can do points on the curve of `kind`.
+    fn has_base_mul(&self, _kind: crate::KeyKind) -> bool {
+        false
+    }
+
+    /// The scalar `k`, big-endian, times the base point of the curve of
+    /// `kind`: x then y, big-endian, each as long as the curve's field
+    /// elements. `k` may be longer than the group order. `None` if it could
+    /// not be computed.
+    fn base_mul(&mut self, _kind: crate::KeyKind, _k: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
 }
 
 /// The public exponent every key here has. It is prime.

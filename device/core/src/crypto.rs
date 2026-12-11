@@ -17,6 +17,7 @@ use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 use rsa::{BoxedUint, Oaep, Pkcs1v15Sign, PrivateKey, Pss};
 use zeroize::Zeroizing;
 
+use crate::ecdsa_engine;
 use crate::rsa_engine::{self, Blinding, ModExp};
 
 fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> {
@@ -82,23 +83,58 @@ const MAX_DIGEST_LEN: usize = 64;
 ///
 /// The per-signature secret is derived from the key and the digest
 /// (RFC 6979), so signing does not depend on the random number generator.
-pub fn ecdsa_sign(kind: KeyKind, key: &[u8], digest: &[u8]) -> Result<Vec<u8>, ErrorCode> {
+///
+/// The base point is multiplied on the platform's engine when it has one,
+/// and in software otherwise or when that fails; the signature is the same.
+pub fn ecdsa_sign<E: ModExp + ?Sized>(
+    kind: KeyKind,
+    key: &[u8],
+    digest: &[u8],
+    engine: &mut E,
+) -> Result<Vec<u8>, ErrorCode> {
     if !(MIN_DIGEST_LEN..=MAX_DIGEST_LEN).contains(&digest.len()) {
         return Err(ErrorCode::InvalidArgument);
     }
+    let use_engine = engine.has_base_mul(kind);
     match kind {
         KeyKind::EcP384 => {
             use p384::ecdsa::signature::hazmat::PrehashSigner;
-            let key = p384::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
-            let signature: p384::ecdsa::Signature = key
+            // A SecretKey, unlike a SigningKey, does not work out its
+            // public key, a multiplication as slow as signing in software.
+            let key = p384::SecretKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
+            let signed = use_engine.then(|| {
+                ecdsa_engine::sign::<p384::NistP384>(
+                    &key.to_nonzero_scalar(),
+                    digest,
+                    |k| engine.base_mul(kind, k),
+                    |point| p384::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            });
+            if let Some(Some(signature)) = signed {
+                return Ok(signature.to_bytes().to_vec());
+            }
+            let signature: p384::ecdsa::Signature = p384::ecdsa::SigningKey::from(&key)
                 .sign_prehash(digest)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             Ok(signature.to_bytes().to_vec())
         }
         KeyKind::EcP521 => {
             use p521::ecdsa::signature::hazmat::PrehashSigner;
-            let key = p521::ecdsa::SigningKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
-            let signature: p521::ecdsa::Signature = key
+            // A SecretKey, unlike a SigningKey, does not work out its
+            // public key, a multiplication as slow as signing in software.
+            let key = p521::SecretKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
+            let signed = use_engine.then(|| {
+                ecdsa_engine::sign::<p521::NistP521>(
+                    &key.to_nonzero_scalar(),
+                    digest,
+                    |k| engine.base_mul(kind, k),
+                    |point| p521::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            });
+            if let Some(Some(signature)) = signed {
+                return Ok(signature.to_bytes().to_vec());
+            }
+            let signature: p521::ecdsa::Signature = p521::ecdsa::SigningKey::from(&key)
                 .sign_prehash(digest)
                 .map_err(|_| ErrorCode::InvalidArgument)?;
             Ok(signature.to_bytes().to_vec())
@@ -576,11 +612,15 @@ mod tests {
             let secret = secret_of(0x42);
             let public = crate::objects::public_part(kind, &secret).unwrap();
             let digest = vec![0x17; len.min(MAX_DIGEST_LEN)];
-            let signature = ecdsa_sign(kind, &secret, &digest).unwrap();
+            let signature =
+                ecdsa_sign(kind, &secret, &digest, &mut TestRng::new(b"ecdsa")).unwrap();
             assert_eq!(signature.len(), 2 * len);
             assert!(verifies(kind, &public, &digest, &signature));
             // Deterministic: the same input signs the same way.
-            assert_eq!(ecdsa_sign(kind, &secret, &digest).unwrap(), signature);
+            assert_eq!(
+                ecdsa_sign(kind, &secret, &digest, &mut TestRng::new(b"ecdsa")).unwrap(),
+                signature
+            );
 
             let mut other_digest = digest.clone();
             other_digest[0] ^= 1;
@@ -590,6 +630,33 @@ mod tests {
             assert!(!verifies(kind, &public, &digest, &altered));
             let other = crate::objects::public_part(kind, &secret_of(0x43)).unwrap();
             assert!(!verifies(kind, &other, &digest, &signature));
+        }
+    }
+
+    /// The engine path makes the very signature software makes, and a wrong
+    /// or failing engine falls back to software.
+    #[test]
+    fn ecdsa_on_an_engine_signs_as_software_does() {
+        for (kind, len) in [(KeyKind::EcP384, 48), (KeyKind::EcP521, 66)] {
+            let mut secret = vec![0x5a; len];
+            if kind == KeyKind::EcP521 {
+                secret[0] = 1;
+            }
+            let public = crate::objects::public_part(kind, &secret).unwrap();
+            for digest_len in [20, 32, 48, 64] {
+                let digest = vec![digest_len as u8; digest_len];
+                let mut rng = TestRng::new(b"ecdsa");
+                let software = ecdsa_sign(kind, &secret, &digest, &mut rng).unwrap();
+                assert_eq!(rng.2, 0);
+                for engine in [Engine::Working, Engine::Wrong, Engine::Failing] {
+                    rng.1 = engine;
+                    rng.2 = 0;
+                    let signed = ecdsa_sign(kind, &secret, &digest, &mut rng).unwrap();
+                    assert_eq!(signed, software);
+                    assert!(verifies(kind, &public, &digest, &signed));
+                    assert_eq!(rng.2, 1);
+                }
+            }
         }
     }
 
@@ -603,7 +670,7 @@ mod tests {
         ));
         let digest = Sha384::digest(b"sample");
         assert_eq!(
-            ecdsa_sign(KeyKind::EcP384, &key, &digest).unwrap(),
+            ecdsa_sign(KeyKind::EcP384, &key, &digest, &mut TestRng::new(b"ecdsa")).unwrap(),
             hex(concat!(
                 "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c",
                 "81a648152e44acf96e36dd1e80fabe46",
@@ -617,16 +684,40 @@ mod tests {
     fn signing_checks_its_input() {
         let secret = [0x42; 48];
         let invalid = Err(ErrorCode::InvalidArgument);
-        assert_eq!(ecdsa_sign(KeyKind::EcP384, &secret, &[0; 19]), invalid);
-        assert_eq!(ecdsa_sign(KeyKind::EcP384, &secret, &[0; 65]), invalid);
+        assert_eq!(
+            ecdsa_sign(
+                KeyKind::EcP384,
+                &secret,
+                &[0; 19],
+                &mut TestRng::new(b"ecdsa")
+            ),
+            invalid
+        );
+        assert_eq!(
+            ecdsa_sign(
+                KeyKind::EcP384,
+                &secret,
+                &[0; 65],
+                &mut TestRng::new(b"ecdsa")
+            ),
+            invalid
+        );
         for kind in [KeyKind::Aes256, KeyKind::RetiredEcP256, KeyKind::Ed25519] {
             assert_eq!(
-                ecdsa_sign(kind, &[0x42; 32], &[0; 32]),
+                ecdsa_sign(kind, &[0x42; 32], &[0; 32], &mut TestRng::new(b"ecdsa")),
                 Err(ErrorCode::KeyTypeMismatch)
             );
         }
         // A longer digest than the curve is allowed, as PKCS#11 requires.
-        assert!(ecdsa_sign(KeyKind::EcP384, &secret, &[1; 64]).is_ok());
+        assert!(
+            ecdsa_sign(
+                KeyKind::EcP384,
+                &secret,
+                &[1; 64],
+                &mut TestRng::new(b"ecdsa")
+            )
+            .is_ok()
+        );
     }
 
     /// p521 before 0.14.1 could reuse a nonce for prehashes of 66 bytes or
@@ -636,10 +727,23 @@ mod tests {
     fn p521_refuses_digests_past_64_bytes() {
         let mut secret = [0x42; 66];
         secret[0] = 1;
-        assert!(ecdsa_sign(KeyKind::EcP521, &secret, &[1; 64]).is_ok());
+        assert!(
+            ecdsa_sign(
+                KeyKind::EcP521,
+                &secret,
+                &[1; 64],
+                &mut TestRng::new(b"ecdsa")
+            )
+            .is_ok()
+        );
         for len in [65, 66, 67, 132] {
             assert_eq!(
-                ecdsa_sign(KeyKind::EcP521, &secret, &vec![1; len]),
+                ecdsa_sign(
+                    KeyKind::EcP521,
+                    &secret,
+                    &vec![1; len],
+                    &mut TestRng::new(b"ecdsa")
+                ),
                 Err(ErrorCode::InvalidArgument)
             );
         }
@@ -773,6 +877,62 @@ mod tests {
                 result = result.wrapping_add(BoxedUint::one());
             }
             Some(Zeroizing::new(result.to_be_bytes().into_vec()))
+        }
+
+        fn has_base_mul(&self, _kind: KeyKind) -> bool {
+            self.1 != Engine::Absent
+        }
+
+        fn base_mul(&mut self, kind: KeyKind, k: &[u8]) -> Option<Vec<u8>> {
+            self.2 += 1;
+            // The scalar comes one bit longer than the group order.
+            let order_bits = if kind == KeyKind::EcP384 { 384 } else { 521 };
+            assert_eq!(k.len(), (order_bits + 1usize).div_ceil(8));
+            assert!(k[0] >> ((order_bits + 1) % 8).max(1) == 0 || (order_bits + 1) % 8 == 0);
+            match self.1 {
+                Engine::Failing => None,
+                Engine::Wrong => {
+                    // A point off the curve.
+                    let mut point = Self::base_point_times(kind, k);
+                    *point.last_mut().unwrap() ^= 1;
+                    Some(point)
+                }
+                _ => Some(Self::base_point_times(kind, k)),
+            }
+        }
+    }
+
+    impl TestRng {
+        /// k, reduced modulo the group order, times the base point.
+        fn base_point_times(kind: KeyKind, k: &[u8]) -> Vec<u8> {
+            use elliptic_curve::sec1::ToSec1Point;
+            let reduce = |order: &[u8]| {
+                let width = (k.len().max(order.len()) * 8) as u32;
+                let k = BoxedUint::from_be_slice(k, width).unwrap();
+                let n =
+                    crypto_bigint::NonZero::new(BoxedUint::from_be_slice(order, width).unwrap())
+                        .unwrap();
+                let r = k.rem(&n).to_be_bytes();
+                r[r.len() - order.len()..].to_vec()
+            };
+            let point = match kind {
+                KeyKind::EcP384 => {
+                    use elliptic_curve::Curve;
+                    let order = p384::NistP384::ORDER.to_be_bytes();
+                    let k = reduce(order.as_ref());
+                    let secret = p384::SecretKey::from_slice(&k).unwrap();
+                    secret.public_key().to_sec1_point(false).as_bytes().to_vec()
+                }
+                KeyKind::EcP521 => {
+                    use elliptic_curve::Curve;
+                    let order = p521::NistP521::ORDER.to_be_bytes();
+                    let k = reduce(&order.as_ref()[order.as_ref().len() - 66..]);
+                    let secret = p521::SecretKey::from_slice(&k).unwrap();
+                    secret.public_key().to_sec1_point(false).as_bytes().to_vec()
+                }
+                _ => unreachable!(),
+            };
+            point[1..].to_vec()
         }
     }
 

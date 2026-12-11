@@ -8,8 +8,9 @@ run both benchmarks.
 
 `nix run .#bench -- --device PATH --rounds 5 --keygen-rounds 2 --rsa 3072,4096`.
 Each time is the wall-clock time of one PKCS#11 call on the host, USB link
-included. RSA private operations and the primality screening in RSA key
-generation use the chip's public-key engine; everything else is software.
+included. RSA private operations, the primality screening in RSA key
+generation and the point multiplication in ECDSA signing use the chip's
+public-key engine; everything else is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
@@ -22,9 +23,9 @@ generation use the chip's public-key engine; everything else is software.
 | AES-GCM encrypt, 1 KiB | 5 | 4.1 ms | 4.1 ms | 4.2 ms | 242.4 KiB/s |
 | AES-GCM encrypt, 12 KiB | 5 | 28.3 ms | 28.4 ms | 28.4 ms | 422.5 KiB/s |
 | P-384 key generation | 2 | 154.0 ms | 154.0 ms | 154.0 ms |  |
-| P-384 ECDSA sign, 1 KiB | 5 | 307.4 ms | 307.4 ms | 307.4 ms |  |
+| P-384 ECDSA sign, 1 KiB | 5 | 21.3 ms | 21.3 ms | 21.3 ms |  |
 | P-521 key generation | 2 | 319.5 ms | 319.6 ms | 319.7 ms |  |
-| P-521 ECDSA sign, 1 KiB | 5 | 640.9 ms | 641.1 ms | 641.3 ms |  |
+| P-521 ECDSA sign, 1 KiB | 5 | 37.3 ms | 37.3 ms | 37.4 ms |  |
 | RSA-3072 key generation | 6 | 5.08 s | 5.64 s | 6.20 s |  |
 | RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 40 | 77.1 ms | 83.0 ms | 152.5 ms |  |
 | RSA-3072 PSS sign, SHA-256 | 40 | 77.6 ms | 83.4 ms | 148.6 ms |  |
@@ -52,7 +53,10 @@ The RSA sign and decrypt rows are from a second run of 40 rounds
 key. Their maximum is the one operation in 32 that makes a fresh pair. The RSA key
 generation rows are from a third run (`--only rsa --keygen-rounds 6`), after the
 engine began screening prime candidates. In software, at commit `1501486`, an
-RSA-3072 key took 28 s to 73 s and an RSA-4096 key 20 s to 4 minutes.
+RSA-3072 key took 28 s to 73 s and an RSA-4096 key 20 s to 4 minutes. The
+ECDSA rows are from a fourth run (`--only ecdsa,rsa --rounds 5`), after signing
+moved its point multiplication to the engine. In software, at commit `664aa29`,
+a signature took 306 ms on P-384 and 637 ms on P-521.
 
 With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
 3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 18 and 19 times
@@ -98,6 +102,26 @@ The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
   which the PKE pads to the next multiple of 256 bits. An RSA private operation
   done that way is two such halves. The token does not split the operation: it
   runs one exponentiation over the whole modulus, the last two rows.
+
+A later build of the same bench multiplies points on P-256, P-384 and P-521: the
+engine's point multiplication (k times a point, affine in and out) against the
+p256, p384 and p521 crates' `ProjectivePoint` multiplication. Every result matched.
+
+| curve | PKE median | software median | speedup |
+|---|---|---|---|
+| P-256 | 5 ms | 44 ms | 8.8 |
+| P-384 | 11 ms | 148 ms | 13.5 |
+| P-521 | 25 ms | 314 ms | 12.6 |
+
+- The engine's time follows the length of the scalar and, at 1 ms resolution,
+  nothing else: scalars of the same length with few or many bits set take the same
+  time.
+- The engine converts the curve's `a` in place when it converts a point, so the
+  curve is loaded again before every multiplication, and the MIMMCR register must
+  be 0. Loading a modulus after a longer one, or after another of the same length,
+  gives wrong answers unless the cores are reset first, which takes under 1 ms.
+- A scalar of 2n + 1, n the group order, gives a wrong point: the ladder passes
+  through n·G, the point at infinity, which the engine's formulas do not handle.
 - With a 1536-bit modulus and one base, a 1664-bit exponent took 12 ms whether it
   was random, had two bits set or had all bits set, and a 1109-bit exponent took
   8 ms. At this resolution the time follows the exponent's length and not its

@@ -169,8 +169,9 @@ standard input, and finds the device as the PKCS#11 module does.
 - The cryptography is from RustCrypto; [README.md](../README.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.
-- RSA private operations run on the chip's public-key engine, with padding and
-  blinding written for this project and reviewed by no one else. The engine's power
+- RSA private operations, and the nonce times the base point in ECDSA signing, run
+  on the chip's public-key engine, with padding, blinding and checks written for
+  this project and reviewed by no one else. The engine's power
   behaviour is not known, nor what it keeps inside between operations; the operands
   it is given are zeroed after each one.
 
