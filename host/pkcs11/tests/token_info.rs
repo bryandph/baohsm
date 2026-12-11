@@ -1040,6 +1040,32 @@ fn drives_the_emulated_token() {
         CKR_OK
     );
 
+    // Logging out ends every session's operations.
+    {
+        let mut mechanism = CK_MECHANISM {
+            mechanism: CKM_ECDSA_SHA384,
+            pParameter: ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        assert_eq!(
+            unsafe { list.C_SignInit.unwrap()(second, &mut mechanism, private) },
+            CKR_OK
+        );
+        let part = b"half a message";
+        let (data, len) = (part.as_ptr().cast_mut(), part.len() as CK_ULONG);
+        assert_eq!(
+            unsafe { list.C_SignUpdate.unwrap()(second, data, len) },
+            CKR_OK
+        );
+        assert_eq!(api.logout(session), CKR_OK);
+        let mut needed = 0;
+        assert_eq!(
+            unsafe { list.C_SignFinal.unwrap()(second, ptr::null_mut(), &mut needed) },
+            CKR_OPERATION_NOT_INITIALIZED
+        );
+        assert_eq!(api.login(session, CKU_USER, b"abcdef"), CKR_OK);
+    }
+
     // Destroying goes through the private key and needs a read-write session.
     let destroy = list.C_DestroyObject.unwrap();
     assert_eq!(unsafe { destroy(second, private) }, CKR_SESSION_READ_ONLY);

@@ -894,6 +894,13 @@ pub unsafe extern "C" fn C_Logout(session: CK_SESSION_HANDLE) -> CK_RV {
         if module.login.is_none() {
             return Err(CKR_USER_NOT_LOGGED_IN);
         }
+        // The login is the token's, so every session's operations end with
+        // it, along with anything they were holding.
+        for state in module.sessions.values_mut() {
+            state.found = None;
+            state.crypt = None;
+            state.sign = None;
+        }
         module.expect_ok(&Request::Logout)?;
         module.login = None;
         Ok(())
