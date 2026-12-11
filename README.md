@@ -93,6 +93,26 @@ cargo +1.98.0 xtask dabao \
 The UF2 files are left in `target/riscv32imac-unknown-xous-elf/release/`. For a board in
 OEM mode, and for flashing, see [DEVELOPMENT.md](DEVELOPMENT.md).
 
+Linux packages are built in Docker, with buildx:
+
+```sh
+scripts/package.sh [--platform linux/amd64,linux/arm64] [--test]
+```
+
+This builds the module and the `baohsm` command on AlmaLinux 8, so they need only
+glibc 2.28 or later (RHEL 8, Debian 11, Ubuntu 20.04 and newer), and packages them
+with nfpm into `dist/` as `baohsm_<version>-1_<arch>.deb` and
+`baohsm-<version>-1.<arch>.rpm`. The module goes where each distribution keeps
+PKCS#11 modules: `/usr/lib/<triplet>/pkcs11/libbaohsm_pkcs11.so` in the `.deb`,
+`/usr/lib64/pkcs11/libbaohsm_pkcs11.so` in the `.rpm`; the command goes in
+`/usr/bin`. The packages do not register the module with p11-kit, so only programs
+told its path load it. `--test` installs each package on Debian 12, Ubuntu 24.04,
+AlmaLinux 8 and Fedora and loads the module with `pkcs11-tool`. The maintainer
+field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage.
+
+To reach the board, the user running the application needs access to its serial
+device, usually through the `dialout` group.
+
 ## ENVIRONMENT
 
 - `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`.
@@ -107,7 +127,8 @@ OEM mode, and for flashing, see [DEVELOPMENT.md](DEVELOPMENT.md).
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
 - `host/tool/`: the `baohsm` command, for backups.
-- `scripts/`: the interoperability test and the benchmark.
+- `scripts/`: the interoperability test, the benchmark and the Linux packaging.
+- `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.
 
 ## TRANSPARENCY

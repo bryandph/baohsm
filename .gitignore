@@ -3,6 +3,7 @@
 
 target
 result
+dist
 .direnv
 .devenv
 .pre-commit-config.yaml

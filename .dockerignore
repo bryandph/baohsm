@@ -1,0 +1,13 @@
+# Only what the Linux packages are built from. target/ alone is gigabytes.
+*
+!Cargo.toml
+!Cargo.lock
+!proto
+!device/core
+!device/emu
+!host
+!README.md
+!LICENSE
+!docs
+!packaging
+**/target

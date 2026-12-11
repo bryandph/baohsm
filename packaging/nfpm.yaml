@@ -1,0 +1,62 @@
+# The baohsm package: the PKCS#11 module and the baohsm command. Used by
+# packaging/Dockerfile, which fills in @DEB_LIBDIR@ and sets ARCH, VERSION,
+# MAINTAINER and HOMEPAGE.
+name: baohsm
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: 1
+section: admin
+maintainer: ${MAINTAINER}
+description: |-
+  PKCS#11 module for the baohsm hardware security module
+  baohsm is an open hardware security module on a Baochip-1x Dabao board.
+  This package holds the PKCS#11 module that applications load to use its
+  token, and the baohsm command, which backs up and restores its keys.
+  Research-grade: unaudited, and not for use outside a lab.
+vendor: baohsm
+homepage: ${HOMEPAGE}
+license: Apache-2.0
+
+contents:
+  - src: build/libbaohsm_pkcs11.so
+    dst: "@DEB_LIBDIR@/pkcs11/libbaohsm_pkcs11.so"
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: build/libbaohsm_pkcs11.so
+    dst: /usr/lib64/pkcs11/libbaohsm_pkcs11.so
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: build/baohsm
+    dst: /usr/bin/baohsm
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/baohsm/README.md
+    type: doc
+  - src: docs/pkcs11.md
+    dst: /usr/share/doc/baohsm/pkcs11.md
+    type: doc
+  - src: docs/protocol.md
+    dst: /usr/share/doc/baohsm/protocol.md
+    type: doc
+  - src: docs/token.md
+    dst: /usr/share/doc/baohsm/token.md
+    type: doc
+  - src: LICENSE
+    dst: /usr/share/licenses/baohsm/LICENSE
+    packager: rpm
+    type: license
+  - src: LICENSE
+    dst: /usr/share/doc/baohsm/copyright
+    packager: deb
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+  rpm:
+    depends:
+      - glibc >= 2.28
