@@ -9,8 +9,8 @@ run both benchmarks.
 `nix run .#bench -- --device PATH --rounds 5 --keygen-rounds 2 --rsa 3072,4096`.
 Each time is the wall-clock time of one PKCS#11 call on the host, USB link
 included. RSA private operations, the primality screening in RSA key
-generation and the point multiplication in ECDSA signing use the chip's
-public-key engine; everything else is software.
+generation, and the point multiplication in ECDSA signing and in working out
+an EC public key use the chip's public-key engine; everything else is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
@@ -22,9 +22,9 @@ public-key engine; everything else is software.
 | AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.2 ms | 29.1 KiB/s |
 | AES-GCM encrypt, 1 KiB | 5 | 4.1 ms | 4.1 ms | 4.2 ms | 242.4 KiB/s |
 | AES-GCM encrypt, 12 KiB | 5 | 28.3 ms | 28.4 ms | 28.4 ms | 422.5 KiB/s |
-| P-384 key generation | 2 | 154.0 ms | 154.0 ms | 154.0 ms |  |
+| P-384 key generation | 4 | 16.9 ms | 17.0 ms | 17.2 ms |  |
 | P-384 ECDSA sign, 1 KiB | 5 | 21.3 ms | 21.3 ms | 21.3 ms |  |
-| P-521 key generation | 2 | 319.5 ms | 319.6 ms | 319.7 ms |  |
+| P-521 key generation | 4 | 30.6 ms | 30.8 ms | 31.0 ms |  |
 | P-521 ECDSA sign, 1 KiB | 5 | 37.3 ms | 37.3 ms | 37.4 ms |  |
 | RSA-3072 key generation | 6 | 5.08 s | 5.64 s | 6.20 s |  |
 | RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 40 | 77.1 ms | 83.0 ms | 152.5 ms |  |
@@ -56,7 +56,9 @@ engine began screening prime candidates. In software, at commit `1501486`, an
 RSA-3072 key took 28 s to 73 s and an RSA-4096 key 20 s to 4 minutes. The
 ECDSA rows are from a fourth run (`--only ecdsa,rsa --rounds 5`), after signing
 moved its point multiplication to the engine. In software, at commit `664aa29`,
-a signature took 306 ms on P-384 and 637 ms on P-521.
+a signature took 306 ms on P-384 and 637 ms on P-521. The EC key generation
+rows are from a fifth run (`--only ecdsa --keygen-rounds 4`), after the public
+key moved to the engine; in software a key took 154 ms and 320 ms.
 
 With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
 3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 18 and 19 times

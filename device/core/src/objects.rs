@@ -76,17 +76,48 @@ pub fn secret_len(kind: KeyKind) -> usize {
 /// `None` means the secret is not a valid private key of that kind, or the
 /// kind is one the device no longer supports.
 pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
+    public_part_on(kind, secret, &mut crate::rsa_engine::NoEngine)
+}
+
+/// [`public_part`], with an EC key's point multiplied on `engine` when it
+/// can, and in software otherwise or when that fails.
+pub fn public_part_on(
+    kind: KeyKind,
+    secret: &[u8],
+    engine: &mut dyn crate::rsa_engine::ModExp,
+) -> Option<Vec<u8>> {
+    let use_engine = engine.has_base_mul(kind);
     match kind {
         KeyKind::Aes256 => (secret.len() == secret_len(kind)).then(Vec::new),
         KeyKind::RetiredEcP256 => None,
         KeyKind::EcP384 => {
             use p384::elliptic_curve::sec1::ToSec1Point;
             let key = p384::SecretKey::from_slice(secret).ok()?;
+            let on_engine = use_engine.then(|| {
+                crate::ecdsa_engine::public_key::<p384::NistP384>(
+                    &key.to_nonzero_scalar(),
+                    |k| engine.base_mul(kind, k),
+                    |point| p384::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            });
+            if let Some(Some(public)) = on_engine {
+                return Some(public);
+            }
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
         }
         KeyKind::EcP521 => {
             use p521::elliptic_curve::sec1::ToSec1Point;
             let key = p521::SecretKey::from_slice(secret).ok()?;
+            let on_engine = use_engine.then(|| {
+                crate::ecdsa_engine::public_key::<p521::NistP521>(
+                    &key.to_nonzero_scalar(),
+                    |k| engine.base_mul(kind, k),
+                    |point| p521::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            });
+            if let Some(Some(public)) = on_engine {
+                return Some(public);
+            }
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
         }
         KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
@@ -218,6 +249,7 @@ impl ObjectStore {
         &mut self,
         keystore: &mut K,
         key: &TokenKey,
+        engine: &mut dyn crate::rsa_engine::ModExp,
     ) -> Result<(), ErrorCode> {
         if self.indexed {
             return Ok(());
@@ -243,7 +275,7 @@ impl ObjectStore {
             extent += blocks;
             // A key of a kind the device no longer supports is not listed,
             // and its blocks are free.
-            let Some(public) = public_part(record.kind, &record.secret) else {
+            let Some(public) = public_part_on(record.kind, &record.secret, engine) else {
                 continue;
             };
             entries.push(Entry {

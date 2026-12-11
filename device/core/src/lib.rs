@@ -530,7 +530,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         }
         let token_key = self.verify_pin(role, pin)?;
         if role == Role::User {
-            self.objects.unlock(&mut self.keystore, &token_key)?;
+            self.objects.unlock(
+                &mut self.keystore,
+                &token_key,
+                &mut PlatformRng(&mut self.platform),
+            )?;
         }
         self.login = Some(role);
         self.token_key = Some(token_key);
@@ -593,7 +597,8 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 if kind == KeyKind::EcP521 {
                     secret[0] &= 1;
                 }
-                public = objects::public_part(kind, &secret);
+                public =
+                    objects::public_part_on(kind, &secret, &mut PlatformRng(&mut self.platform));
                 if public.is_some() {
                     break;
                 }
@@ -736,7 +741,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     /// first.
     fn index_keys(&mut self) -> Result<(), ErrorCode> {
         let token_key = self.require_officer()?.clone();
-        self.objects.unlock(&mut self.keystore, &token_key)
+        self.objects.unlock(
+            &mut self.keystore,
+            &token_key,
+            &mut PlatformRng(&mut self.platform),
+        )
     }
 
     fn set_backup_passphrase(&mut self, old: &[u8], new: &[u8]) -> Result<Response, ErrorCode> {

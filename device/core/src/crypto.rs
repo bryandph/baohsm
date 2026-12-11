@@ -660,6 +660,29 @@ mod tests {
         }
     }
 
+    /// An EC public key worked out on an engine is the one software works
+    /// out, and a wrong or failing engine falls back to software.
+    #[test]
+    fn ec_public_keys_on_an_engine_match_software() {
+        for (kind, len) in [(KeyKind::EcP384, 48), (KeyKind::EcP521, 66)] {
+            for fill in [0x01, 0x5a, 0x7f] {
+                let mut secret = vec![fill; len];
+                if kind == KeyKind::EcP521 {
+                    secret[0] = 1;
+                }
+                let software = crate::objects::public_part(kind, &secret).unwrap();
+                let mut rng = TestRng::new(b"ec public");
+                for engine in [Engine::Working, Engine::Wrong, Engine::Failing] {
+                    rng.1 = engine;
+                    rng.2 = 0;
+                    let public = crate::objects::public_part_on(kind, &secret, &mut rng);
+                    assert_eq!(public.as_deref(), Some(&software[..]));
+                    assert_eq!(rng.2, 1);
+                }
+            }
+        }
+    }
+
     /// RFC 6979 appendix A.2.6: P-384, SHA-384, message "sample".
     #[test]
     fn matches_the_rfc_6979_vector() {

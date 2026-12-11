@@ -1,5 +1,5 @@
-//! ECDSA signatures whose point multiplication the platform does, for a chip
-//! with a public-key engine.
+//! ECDSA signatures and EC public keys whose point multiplication the
+//! platform does, for a chip with a public-key engine.
 //!
 //! The signature is the one the `ecdsa` crate makes: the same RFC 6979
 //! nonce and the same arithmetic modulo the group order, here in software.
@@ -55,6 +55,35 @@ fn fixed_length<C: EcdsaCurve + CurveArithmetic>(k: &NonZeroScalar<C>) -> Zeroiz
     Zeroizing::new(bytes[bytes.len() - len..].to_vec())
 }
 
+/// `k` times the base point, worked out by `base_mul`, as an uncompressed
+/// SEC1 point. `None` if `base_mul` fails or its point is not on the curve,
+/// as `on_curve` judges an uncompressed SEC1 point.
+fn base_point_times<C: EcdsaCurve + CurveArithmetic>(
+    k: &NonZeroScalar<C>,
+    base_mul: &mut impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    on_curve: &impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    let field = FieldBytes::<C>::default().len();
+    let point = base_mul(&fixed_length(k))?;
+    if point.len() != 2 * field {
+        return None;
+    }
+    let mut sec1 = Vec::with_capacity(1 + point.len());
+    sec1.push(4);
+    sec1.extend_from_slice(&point);
+    on_curve(&sec1).then_some(sec1)
+}
+
+/// The public key of `d`, as an uncompressed SEC1 point, with `base_mul`
+/// multiplying the base point; `None` as for signing.
+pub fn public_key<C: EcdsaCurve + CurveArithmetic>(
+    d: &NonZeroScalar<C>,
+    mut base_mul: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    on_curve: impl Fn(&[u8]) -> bool,
+) -> Option<Vec<u8>> {
+    base_point_times(d, &mut base_mul, &on_curve)
+}
+
 /// Signs `digest` with `d`, as `ecdsa::hazmat::sign_prehashed_rfc6979` does
 /// with no added data, with `base_mul` multiplying the base point.
 /// `on_curve` checks an uncompressed SEC1 point. `None` if `base_mul` fails
@@ -79,17 +108,8 @@ where
         let Some(k) = NonZeroScalar::<C>::from_repr(k).into_option() else {
             continue;
         };
-        let point = base_mul(&fixed_length(&k))?;
-        if point.len() != 2 * field {
-            return None;
-        }
-        let mut sec1 = Vec::with_capacity(1 + point.len());
-        sec1.push(4);
-        sec1.extend_from_slice(&point);
-        if !on_curve(&sec1) {
-            return None;
-        }
-        let r = x_scalar::<C>(&point[..field]);
+        let point = base_point_times(&k, &mut base_mul, &on_curve)?;
+        let r = x_scalar::<C>(&point[1..1 + field]);
         let z = digest_scalar::<C>(digest);
         let s = *k.invert() * (z + r * d.as_ref());
         if let Ok(signature) = Signature::from_scalars(r, s) {

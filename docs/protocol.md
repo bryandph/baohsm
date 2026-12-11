@@ -164,7 +164,8 @@ P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's fie
 The per-signature nonce is derived from the key and the digest (RFC 6979). A
 signature takes 21 ms with P-384 and 37 ms with P-521 on a Dabao, the nonce times the
 base point being worked out on the chip's public-key engine; in software, which is
-used if the engine is not working, it takes 0.31 s and 0.64 s.
+used if the engine is not working, it takes 0.31 s and 0.64 s. Making a key takes
+17 ms and 31 ms, or 0.15 s and 0.32 s in software.
 
 **RSA.** Keys are 3072 or 4096 bits with public exponent 65537. Making one takes
 5 to 7 s for 3072 bits on a Dabao and 10 to 17 s for 4096, with the chip's public-key

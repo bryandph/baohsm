@@ -166,7 +166,9 @@ the signature is the one software makes. The engine is given k + n or k + 2n,
 whichever is one bit longer than the group order n, so its time is the same for
 every nonce. The point it returns must lie on the curve, and the engine must get a
 known answer on each curve at start-up; otherwise the signature is made in
-software. The nonce, which is secret, passes through the engine.
+software. The nonce, which is secret, passes through the engine. An EC key's
+public key, when the key is made and when the stored keys are read after power
+comes up, is worked out the same way, with the secret key on the engine.
 
 RSA key generation uses the engine to turn down composite candidates (a Fermat test
 to base 2); every candidate it lets through is then tested in software, as the rsa

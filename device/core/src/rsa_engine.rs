@@ -27,6 +27,19 @@ use rsa::rand_core::TryCryptoRng;
 use sha2::Digest;
 use zeroize::Zeroizing;
 
+/// No engine: everything is done in software.
+pub struct NoEngine;
+
+impl ModExp for NoEngine {
+    fn has_mod_exp(&self) -> bool {
+        false
+    }
+
+    fn mod_exp(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
+}
+
 /// A modular exponentiation done outside this crate.
 pub trait ModExp {
     /// Whether [`ModExp::mod_exp`] can work at all.
