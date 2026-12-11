@@ -128,6 +128,7 @@ device, usually through the `dialout` group.
 - `host/pkcs11/`: the PKCS#11 module.
 - `host/tool/`: the `baohsm` command, for backups.
 - `scripts/`: the interoperability test, the benchmark and the Linux packaging.
+- `BENCHMARK.md`: times measured on a Dabao.
 - `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.
 

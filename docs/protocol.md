@@ -164,8 +164,9 @@ P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's fie
 The per-signature nonce is derived from the key and the digest (RFC 6979).
 
 **RSA.** Keys are 3072 or 4096 bits with public exponent 65537. Making one takes
-about a minute for 3072 bits on a Dabao and several minutes for 4096, and a private
-operation takes 1 to 3 seconds. `RsaPkcs1Sign` pads `data` as RSASSA-PKCS1-v1_5
+40 to 80 s for 3072 bits on a Dabao and 2 to 8 minutes for 4096; the time varies with
+how long the search for primes runs. A private operation takes 1.5 s with a 3072-bit
+key and 3.2 s with a 4096-bit one. `RsaPkcs1Sign` pads `data` as RSASSA-PKCS1-v1_5
 (RFC 8017) and signs it; the host supplies the `DigestInfo`, or any data at least 11
 bytes shorter than the key. `RsaPssSign` signs a digest of the named hash with
 RSASSA-PSS, MGF1 on the same hash and a fresh salt of `salt_len` bytes; SHA-1 is

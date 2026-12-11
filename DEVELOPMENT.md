@@ -82,7 +82,7 @@ three sizes, and key generation and signing or decryption with every key type. I
 plain Python with ctypes and needs no packages. Each time is the wall-clock time of
 the PKCS#11 call, link included. The table gives the number of runs, the minimum,
 median, mean, maximum and standard deviation, and for random bytes and AES-GCM the
-throughput at the median.
+throughput at the median. `BENCHMARK.md` has the times measured on a Dabao.
 
 - Without `--device` it starts an emulator with a new token; the emulator's times
   are the host's, not the chip's. With `--device`, or `BAOHSM_DEVICE` set, it uses
@@ -91,8 +91,8 @@ throughput at the median.
 - `--rounds` (default 10) is the number of timed runs of each operation, after one
   untimed run. `--keygen-rounds` (default 3) is the number of keys of each kind it
   makes and destroys; RSA keys get no untimed run.
-- `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes about a minute
-  on a Dabao and each RSA-4096 key 5 to 8 minutes, so
+- `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes 40 to 80 s
+  on a Dabao and each RSA-4096 key 2 to 8 minutes, so
   `--rsa 3072,4096 --keygen-rounds 1` is the shortest run that times both.
 - `--only` takes a comma-separated list of `session`, `aes`, `ecdsa`, `rsa`,
   `ed25519` and `mldsa`. `--json FILE` writes every time as well.
@@ -119,6 +119,12 @@ upstream `dev` plus
   the buffer holds; without that a request of 4,096 bytes or more panics.
 - `keystore-oem-collateral`, which mixes the collateral keys into the keystore master
   key in OEM mode and leaves it unchanged otherwise.
+- `bao1x-pke-clock`, which gives the public-key engine a clock it can run on. The
+  engine's clock comes from PLL1 through a gate that only drops ticks, and PLL1 was
+  left at the 2.1 GHz VCO, ten times what the engine is good for: it hung or
+  returned at random. The loader's clock setup now divides PLL1 to 200 MHz or less
+  (175 MHz on a Dabao) and leaves the gate open. A clock operation in the HAL
+  service reads the gate, the PLL dividers and the measured frequency.
 
 Build variants:
 
@@ -127,6 +133,10 @@ Build variants:
   into the boot loader.
 - `build-xous --features self-test`: runs a fixed list of requests against keys held
   in memory and logs each one's time and free RAM.
+- `build-xous --features pke-bench`, or `nix build .#uf2-oem-test-pke-bench`: times
+  modular exponentiation on the chip's public-key engine against crypto-bigint,
+  checking every result, and whether the time depends on the exponent. Measurement
+  only; the token does not use the engine. `BENCHMARK.md` has its results.
 
 ## BOARD IMAGES
 
