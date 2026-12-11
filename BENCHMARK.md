@@ -38,11 +38,11 @@ an EC public key use the chip's public-key engine; everything else is software.
 | Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.2 ms | 36.3 ms |  |
 | Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.3 ms | 39.3 ms |  |
 | ML-DSA-44 key generation | 2 | 52.6 ms | 52.6 ms | 52.6 ms |  |
-| ML-DSA-44 sign, 1 KiB | 5 | 63.8 ms | 80.1 ms | 259.3 ms |  |
+| ML-DSA-44 sign, 1 KiB | 10 | 41.4 ms | 65.7 ms | 106.3 ms |  |
 | ML-DSA-65 key generation | 2 | 83.3 ms | 83.3 ms | 83.4 ms |  |
-| ML-DSA-65 sign, 1 KiB | 5 | 142.4 ms | 186.7 ms | 472.3 ms |  |
+| ML-DSA-65 sign, 1 KiB | 10 | 33.8 ms | 99.5 ms | 450.5 ms |  |
 | ML-DSA-87 key generation | 2 | 132.2 ms | 132.2 ms | 132.3 ms |  |
-| ML-DSA-87 sign, 1 KiB | 5 | 153.6 ms | 215.6 ms | 309.3 ms |  |
+| ML-DSA-87 sign, 1 KiB | 10 | 46.4 ms | 108.6 ms | 295.1 ms |  |
 
 AES-GCM decryption takes the same time as encryption, and destroying a key takes
 2.2 to 6.2 ms. RSA key generation varies with how long the search for primes runs,
@@ -58,7 +58,11 @@ ECDSA rows are from a fourth run (`--only ecdsa,rsa --rounds 5`), after signing
 moved its point multiplication to the engine. In software, at commit `664aa29`,
 a signature took 306 ms on P-384 and 637 ms on P-521. The EC key generation
 rows are from a fifth run (`--only ecdsa --keygen-rounds 4`), after the public
-key moved to the engine; in software a key took 154 ms and 320 ms.
+key moved to the engine; in software a key took 154 ms and 320 ms. The ML-DSA
+signing rows are from a sixth run (`--only mldsa --rounds 10`), after the token
+began keeping expanded ML-DSA keys between signatures; the first signature with
+each key includes the expansion. Expanding the key for every signature, at commit
+`9d47d79`, the medians of five were 80 ms, 187 ms and 216 ms.
 
 With RSA in software, at commit `d6baced`, a private operation took 1.51 s with a
 3072-bit key and 3.15 s with a 4096-bit one: the engine makes them 18 and 19 times
@@ -160,8 +164,9 @@ the mean of the runs shown.
   token's 28.4 ms for the same call leaves about 14 ms for the link. The chip's AES
   engine does ECB, CBC, CTR, CFB and OFB but not GCM, so it could take over at most
   the counter mode.
-- The token expands an ML-DSA key from its seed for every signature, so a signature
-  costs the expansion and the signing together. The expansion is mostly SHAKE128
+- At commit `9d47d79` the token expanded an ML-DSA key from its seed for every
+  signature, so a signature cost the expansion and the signing together; it now
+  keeps the expanded keys it last signed with. The expansion is mostly SHAKE128
   making the matrix A. Signing takes a varying number of attempts; the signing rows
   are from 20 signatures of one message with fresh randomness.
 - The hash engine has one fixed SHA-3 setting and the public-key engine works on

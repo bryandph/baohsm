@@ -193,7 +193,11 @@ message of up to 12 KiB goes in one `MlDsaSign`. A longer one goes as
 so length is unlimited. It holds one such operation at a time; starting another drops
 the first, and the operation ends with the login. The context string is up to 255
 bytes. Every signature mixes in 32 fresh random bytes; deterministic signing is not
-offered.
+offered. While someone is logged in, the device keeps the keys it last signed with
+in their expanded form, up to about 160 KiB of them, which saves 39 to 107 ms on
+each later signature with the same key; it forgets them at logout and whenever a key
+is destroyed. A signature takes a varying number of attempts: on a Dabao the median
+is 66 ms, 100 ms and 109 ms for ML-DSA-44, 65 and 87, and a few take 300 to 450 ms.
 
 `MlDsaSignMu` signs a value the host has already computed: mu, the 64-byte hash FIPS
 204 makes of the public key, the context and the message,

@@ -472,32 +472,114 @@ impl TryRng for GivenRandomness<'_> {
 
 impl TryCryptoRng for GivenRandomness<'_> {}
 
-fn ml_dsa_sign_for<P: MlDsaParams>(
-    seed: &ml_dsa::Seed,
+fn ml_dsa_sign_with<P: MlDsaParams>(
+    key: &ml_dsa::ExpandedSigningKey<P>,
     mu: &[u8; 64],
     randomness: &[u8; 32],
 ) -> Result<Vec<u8>, ErrorCode> {
-    ml_dsa::SigningKey::<P>::from_seed(seed)
-        .expanded_key()
-        .sign_mu_randomized(&(*mu).into(), &mut GivenRandomness(Some(randomness)))
+    key.sign_mu_randomized(&(*mu).into(), &mut GivenRandomness(Some(randomness)))
         .map(|signature| signature.encode().to_vec())
         .map_err(|_| ErrorCode::Device)
 }
 
-/// Signs a finished [`MlDsaMessage`]. `randomness` must be fresh for every
-/// signature.
-pub fn ml_dsa_sign(
-    kind: KeyKind,
-    seed: &[u8],
-    mu: &[u8; 64],
-    randomness: &[u8; 32],
-) -> Result<Vec<u8>, ErrorCode> {
-    let seed = ml_dsa::Seed::try_from(seed).map_err(|_| ErrorCode::Device)?;
-    match kind {
-        KeyKind::MlDsa44 => ml_dsa_sign_for::<MlDsa44>(&seed, mu, randomness),
-        KeyKind::MlDsa65 => ml_dsa_sign_for::<MlDsa65>(&seed, mu, randomness),
-        KeyKind::MlDsa87 => ml_dsa_sign_for::<MlDsa87>(&seed, mu, randomness),
-        _ => Err(ErrorCode::KeyTypeMismatch),
+/// An ML-DSA key with its expanded form, as signing uses it.
+enum ExpandedMlDsa {
+    MlDsa44(ml_dsa::SigningKey<MlDsa44>),
+    MlDsa65(ml_dsa::SigningKey<MlDsa65>),
+    MlDsa87(ml_dsa::SigningKey<MlDsa87>),
+}
+
+impl ExpandedMlDsa {
+    fn new(kind: KeyKind, seed: &ml_dsa::Seed) -> Result<Self, ErrorCode> {
+        Ok(match kind {
+            KeyKind::MlDsa44 => Self::MlDsa44(ml_dsa::SigningKey::<MlDsa44>::from_seed(seed)),
+            KeyKind::MlDsa65 => Self::MlDsa65(ml_dsa::SigningKey::<MlDsa65>::from_seed(seed)),
+            KeyKind::MlDsa87 => Self::MlDsa87(ml_dsa::SigningKey::<MlDsa87>::from_seed(seed)),
+            _ => return Err(ErrorCode::KeyTypeMismatch),
+        })
+    }
+
+    fn kind(&self) -> KeyKind {
+        match self {
+            Self::MlDsa44(_) => KeyKind::MlDsa44,
+            Self::MlDsa65(_) => KeyKind::MlDsa65,
+            Self::MlDsa87(_) => KeyKind::MlDsa87,
+        }
+    }
+
+    /// Bytes of memory it takes, about. The key keeps its expanded form and
+    /// its public key, which holds a second copy of the matrix A, on the
+    /// heap; together they come to about twice the expanded form.
+    fn size(&self) -> usize {
+        match self {
+            Self::MlDsa44(_) => 2 * size_of::<ml_dsa::ExpandedSigningKey<MlDsa44>>(),
+            Self::MlDsa65(_) => 2 * size_of::<ml_dsa::ExpandedSigningKey<MlDsa65>>(),
+            Self::MlDsa87(_) => 2 * size_of::<ml_dsa::ExpandedSigningKey<MlDsa87>>(),
+        }
+    }
+
+    fn sign(&self, mu: &[u8; 64], randomness: &[u8; 32]) -> Result<Vec<u8>, ErrorCode> {
+        match self {
+            Self::MlDsa44(key) => ml_dsa_sign_with(key.expanded_key(), mu, randomness),
+            Self::MlDsa65(key) => ml_dsa_sign_with(key.expanded_key(), mu, randomness),
+            Self::MlDsa87(key) => ml_dsa_sign_with(key.expanded_key(), mu, randomness),
+        }
+    }
+}
+
+/// Memory for expanded ML-DSA keys, at about 48, 68 and 92 KiB a key: three
+/// ML-DSA-44 keys, two ML-DSA-65 keys, or an ML-DSA-87 key and an ML-DSA-44.
+const ML_DSA_KEPT_BYTES: usize = 160 * 1024;
+
+/// The ML-DSA keys last signed with, expanded. Expanding a key from its
+/// seed takes 39 to 107 ms on the chip, about as long as signing itself.
+/// Each is kept with its handle and seed, and found only by both; the most
+/// recently used is last. The ml-dsa crate zeroes a key when it is dropped.
+#[derive(Default)]
+pub struct MlDsaKeys(Vec<(u32, Zeroizing<[u8; 32]>, ExpandedMlDsa)>);
+
+impl MlDsaKeys {
+    /// Forgets every key, as at logout or when a key is destroyed.
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Signs a finished [`MlDsaMessage`] with the key `handle` names, whose
+    /// seed is `seed`. `randomness` must be fresh for every signature.
+    pub fn sign(
+        &mut self,
+        handle: u32,
+        kind: KeyKind,
+        seed: &[u8],
+        mu: &[u8; 64],
+        randomness: &[u8; 32],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        use elliptic_curve::subtle::ConstantTimeEq;
+        let seed: Zeroizing<[u8; 32]> =
+            Zeroizing::new(seed.try_into().map_err(|_| ErrorCode::Device)?);
+        let found = self.0.iter().position(|(kept, kept_seed, key)| {
+            *kept == handle && key.kind() == kind && bool::from(kept_seed.ct_eq(&*seed))
+        });
+        let entry = match found {
+            Some(at) => self.0.remove(at),
+            None => {
+                let expanded = ExpandedMlDsa::new(kind, &ml_dsa::Seed::from(*seed))?;
+                (handle, seed, expanded)
+            }
+        };
+        let signature = entry.2.sign(mu, randomness);
+        self.0.push(entry);
+        while self.0.iter().map(|(_, _, key)| key.size()).sum::<usize>() > ML_DSA_KEPT_BYTES
+            && self.0.len() > 1
+        {
+            self.0.remove(0);
+        }
+        signature
+    }
+
+    #[cfg(test)]
+    fn handles(&self) -> Vec<u32> {
+        self.0.iter().map(|(handle, ..)| *handle).collect()
     }
 }
 
@@ -770,6 +852,77 @@ mod tests {
                 Err(ErrorCode::InvalidArgument)
             );
         }
+    }
+
+    /// Signs with a fresh cache, so the key is expanded for this signature.
+    fn ml_dsa_sign(
+        kind: KeyKind,
+        seed: &[u8],
+        mu: &[u8; 64],
+        randomness: &[u8; 32],
+    ) -> Result<Vec<u8>, ErrorCode> {
+        MlDsaKeys::default().sign(1, kind, seed, mu, randomness)
+    }
+
+    /// A kept key signs as a fresh one does, is found only by its handle and
+    /// seed together, and the oldest go when memory runs short.
+    #[test]
+    fn ml_dsa_keys_are_kept_within_bounds() {
+        let mu = [0x33; 64];
+        let mut keys = MlDsaKeys::default();
+        let seed = [0x24u8; 32];
+        let fresh = ml_dsa_sign(KeyKind::MlDsa65, &seed, &mu, &[5; 32]).unwrap();
+        assert_eq!(
+            keys.sign(7, KeyKind::MlDsa65, &seed, &mu, &[5; 32])
+                .unwrap(),
+            fresh
+        );
+        assert_eq!(
+            keys.sign(7, KeyKind::MlDsa65, &seed, &mu, &[5; 32])
+                .unwrap(),
+            fresh
+        );
+        assert_eq!(keys.handles(), [7]);
+
+        // The same handle with another seed is another key.
+        let other = [0x25u8; 32];
+        let expected = ml_dsa_sign(KeyKind::MlDsa65, &other, &mu, &[5; 32]).unwrap();
+        assert_eq!(
+            keys.sign(7, KeyKind::MlDsa65, &other, &mu, &[5; 32])
+                .unwrap(),
+            expected
+        );
+        assert_eq!(keys.handles(), [7, 7]);
+
+        // Two ML-DSA-65 keys fit; a third pushes out the least recently used.
+        keys.sign(8, KeyKind::MlDsa65, &seed, &mu, &[5; 32])
+            .unwrap();
+        assert_eq!(keys.handles(), [7, 8]);
+        keys.sign(7, KeyKind::MlDsa65, &other, &mu, &[5; 32])
+            .unwrap();
+        assert_eq!(keys.handles(), [8, 7]);
+        // An ML-DSA-87 key leaves no room for an ML-DSA-65 key, but does
+        // for an ML-DSA-44 key.
+        keys.sign(9, KeyKind::MlDsa87, &seed, &mu, &[5; 32])
+            .unwrap();
+        assert_eq!(keys.handles(), [9]);
+        keys.sign(1, KeyKind::MlDsa44, &seed, &mu, &[5; 32])
+            .unwrap();
+        assert_eq!(keys.handles(), [9, 1]);
+        keys.sign(2, KeyKind::MlDsa44, &other, &mu, &[5; 32])
+            .unwrap();
+        keys.sign(3, KeyKind::MlDsa44, &[0x26; 32], &mu, &[5; 32])
+            .unwrap();
+        assert_eq!(keys.handles(), [1, 2, 3]);
+        keys.clear();
+        assert!(keys.handles().is_empty());
+        let sizes = [
+            size_of::<ml_dsa::ExpandedSigningKey<MlDsa44>>(),
+            size_of::<ml_dsa::ExpandedSigningKey<MlDsa65>>(),
+            size_of::<ml_dsa::ExpandedSigningKey<MlDsa87>>(),
+        ];
+        // The expanded forms alone, in KiB.
+        assert_eq!(sizes.map(|size| size / 1024), [24, 34, 46]);
     }
 
     fn sign_whole(

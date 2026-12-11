@@ -97,6 +97,8 @@ pub struct Hsm<P, K> {
     token_key: Option<TokenKey>,
     /// RSA blinding pairs, kept while someone is logged in.
     blinding: rsa_engine::Blinding,
+    /// Expanded ML-DSA keys, kept while someone is logged in.
+    ml_dsa_keys: crypto::MlDsaKeys,
     /// A message being signed in parts. Ends with the login.
     signing: Option<Signing>,
     /// A backup being read or written. Ends with the login.
@@ -122,6 +124,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             login: None,
             token_key: None,
             blinding: rsa_engine::Blinding::default(),
+            ml_dsa_keys: crypto::MlDsaKeys::default(),
             signing: None,
             transfer: None,
         }
@@ -137,6 +140,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.login = None;
         self.token_key = None;
         self.blinding.clear();
+        self.ml_dsa_keys.clear();
         self.signing = None;
         self.transfer = None;
     }
@@ -678,7 +682,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.platform
             .fill_random(&mut randomness[..])
             .map_err(|_| ErrorCode::Device)?;
-        crypto::ml_dsa_sign(kind, &seed, &signing.message.finish(), &randomness).map(Response::Data)
+        self.ml_dsa_keys
+            .sign(
+                signing.handle,
+                kind,
+                &seed,
+                &signing.message.finish(),
+                &randomness,
+            )
+            .map(Response::Data)
     }
 
     /// Signs a mu the host computed. The device cannot tell which message
@@ -694,7 +706,9 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.platform
             .fill_random(&mut randomness[..])
             .map_err(|_| ErrorCode::Device)?;
-        crypto::ml_dsa_sign(kind, &seed, mu, &randomness).map(Response::Data)
+        self.ml_dsa_keys
+            .sign(handle, kind, &seed, mu, &randomness)
+            .map(Response::Data)
     }
 
     /// Fetches a key for one operation, if the user is logged in, the key is
@@ -725,6 +739,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.require_user()?;
         self.objects.destroy(&mut self.keystore, handle)?;
         self.blinding.clear();
+        self.ml_dsa_keys.clear();
         Ok(Response::Ok)
     }
 

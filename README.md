@@ -138,14 +138,14 @@ This project has been primarily authored through the use of AI tools. A human ha
 
 I am a solo developer and this code has not been verified or certified by any external entity.
 
-## SECURITY
+## SECURITY & CRYPTOGRAPHY
 
 The device is meant to stop a compromised host from copying keys. It makes no claim
 against an attacker with physical access and lab equipment.
 
 No warranty or guarantee of security is given for this project. You should consider it research-grade and inappropriate for any use case outside a lab.
 
-Cryptography is provided by the following external crates, all but one from the
+Cryptography is provided by the following external crates (mostly implemented in `device/core/src/crypto.rs`), all but one from the
 [RustCrypto](https://github.com/RustCrypto) project. None of them has been audited for
 this use, and their timing and power behaviour on the chip has not been measured.
 
