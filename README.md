@@ -29,20 +29,49 @@ loaded.
 
 ## STATUS
 
-Early. Runs on the emulator and on a Dabao developer board over USB serial. On the
-board, OpenBao 2.7.3 auto-unseals with a device key, runs an ML-DSA root and
-intermediate CA and signs through transit. Smallstep and step-ca 0.30.2 sign and issue
-certificates with a P-384 root and an RSA-3072 intermediate on it.
+Version 0.1.0. Everything described above is built and tested, on the emulator and
+on a Dabao developer board over USB serial. What is missing is secrecy on real
+hardware: see the last paragraph.
 
-The collateral hierarchy has been tested with Baochip's published test key: swapping
-in a stock boot1 made the token unreadable. The board's A0 silicon lets boot0 itself
-be rewritten, so the device protects nothing yet. Nothing is audited.
+On the board, OpenBao 2.7.3 auto-unseals with a device key, runs an ML-DSA root and
+intermediate CA, and signs through transit. Smallstep and step-ca 0.30.2 issue
+certificates from a P-384 root with an RSA-3072 intermediate. The interoperability
+test, 76 checks driven through OpenSSL, OpenSC, OpenBao and the Smallstep tools,
+passes against the board and against the emulator. RSA, ECDSA and AES-GCM run partly
+on the chip's public-key and AES engines; [docs/benchmark.md](docs/benchmark.md) has
+the times.
 
 PIN attempts are counted on the chip's one-way counters, so restoring an older copy
-of storage does not give back guesses. The `baohsm` command takes a backup of every key,
-sealed under an Argon2id passphrase, and restores it onto another token.
+of storage does not give back guesses. The `baohsm` command takes a backup of every
+key, sealed under an Argon2id passphrase, and restores it onto another token.
 
-Still to come: the lockdown and countersigning boot path on A1 silicon.
+Baochip's six tests for signing a third-party boot1 have been run on the board with
+its published test keys: the collateral is written, a swap to a stock boot1 and back
+loses the token for good, and the collateral changes.
+[docs/oem-signing.md](docs/oem-signing.md) describes the tests and how to run them.
+
+The board protects nothing yet. Its A0 silicon lets boot0 be rewritten, its boot0
+predates the counter-signature check, and the images are signed with keys anyone
+has. Secrecy needs a `-WD` (A2) part and a boot1 carrying our own keys, signed by
+Baochip and counter-signed by us. `-WD` parts are expected in January 2027. Nothing is
+audited.
+
+## INSTALL
+
+Each [release](https://github.com/bryandph/baohsm/releases) has `.deb` and `.rpm`
+packages for amd64 and arm64, which need glibc 2.28 or later, and the two sets of
+board images, with a `SHA256SUMS` file. Every file carries a build attestation from
+GitHub Actions:
+
+```sh
+gh attestation verify baohsm_0.1.0-1_amd64.deb --repo bryandph/baohsm
+sudo apt install ./baohsm_0.1.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.1.0-1.x86_64.rpm
+```
+
+The packages put the module in the distribution's PKCS#11 directory, such as
+`/usr/lib/x86_64-linux-gnu/pkcs11/libbaohsm_pkcs11.so`, and the `baohsm` command in
+`/usr/bin`. The board images are signed with xous-core's public test and developer
+keys, for development boards only. On macOS, build from source.
 
 ## BUILD
 
@@ -55,7 +84,8 @@ nix build .#tool     # the baohsm command, for backups
 
 Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
 Rust toolchain. [docs/development.md](docs/development.md) covers the emulator, the tests and
-benchmark, the firmware and board images, flashing, and the Linux packages.
+benchmark, the firmware and board images, flashing, the Linux packages, CI and
+releases.
 
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group.
@@ -82,6 +112,7 @@ device, usually through the `dialout` group.
 - `docs/`: the design, development, security and benchmark documents.
 - `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.
+- `.github/`: CI, release and audit workflows, and the contribution templates.
 
 ## TRANSPARENCY
 
