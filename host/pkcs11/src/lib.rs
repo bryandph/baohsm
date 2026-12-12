@@ -358,6 +358,40 @@ struct Module {
 
 static MODULE: Mutex<Option<Module>> = Mutex::new(None);
 
+std::thread_local! {
+    /// The module's lock, held by the thread that is forking from just before
+    /// the fork until just after it, in the parent and in the child.
+    static FORKING: std::cell::RefCell<Option<MutexGuard<'static, Option<Module>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run by `fork` before it copies the process: waits for any other thread to
+/// leave the module and holds the lock across the fork. Without this, a child
+/// forked while another thread was inside the module would inherit the lock
+/// held by a thread it does not have, and wait for it for ever.
+extern "C" fn before_fork() {
+    let guard = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = FORKING.try_with(|forking| forking.replace(Some(guard)));
+}
+
+/// Run by `fork` after it, in the parent and in the child: lets the lock go.
+/// The child's `module()` then drops what it inherited.
+extern "C" fn after_fork() {
+    let _ = FORKING.try_with(|forking| drop(forking.take()));
+}
+
+/// Registers the fork handlers, once in the life of the process.
+fn handle_forks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the handlers are plain functions that do not panic. They
+        // must outlive the registration: glibc drops a library's handlers
+        // when `dlclose` unloads it, and macOS never unloads a library with
+        // thread-local storage, which this one has.
+        unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
+    });
+}
+
 fn module() -> MutexGuard<'static, Option<Module>> {
     // Every path that changes the state leaves it consistent before it can
     // fail, so a panic elsewhere cannot leave it broken.
@@ -568,13 +602,109 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
     field
 }
 
-/// Borrows a byte string the caller passed.
-unsafe fn bytes<'a>(pointer: *const u8, len: CK_ULONG) -> Result<&'a [u8], CK_RV> {
+// A `CK_ULONG` converts to a `usize` without loss, and an object handle has
+// room for a 32-bit device handle and the class bit: both are 64 bits on the
+// platforms the module is built for. The conversions below rest on this.
+const _: () = assert!(std::mem::size_of::<CK_ULONG>() == 8);
+const _: () = assert!(std::mem::size_of::<usize>() == 8);
+
+/// `count` items of `T` from a caller, as a Rust length: `None` if so many
+/// would be longer than any allocation can be, which `slice::from_raw_parts`
+/// must never be asked for.
+pub(crate) fn caller_len<T>(count: CK_ULONG) -> Option<usize> {
+    let count = usize::try_from(count).ok()?;
+    let bytes = count.checked_mul(std::mem::size_of::<T>())?;
+    (bytes <= isize::MAX as usize).then_some(count)
+}
+
+/// Kani proof that no length `caller_len` accepts makes a slice longer than
+/// an allocation can be, for items of the sizes the module borrows.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn never_too_long<T>() {
+        let count: CK_ULONG = kani::any();
+        if let Some(len) = caller_len::<T>(count) {
+            assert!(len as CK_ULONG == count);
+            assert!(
+                len.checked_mul(std::mem::size_of::<T>())
+                    .is_some_and(|b| b <= isize::MAX as usize)
+            );
+        } else {
+            assert!(
+                count
+                    .checked_mul(std::mem::size_of::<T>() as CK_ULONG)
+                    .is_none_or(|b| b > isize::MAX as CK_ULONG)
+            );
+        }
+    }
+
+    #[kani::proof]
+    fn byte_lengths_fit() {
+        never_too_long::<u8>();
+    }
+
+    #[kani::proof]
+    fn attribute_counts_fit() {
+        never_too_long::<CK_ATTRIBUTE>();
+    }
+
+    #[kani::proof]
+    fn handle_counts_fit() {
+        never_too_long::<CK_OBJECT_HANDLE>();
+    }
+}
+
+/// Borrows `count` items the caller passed. A null pointer will do for none
+/// at all, as PKCS#11 callers often pass for an empty argument; otherwise it
+/// is `CKR_ARGUMENTS_BAD`, as is a count no allocation could hold.
+///
+/// # Safety
+///
+/// When `pointer` is not null it must point to `count` readable items that
+/// stay alive and unchanged for `'a`.
+pub(crate) unsafe fn caller_items<'a, T>(
+    pointer: *const T,
+    count: CK_ULONG,
+) -> Result<&'a [T], CK_RV> {
+    let len = caller_len::<T>(count).ok_or(CKR_ARGUMENTS_BAD)?;
+    if len == 0 {
+        return Ok(&[]);
+    }
     if pointer.is_null() {
         return Err(CKR_ARGUMENTS_BAD);
     }
-    // SAFETY: the caller passes `len` readable bytes.
-    Ok(unsafe { slice::from_raw_parts(pointer, len as usize) })
+    // SAFETY: not null, `len` items the caller vouches for, and no longer
+    // than an allocation can be.
+    Ok(unsafe { slice::from_raw_parts(pointer, len) })
+}
+
+/// As [`caller_items`], for items the module is to write.
+///
+/// # Safety
+///
+/// When `pointer` is not null it must point to `count` writable items that
+/// nothing else uses for `'a`.
+pub(crate) unsafe fn caller_items_mut<'a, T>(
+    pointer: *mut T,
+    count: CK_ULONG,
+) -> Result<&'a mut [T], CK_RV> {
+    let len = caller_len::<T>(count).ok_or(CKR_ARGUMENTS_BAD)?;
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    if pointer.is_null() {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    // SAFETY: as for `caller_items`, and the caller lends them for writing.
+    Ok(unsafe { slice::from_raw_parts_mut(pointer, len) })
+}
+
+/// Borrows a byte string the caller passed, as [`caller_items`] does.
+unsafe fn bytes<'a>(pointer: *const u8, len: CK_ULONG) -> Result<&'a [u8], CK_RV> {
+    // SAFETY: forwarded from the caller.
+    unsafe { caller_items(pointer, len) }
 }
 
 /// Borrows a PIN the caller passed. A null pointer would mean a PIN pad on
@@ -657,6 +787,7 @@ pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> C
                 return CKR_CANT_LOCK;
             }
         }
+        handle_forks();
         let mut guard = module();
         if guard.is_some() {
             return CKR_CRYPTOKI_ALREADY_INITIALIZED;
@@ -1290,11 +1421,8 @@ pub unsafe extern "C" fn C_GenerateRandom(
     catch_panics(|| {
         run(|module| {
             module.session(session)?;
-            if random_data.is_null() {
-                return Err(CKR_ARGUMENTS_BAD);
-            }
             // SAFETY: the caller passes a buffer of `random_len` writable bytes.
-            let output = unsafe { slice::from_raw_parts_mut(random_data, random_len as usize) };
+            let output = unsafe { caller_items_mut(random_data, random_len)? };
             for chunk in output.chunks_mut(usize::from(MAX_RANDOM)) {
                 let request = Request::GetRandom {
                     len: chunk.len() as u16,
@@ -1512,11 +1640,8 @@ pub unsafe extern "C" fn C_GetAttributeValue(
         run(|module| {
             module.session(session)?;
             let target = module.object(object)?;
-            if template.is_null() {
-                return Err(CKR_ARGUMENTS_BAD);
-            }
             // SAFETY: the caller passes `count` attributes.
-            let attributes = unsafe { slice::from_raw_parts_mut(template, count as usize) };
+            let attributes = unsafe { caller_items_mut(template, count)? };
             // Every attribute is attempted. If any fails, one of the failures is
             // reported and the failed entries have their length set to "unknown".
             let mut result = Ok(());
@@ -1838,14 +1963,17 @@ unsafe fn crypt(
         None => crypt.parts.len(),
     };
     // The length of the output, or for OAEP the most it can be. `None`
-    // means no input of this length can be right.
+    // means no input of this length can be right, and then no length is
+    // offered for the output: the call fails with the input's error.
+    let limit = MAX_CRYPT_LEN + if decrypt { GCM_TAG_LEN } else { 0 };
     let needed = match &crypt.params {
         CryptParams::Gcm { .. } if decrypt => input_len.checked_sub(GCM_TAG_LEN),
         CryptParams::Gcm { .. } => input_len.checked_add(GCM_TAG_LEN),
         CryptParams::Oaep { hash, key_len, .. } => (input_len == *key_len)
             .then(|| key_len.checked_sub(2 * hash.output_len() + 2))
             .flatten(),
-    };
+    }
+    .filter(|_| input_len <= limit);
     if let (Some(needed), false) = (needed, output_len.is_null()) {
         // SAFETY: the caller passes a valid length pointer.
         let available = unsafe { output_len.read() } as usize;
@@ -1878,10 +2006,6 @@ unsafe fn crypt(
         CKR_DATA_LEN_RANGE
     };
     let needed = needed.ok_or(too_long)?;
-    let limit = MAX_CRYPT_LEN + if decrypt { GCM_TAG_LEN } else { 0 };
-    if input_len > limit {
-        return Err(too_long);
-    }
     let data = match input {
         // Moved out, not copied; the request zeroes it.
         None => std::mem::take(&mut *parts),
@@ -2467,12 +2591,8 @@ pub unsafe extern "C" fn C_Sign(
             if signature_len.is_null() || (data.is_null() && data_len != 0) {
                 return Err(CKR_ARGUMENTS_BAD);
             }
-            let data: &[u8] = if data_len == 0 {
-                &[]
-            } else {
-                // SAFETY: the caller passes `data_len` readable bytes.
-                unsafe { slice::from_raw_parts(data, data_len as usize) }
-            };
+            // SAFETY: the caller passes `data_len` readable bytes.
+            let data = unsafe { bytes(data, data_len)? };
             if sign.scheme.whole() {
                 sign.parts = Parts::Message(data.to_vec());
             } else {
@@ -2503,14 +2623,8 @@ pub unsafe extern "C" fn C_SignUpdate(
                 .get_mut(&session)
                 .ok_or(CKR_SESSION_HANDLE_INVALID)?;
             let sign = state.sign.as_mut().ok_or(CKR_OPERATION_NOT_INITIALIZED)?;
-            let result = if part.is_null() && part_len != 0 {
-                Err(CKR_ARGUMENTS_BAD)
-            } else if part_len == 0 {
-                sign.absorb(&[])
-            } else {
-                // SAFETY: the caller passes `part_len` readable bytes.
-                sign.absorb(unsafe { slice::from_raw_parts(part, part_len as usize) })
-            };
+            // SAFETY: the caller passes `part_len` readable bytes.
+            let result = unsafe { bytes(part, part_len) }.and_then(|part| sign.absorb(part));
             if result.is_err() {
                 state.sign = None;
             }
@@ -2566,6 +2680,8 @@ mod tests {
     /// The tests here share the module's one state, so they take turns.
     static TURN: Mutex<()> = Mutex::new(());
 
+    mod boundary;
+
     fn module_without_a_device() -> Module {
         Module {
             pid: std::process::id(),
@@ -2619,6 +2735,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a device on a socket")]
     fn a_login_the_device_has_lost_is_forgotten() {
         let mut module =
             module_with_a_device("lost-login", |_| Response::Error(ErrorCode::NotLoggedIn));
@@ -2634,6 +2751,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a device on a socket")]
     fn what_the_device_lists_is_not_taken_on_trust() {
         let mut module = module_with_a_device("long-list", |request| match request {
             Request::ListObjects => Response::ObjectHandles(vec![1; objects::MAX_OBJECTS + 1]),

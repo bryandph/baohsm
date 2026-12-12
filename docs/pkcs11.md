@@ -83,11 +83,19 @@ Login state is the device's. If the device answers that nobody is logged in, the
 module forgets the login it believed in, so the application can log in again, and
 `C_Logout` forgets it whatever the device answers.
 
+A null pointer is accepted for any byte string or list whose length is zero, except
+a PIN, since the device has no PIN pad. A length that no allocation could have is
+`CKR_ARGUMENTS_BAD`, and is refused before anything is read. An encryption or
+decryption whose input is too long fails with the length error before any output
+length is offered.
+
 After `fork`, the child has no module: what it inherited is dropped without a word
 to the device, the parent's link and login are left alone, and every call returns
-`CKR_CRYPTOKI_NOT_INITIALIZED` until the child calls `C_Initialize` itself. A child
-forked while another thread was inside the module may find the module locked for
-good; fork from one thread, or before the first call.
+`CKR_CRYPTOKI_NOT_INITIALIZED` until the child calls `C_Initialize` itself. Once
+the module is initialised it registers handlers with `pthread_atfork`: `fork` waits
+for any other thread to leave the module, and the child starts with the module
+unlocked. A fork therefore waits for a call in progress, which can be long: an
+RSA-4096 key generation takes up to an hour.
 
 PINs, the requests that carry them, data to encrypt and decrypted answers are zeroed
 in the module's memory once used. Copies the application holds are its own.

@@ -587,6 +587,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "a deadline in real time, which Miri is too slow for")]
     fn an_answer_gets_through_the_wiping_reader() {
         let (link, peer) = pair();
         let answer = thread::spawn(move || {

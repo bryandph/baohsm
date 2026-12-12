@@ -15,7 +15,6 @@
 //! attributes read back say what the key really is.
 
 use std::mem::size_of;
-use std::slice;
 
 use baohsm_proto::message::{
     KeyFamily, KeyKind, MAX_KEY_ID_LEN, MAX_OBJECT_LABEL_LEN, ObjectInfo, RSA_PUBLIC_EXPONENT,
@@ -320,28 +319,16 @@ pub unsafe fn template<'a>(
     attributes: *mut CK_ATTRIBUTE,
     count: CK_ULONG,
 ) -> Result<Vec<(CK_ATTRIBUTE_TYPE, &'a [u8])>, CK_RV> {
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    if attributes.is_null() {
-        return Err(CKR_ARGUMENTS_BAD);
-    }
     // SAFETY: the caller passes `count` attributes, each with a value of the
     // length it states.
-    let attributes = unsafe { slice::from_raw_parts(attributes, count as usize) };
+    let attributes = unsafe { crate::caller_items(attributes, count)? };
     attributes
         .iter()
         .map(|attribute| {
-            let value: &[u8] = if attribute.ulValueLen == 0 {
-                &[]
-            } else if attribute.pValue.is_null() {
-                return Err(CKR_ATTRIBUTE_VALUE_INVALID);
-            } else {
-                // SAFETY: as above.
-                unsafe {
-                    slice::from_raw_parts(attribute.pValue.cast(), attribute.ulValueLen as usize)
-                }
-            };
+            // SAFETY: as above.
+            let value =
+                unsafe { crate::caller_items(attribute.pValue.cast::<u8>(), attribute.ulValueLen) }
+                    .map_err(|_| CKR_ATTRIBUTE_VALUE_INVALID)?;
             Ok((attribute.type_, value))
         })
         .collect()
@@ -1131,5 +1118,43 @@ mod tests {
             );
         }
         assert_eq!(pair(&[]).err(), Some(CKR_TEMPLATE_INCOMPLETE));
+    }
+}
+
+/// Kani proofs that object handles encode and decode exactly, for every
+/// device handle and every PKCS#11 handle.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn every_device_handle_comes_back() {
+        let device: u32 = kani::any();
+        kani::assume(device != 0);
+        let public: bool = kani::any();
+        let class = if public {
+            Class::Public
+        } else {
+            Class::Private
+        };
+        let encoded = handle(device, class);
+        assert!(encoded != CK_INVALID_HANDLE);
+        assert!(device_handle(encoded) == Some((device, public)));
+    }
+
+    #[kani::proof]
+    fn every_handle_decodes_to_itself_or_nothing() {
+        let encoded: CK_OBJECT_HANDLE = kani::any();
+        if let Some((device, public)) = device_handle(encoded) {
+            assert!(device != 0);
+            let class = if public {
+                Class::Public
+            } else {
+                Class::Private
+            };
+            assert!(handle(device, class) == encoded);
+        } else {
+            assert!(encoded < 2 || encoded / 2 > CK_OBJECT_HANDLE::from(u32::MAX));
+        }
     }
 }
