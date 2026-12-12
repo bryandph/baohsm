@@ -161,10 +161,13 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             })),
             Request::Status => self.status().map(Response::Status),
             Request::GetRandom { len } => self.random(len).map(Response::Random),
-            Request::InitToken { so_pin, label } => self.init_token(&so_pin, label),
-            Request::InitPin { pin } => self.init_pin(&pin),
-            Request::SetPin { old, new } => self.set_pin(&old, &new),
-            Request::Login { role, pin } => self.log_in(role, &pin),
+            // PINs and passphrases are zeroed once they have been used.
+            Request::InitToken { so_pin, label } => self.init_token(&Zeroizing::new(so_pin), label),
+            Request::InitPin { pin } => self.init_pin(&Zeroizing::new(pin)),
+            Request::SetPin { old, new } => {
+                self.set_pin(&Zeroizing::new(old), &Zeroizing::new(new))
+            }
+            Request::Login { role, pin } => self.log_in(role, &Zeroizing::new(pin)),
             Request::Logout => self.log_out(),
             Request::GenerateKey {
                 kind,
@@ -258,10 +261,14 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 .require_user()
                 .and_then(|()| self.signing.take().ok_or(ErrorCode::NoOperation))
                 .and_then(|signing| self.ml_dsa_finish(signing)),
-            Request::SetBackupPassphrase { old, new } => self.set_backup_passphrase(&old, &new),
+            Request::SetBackupPassphrase { old, new } => {
+                self.set_backup_passphrase(&Zeroizing::new(old), &Zeroizing::new(new))
+            }
             Request::BackupRead { offset } => self.backup_read(offset),
             Request::RestoreWrite { offset, data } => self.restore_write(offset, data),
-            Request::RestoreFinish { passphrase } => self.restore_finish(&passphrase),
+            Request::RestoreFinish { passphrase } => {
+                self.restore_finish(&Zeroizing::new(passphrase))
+            }
             Request::MlDsaSignMu { handle, mu } => self.ml_dsa_sign_mu(handle, &mu),
             Request::RsaPkcs1Sign { handle, data } => self
                 .key(

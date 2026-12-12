@@ -1,7 +1,6 @@
 //! The USB serial port, as a byte stream.
 
-use std::collections::VecDeque;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,11 +10,15 @@ use usb_bao1x::UsbHid;
 /// while no host is attached, before giving up on the write.
 const SEND_PATIENCE: Duration = Duration::from_secs(2);
 
+/// The port reads through its own buffer, in place of a `BufReader`: what
+/// arrives can be a PIN, and the buffer is zeroed once it has been read.
 #[derive(Clone)]
 pub struct Port {
     usb: Arc<UsbHid>,
-    /// Bytes received and not yet read.
-    pending: VecDeque<u8>,
+    /// What the USB service gave last.
+    pending: Vec<u8>,
+    /// How much of `pending` has been read.
+    read: usize,
 }
 
 impl Port {
@@ -27,28 +30,40 @@ impl Port {
         usb.serial_clear_input_hooks();
         Self {
             usb: Arc::new(usb),
-            pending: VecDeque::new(),
+            pending: Vec::new(),
+            read: 0,
+        }
+    }
+}
+
+impl BufRead for Port {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        // The USB service answers when data arrives. It can answer with
+        // nothing, which here means "ask again", not the end of the stream.
+        while self.read == self.pending.len() {
+            zeroize::Zeroize::zeroize(&mut self.pending);
+            self.read = 0;
+            self.pending = self.usb.serial_wait_binary();
+            crate::trace!("received {}", self.pending.len());
+        }
+        Ok(&self.pending[self.read..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.read = (self.read + amount).min(self.pending.len());
+        if self.read == self.pending.len() {
+            zeroize::Zeroize::zeroize(&mut self.pending);
+            self.read = 0;
         }
     }
 }
 
 impl Read for Port {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        // The USB service answers when data arrives. It can answer with
-        // nothing, which here means "ask again", not the end of the stream.
-        while self.pending.is_empty() {
-            let received = self.usb.serial_wait_binary();
-            crate::trace!(
-                "received {} {:x?}",
-                received.len(),
-                &received[..received.len().min(12)]
-            );
-            self.pending.extend(received);
-        }
-        let count = buf.len().min(self.pending.len());
-        for (slot, byte) in buf.iter_mut().zip(self.pending.drain(..count)) {
-            *slot = byte;
-        }
+        let available = self.fill_buf()?;
+        let count = buf.len().min(available.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.consume(count);
         Ok(count)
     }
 }

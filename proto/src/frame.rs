@@ -36,7 +36,7 @@ pub enum Direction {
     Response,
 }
 
-/// One frame.
+/// One frame. Its payload is zeroed when it is dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub direction: Direction,
@@ -44,6 +44,12 @@ pub struct Frame {
     pub request_id: u16,
     pub sequence: u16,
     pub payload: Vec<u8>,
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.payload);
+    }
 }
 
 /// A complete message, after reassembly.
@@ -123,7 +129,8 @@ impl Frame {
     /// Decodes one frame. A single trailing zero delimiter is accepted.
     pub fn from_wire(wire: &[u8]) -> Result<Self, FrameError> {
         let wire = wire.strip_suffix(&[0]).unwrap_or(wire);
-        let raw = cobs::decode(wire).map_err(|_| FrameError::Encoding)?;
+        // A frame can carry a PIN or a key, so its decoded bytes are zeroed.
+        let raw = zeroize::Zeroizing::new(cobs::decode(wire).map_err(|_| FrameError::Encoding)?);
         if raw.len() < HEADER_LEN + CRC_LEN {
             return Err(FrameError::TooShort);
         }
@@ -179,12 +186,20 @@ pub fn fragment(
         .collect())
 }
 
-/// Joins frames back into a message.
+/// Joins frames back into a message. The part of a message gathered so far
+/// is zeroed when it is dropped or given up, and when it moves to a larger
+/// buffer.
 #[derive(Debug, Default)]
 pub struct Reassembler {
     current: Option<(Direction, u16)>,
     next_sequence: u16,
     body: Vec<u8>,
+}
+
+impl Drop for Reassembler {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.body);
+    }
 }
 
 impl Reassembler {
@@ -199,6 +214,7 @@ impl Reassembler {
         if !matches!(result, Ok(None)) {
             self.current = None;
             self.next_sequence = 0;
+            zeroize::Zeroize::zeroize(&mut self.body);
             self.body = Vec::new();
         }
         result
@@ -213,6 +229,14 @@ impl Reassembler {
         }
         if self.body.len() + frame.payload.len() > MAX_MESSAGE {
             return Err(FrameError::MessageTooLarge);
+        }
+        let needed = self.body.len() + frame.payload.len();
+        if needed > self.body.capacity() {
+            let mut larger =
+                Vec::with_capacity(needed.max(2 * self.body.capacity()).min(MAX_MESSAGE));
+            larger.extend_from_slice(&self.body);
+            zeroize::Zeroize::zeroize(&mut self.body);
+            self.body = larger;
         }
         self.body.extend_from_slice(&frame.payload);
         self.next_sequence += 1;

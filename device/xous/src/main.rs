@@ -28,8 +28,6 @@ mod port;
 #[cfg(feature = "soft-bench")]
 mod soft_bench;
 
-use std::io::BufReader;
-
 use baohsm_core::Hsm;
 
 /// Stack for the thread that does the work. A Xous process starts with 32 KiB,
@@ -105,7 +103,7 @@ fn run() -> std::io::Result<()> {
     log::info!("baohsm ready");
     trace!("ready");
 
-    let mut reader = BufReader::new(port.clone());
+    let mut reader = port.clone();
     let mut writer = port;
     baohsm_core::serve::serial(&mut reader, &mut writer, &mut hsm)
 }

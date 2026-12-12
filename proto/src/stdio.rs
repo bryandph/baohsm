@@ -27,7 +27,9 @@ pub fn write_message<W: Write>(
 pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
     let mut reassembler = Reassembler::new();
     let mut started = false;
-    let mut wire = Vec::with_capacity(MAX_WIRE);
+    // Big enough for the longest read below, so it never moves and leaves a
+    // copy of a frame behind; zeroed when this returns.
+    let mut wire = zeroize::Zeroizing::new(Vec::with_capacity(MAX_WIRE + 1));
     loop {
         wire.clear();
         // One byte over the limit, so an over-long frame is seen as such and

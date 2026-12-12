@@ -25,7 +25,7 @@ where
     W: Write,
 {
     loop {
-        let message = match read_message(reader) {
+        let mut message = match read_message(reader) {
             Ok(Some(message)) if message.direction == Direction::Request => message,
             Ok(Some(_)) => continue,
             Ok(None) => return Ok(()),
@@ -33,6 +33,8 @@ where
             Err(err) => return Err(err),
         };
         let reply = hsm.handle_bytes(&message.body);
+        // The request may carry a PIN or a passphrase.
+        zeroize::Zeroize::zeroize(&mut message.body);
         // The host gives up on a request that gets no reply.
         let _ = write_message(writer, Direction::Response, message.request_id, &reply);
     }

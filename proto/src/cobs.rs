@@ -37,7 +37,8 @@ pub fn encode(input: &[u8]) -> Vec<u8> {
 
 /// Decodes `input`, which must not include the trailing delimiter.
 pub fn decode(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
-    let mut out = Vec::with_capacity(input.len());
+    // Zeroed if decoding fails part way; never grows, so never leaves a copy.
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(input.len()));
     let mut i = 0;
     while i < input.len() {
         let code = input[i];
@@ -56,7 +57,7 @@ pub fn decode(input: &[u8]) -> Result<Vec<u8>, DecodeError> {
             out.push(0);
         }
     }
-    Ok(out)
+    Ok(core::mem::take(&mut *out))
 }
 
 #[cfg(test)]

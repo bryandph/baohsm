@@ -119,7 +119,8 @@ impl PinRecord {
     }
 }
 
-/// Everything about the token that outlives a power cycle.
+/// Everything about the token that outlives a power cycle. The device
+/// secret is zeroed when it is dropped.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TokenState {
     pub label: String,
@@ -146,6 +147,18 @@ struct TokenStateBeforeBackup {
     device_secret: [u8; KEY_LEN],
 }
 
+impl Drop for TokenState {
+    fn drop(&mut self) {
+        self.device_secret.zeroize();
+    }
+}
+
+impl Drop for TokenStateBeforeBackup {
+    fn drop(&mut self) {
+        self.device_secret.zeroize();
+    }
+}
+
 impl TokenState {
     pub fn pin(&self, role: Role) -> Option<&PinRecord> {
         match role {
@@ -161,20 +174,24 @@ impl TokenState {
         }
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, ErrorCode> {
-        postcard::to_allocvec(self).map_err(|_| ErrorCode::Device)
+    /// The state serialised. It holds the device secret and the backup key,
+    /// so it is zeroed when dropped.
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, ErrorCode> {
+        postcard::to_allocvec(self)
+            .map(Zeroizing::new)
+            .map_err(|_| ErrorCode::Device)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ErrorCode> {
         if let Ok(state) = postcard::from_bytes(bytes) {
             return Ok(state);
         }
-        let old: TokenStateBeforeBackup =
+        let mut old: TokenStateBeforeBackup =
             postcard::from_bytes(bytes).map_err(|_| ErrorCode::StorageCorrupt)?;
         Ok(Self {
-            label: old.label,
-            so: old.so,
-            user: old.user,
+            label: core::mem::take(&mut old.label),
+            so: old.so.take(),
+            user: old.user.take(),
             last_handle: old.last_handle,
             device_secret: old.device_secret,
             backup: None,

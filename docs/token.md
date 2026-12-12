@@ -165,7 +165,10 @@ standard input, and finds the device as the PKCS#11 module does.
 - The backup passphrase crosses the link in the clear, as PINs do. Someone with the
   officer PIN can take a backup, and test guesses at the passphrase on the device at
   the speed of one Argon2id run each, no faster than offline.
-- Damaged key records are reused silently, and buffers that held a PIN are not zeroed.
+- Damaged key records are reused silently. PINs, passphrases and the token state
+  are zeroed once used, and so is every buffer of this firmware that a request
+  passes through on its way in. The USB service in Xous keeps its own copy of what
+  arrived until it is overwritten.
 - The cryptography is from RustCrypto; [README.md](../README.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.

@@ -125,6 +125,7 @@ dependencies = [
  "crc32fast",
  "postcard",
  "serde",
+ "zeroize",
 ]
 
 [[package]]

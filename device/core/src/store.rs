@@ -11,6 +11,8 @@
 
 use alloc::vec::Vec;
 
+use zeroize::Zeroizing;
+
 use crate::platform::KeyStore;
 
 /// Slots in one copy.
@@ -37,7 +39,8 @@ pub enum StoreError {
 /// A record as read back.
 pub struct Loaded {
     pub sequence: u32,
-    pub data: Vec<u8>,
+    /// The record unwrapped, zeroed when dropped.
+    pub data: Zeroizing<Vec<u8>>,
 }
 
 enum Copy {
@@ -63,7 +66,7 @@ fn read_copy<K: KeyStore>(keystore: &mut K, copy: usize) -> Result<Copy, StoreEr
     let Some(wrapped) = bytes.get(LEN_PREFIX..LEN_PREFIX + len) else {
         return Ok(Copy::Damaged);
     };
-    let Ok(plain) = keystore.unwrap(DOMAIN, wrapped) else {
+    let Ok(plain) = keystore.unwrap(DOMAIN, wrapped).map(Zeroizing::new) else {
         return Ok(Copy::Damaged);
     };
     if plain.len() < SEQUENCE_LEN {
@@ -72,7 +75,7 @@ fn read_copy<K: KeyStore>(keystore: &mut K, copy: usize) -> Result<Copy, StoreEr
     let (sequence, data) = plain.split_at(SEQUENCE_LEN);
     Ok(Copy::Valid(Loaded {
         sequence: u32::from_le_bytes([sequence[0], sequence[1], sequence[2], sequence[3]]),
-        data: data.to_vec(),
+        data: Zeroizing::new(data.to_vec()),
     }))
 }
 
@@ -97,7 +100,7 @@ pub fn load<K: KeyStore>(keystore: &mut K) -> Result<Option<Loaded>, StoreError>
 /// Writes `data` as record number `sequence`, over the copy that does not
 /// hold the previous record.
 pub fn save<K: KeyStore>(keystore: &mut K, sequence: u32, data: &[u8]) -> Result<(), StoreError> {
-    let mut plain = Vec::with_capacity(SEQUENCE_LEN + data.len());
+    let mut plain = Zeroizing::new(Vec::with_capacity(SEQUENCE_LEN + data.len()));
     plain.extend_from_slice(&sequence.to_le_bytes());
     plain.extend_from_slice(data);
     let wrapped = keystore
@@ -136,7 +139,7 @@ mod tests {
     fn newest_copy_wins() {
         let mut keystore = MemoryKeyStore::new();
         save(&mut keystore, 1, b"first").unwrap();
-        assert_eq!(load(&mut keystore).unwrap().unwrap().data, b"first");
+        assert_eq!(&load(&mut keystore).unwrap().unwrap().data[..], b"first");
         save(&mut keystore, 2, b"second").unwrap();
         save(&mut keystore, 3, b"third").unwrap();
         let loaded = load(&mut keystore).unwrap().unwrap();
@@ -157,7 +160,7 @@ mod tests {
         data[3] ^= 0xFF;
         keystore.write_slot(slot, &data).unwrap();
         let loaded = load(&mut keystore).unwrap().unwrap();
-        assert_eq!((loaded.sequence, loaded.data), (4, vec![7; 100]));
+        assert_eq!((loaded.sequence, loaded.data.to_vec()), (4, vec![7; 100]));
     }
 
     #[test]
