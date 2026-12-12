@@ -292,7 +292,360 @@ pub unsafe extern "C" fn C_WaitForSlotEvent(
     CKR_FUNCTION_NOT_SUPPORTED
 }
 
-/// The PKCS#11 2.40 function list handed out by `C_GetFunctionList`.
+#[no_mangle]
+pub unsafe extern "C" fn C_LoginUser(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: CK_USER_TYPE,
+    _arg3: *mut CK_UTF8CHAR,
+    _arg4: CK_ULONG,
+    _arg5: *mut CK_UTF8CHAR,
+    _arg6: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_SessionCancel(_arg1: CK_SESSION_HANDLE, _arg2: CK_FLAGS) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageEncryptInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptMessage(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: CK_ULONG,
+    _arg8: *mut CK_BYTE,
+    _arg9: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptMessageBegin(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncryptMessageNext(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: *mut CK_ULONG,
+    _arg8: CK_FLAGS,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageEncryptFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageDecryptInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptMessage(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: CK_ULONG,
+    _arg8: *mut CK_BYTE,
+    _arg9: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptMessageBegin(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecryptMessageNext(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: *mut CK_ULONG,
+    _arg8: CK_FLAGS,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageDecryptFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageSignInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_SignMessage(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_SignMessageBegin(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_SignMessageNext(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageSignFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageVerifyInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifyMessage(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifyMessageBegin(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifyMessageNext(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut ::std::os::raw::c_void,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_MessageVerifyFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_EncapsulateKey(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_ATTRIBUTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: *mut CK_ULONG,
+    _arg8: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_DecapsulateKey(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_ATTRIBUTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_BYTE,
+    _arg7: CK_ULONG,
+    _arg8: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifySignatureInit(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifySignature(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifySignatureUpdate(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_BYTE,
+    _arg3: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_VerifySignatureFinal(_arg1: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GetSessionValidationFlags(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: CK_SESSION_VALIDATION_FLAGS_TYPE,
+    _arg3: *mut CK_FLAGS,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_AsyncComplete(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_UTF8CHAR,
+    _arg3: *mut CK_ASYNC_DATA,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_AsyncGetID(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_UTF8CHAR,
+    _arg3: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_AsyncJoin(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_UTF8CHAR,
+    _arg3: CK_ULONG,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_WrapKeyAuthenticated(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: CK_OBJECT_HANDLE,
+    _arg5: *mut CK_BYTE,
+    _arg6: CK_ULONG,
+    _arg7: *mut CK_BYTE,
+    _arg8: *mut CK_ULONG,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_UnwrapKeyAuthenticated(
+    _arg1: CK_SESSION_HANDLE,
+    _arg2: *mut CK_MECHANISM,
+    _arg3: CK_OBJECT_HANDLE,
+    _arg4: *mut CK_BYTE,
+    _arg5: CK_ULONG,
+    _arg6: *mut CK_ATTRIBUTE,
+    _arg7: CK_ULONG,
+    _arg8: *mut CK_BYTE,
+    _arg9: CK_ULONG,
+    _arg10: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+/// The PKCS#11 2.40 function list, handed out by `C_GetFunctionList`, and by `C_GetInterface`.
 pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     version: CK_VERSION {
         major: 2,
@@ -366,4 +719,210 @@ pub static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_GetFunctionStatus: Some(C_GetFunctionStatus),
     C_CancelFunction: Some(C_CancelFunction),
     C_WaitForSlotEvent: Some(C_WaitForSlotEvent),
+};
+
+/// The PKCS#11 3.0 function list, handed out by `C_GetInterface`.
+pub static FUNCTION_LIST_3_0: CK_FUNCTION_LIST_3_0 = CK_FUNCTION_LIST_3_0 {
+    version: CK_VERSION { major: 3, minor: 0 },
+    C_Initialize: Some(crate::C_Initialize),
+    C_Finalize: Some(crate::C_Finalize),
+    C_GetInfo: Some(crate::C_GetInfo),
+    C_GetFunctionList: Some(crate::C_GetFunctionList),
+    C_GetSlotList: Some(crate::C_GetSlotList),
+    C_GetSlotInfo: Some(crate::C_GetSlotInfo),
+    C_GetTokenInfo: Some(crate::C_GetTokenInfo),
+    C_GetMechanismList: Some(crate::C_GetMechanismList),
+    C_GetMechanismInfo: Some(crate::C_GetMechanismInfo),
+    C_InitToken: Some(crate::C_InitToken),
+    C_InitPIN: Some(crate::C_InitPIN),
+    C_SetPIN: Some(crate::C_SetPIN),
+    C_OpenSession: Some(crate::C_OpenSession),
+    C_CloseSession: Some(crate::C_CloseSession),
+    C_CloseAllSessions: Some(crate::C_CloseAllSessions),
+    C_GetSessionInfo: Some(crate::C_GetSessionInfo),
+    C_GetOperationState: Some(C_GetOperationState),
+    C_SetOperationState: Some(C_SetOperationState),
+    C_Login: Some(crate::C_Login),
+    C_Logout: Some(crate::C_Logout),
+    C_CreateObject: Some(C_CreateObject),
+    C_CopyObject: Some(C_CopyObject),
+    C_DestroyObject: Some(crate::C_DestroyObject),
+    C_GetObjectSize: Some(C_GetObjectSize),
+    C_GetAttributeValue: Some(crate::C_GetAttributeValue),
+    C_SetAttributeValue: Some(C_SetAttributeValue),
+    C_FindObjectsInit: Some(crate::C_FindObjectsInit),
+    C_FindObjects: Some(crate::C_FindObjects),
+    C_FindObjectsFinal: Some(crate::C_FindObjectsFinal),
+    C_EncryptInit: Some(crate::C_EncryptInit),
+    C_Encrypt: Some(crate::C_Encrypt),
+    C_EncryptUpdate: Some(crate::C_EncryptUpdate),
+    C_EncryptFinal: Some(crate::C_EncryptFinal),
+    C_DecryptInit: Some(crate::C_DecryptInit),
+    C_Decrypt: Some(crate::C_Decrypt),
+    C_DecryptUpdate: Some(crate::C_DecryptUpdate),
+    C_DecryptFinal: Some(crate::C_DecryptFinal),
+    C_DigestInit: Some(C_DigestInit),
+    C_Digest: Some(C_Digest),
+    C_DigestUpdate: Some(C_DigestUpdate),
+    C_DigestKey: Some(C_DigestKey),
+    C_DigestFinal: Some(C_DigestFinal),
+    C_SignInit: Some(crate::C_SignInit),
+    C_Sign: Some(crate::C_Sign),
+    C_SignUpdate: Some(crate::C_SignUpdate),
+    C_SignFinal: Some(crate::C_SignFinal),
+    C_SignRecoverInit: Some(C_SignRecoverInit),
+    C_SignRecover: Some(C_SignRecover),
+    C_VerifyInit: Some(C_VerifyInit),
+    C_Verify: Some(C_Verify),
+    C_VerifyUpdate: Some(C_VerifyUpdate),
+    C_VerifyFinal: Some(C_VerifyFinal),
+    C_VerifyRecoverInit: Some(C_VerifyRecoverInit),
+    C_VerifyRecover: Some(C_VerifyRecover),
+    C_DigestEncryptUpdate: Some(C_DigestEncryptUpdate),
+    C_DecryptDigestUpdate: Some(C_DecryptDigestUpdate),
+    C_SignEncryptUpdate: Some(C_SignEncryptUpdate),
+    C_DecryptVerifyUpdate: Some(C_DecryptVerifyUpdate),
+    C_GenerateKey: Some(crate::C_GenerateKey),
+    C_GenerateKeyPair: Some(crate::C_GenerateKeyPair),
+    C_WrapKey: Some(C_WrapKey),
+    C_UnwrapKey: Some(C_UnwrapKey),
+    C_DeriveKey: Some(C_DeriveKey),
+    C_SeedRandom: Some(C_SeedRandom),
+    C_GenerateRandom: Some(crate::C_GenerateRandom),
+    C_GetFunctionStatus: Some(C_GetFunctionStatus),
+    C_CancelFunction: Some(C_CancelFunction),
+    C_WaitForSlotEvent: Some(C_WaitForSlotEvent),
+    C_GetInterfaceList: Some(crate::C_GetInterfaceList),
+    C_GetInterface: Some(crate::C_GetInterface),
+    C_LoginUser: Some(C_LoginUser),
+    C_SessionCancel: Some(C_SessionCancel),
+    C_MessageEncryptInit: Some(C_MessageEncryptInit),
+    C_EncryptMessage: Some(C_EncryptMessage),
+    C_EncryptMessageBegin: Some(C_EncryptMessageBegin),
+    C_EncryptMessageNext: Some(C_EncryptMessageNext),
+    C_MessageEncryptFinal: Some(C_MessageEncryptFinal),
+    C_MessageDecryptInit: Some(C_MessageDecryptInit),
+    C_DecryptMessage: Some(C_DecryptMessage),
+    C_DecryptMessageBegin: Some(C_DecryptMessageBegin),
+    C_DecryptMessageNext: Some(C_DecryptMessageNext),
+    C_MessageDecryptFinal: Some(C_MessageDecryptFinal),
+    C_MessageSignInit: Some(C_MessageSignInit),
+    C_SignMessage: Some(C_SignMessage),
+    C_SignMessageBegin: Some(C_SignMessageBegin),
+    C_SignMessageNext: Some(C_SignMessageNext),
+    C_MessageSignFinal: Some(C_MessageSignFinal),
+    C_MessageVerifyInit: Some(C_MessageVerifyInit),
+    C_VerifyMessage: Some(C_VerifyMessage),
+    C_VerifyMessageBegin: Some(C_VerifyMessageBegin),
+    C_VerifyMessageNext: Some(C_VerifyMessageNext),
+    C_MessageVerifyFinal: Some(C_MessageVerifyFinal),
+};
+
+/// The PKCS#11 3.2 function list, handed out by `C_GetInterface`.
+pub static FUNCTION_LIST_3_2: CK_FUNCTION_LIST_3_2 = CK_FUNCTION_LIST_3_2 {
+    version: CK_VERSION { major: 3, minor: 2 },
+    C_Initialize: Some(crate::C_Initialize),
+    C_Finalize: Some(crate::C_Finalize),
+    C_GetInfo: Some(crate::C_GetInfo),
+    C_GetFunctionList: Some(crate::C_GetFunctionList),
+    C_GetSlotList: Some(crate::C_GetSlotList),
+    C_GetSlotInfo: Some(crate::C_GetSlotInfo),
+    C_GetTokenInfo: Some(crate::C_GetTokenInfo),
+    C_GetMechanismList: Some(crate::C_GetMechanismList),
+    C_GetMechanismInfo: Some(crate::C_GetMechanismInfo),
+    C_InitToken: Some(crate::C_InitToken),
+    C_InitPIN: Some(crate::C_InitPIN),
+    C_SetPIN: Some(crate::C_SetPIN),
+    C_OpenSession: Some(crate::C_OpenSession),
+    C_CloseSession: Some(crate::C_CloseSession),
+    C_CloseAllSessions: Some(crate::C_CloseAllSessions),
+    C_GetSessionInfo: Some(crate::C_GetSessionInfo),
+    C_GetOperationState: Some(C_GetOperationState),
+    C_SetOperationState: Some(C_SetOperationState),
+    C_Login: Some(crate::C_Login),
+    C_Logout: Some(crate::C_Logout),
+    C_CreateObject: Some(C_CreateObject),
+    C_CopyObject: Some(C_CopyObject),
+    C_DestroyObject: Some(crate::C_DestroyObject),
+    C_GetObjectSize: Some(C_GetObjectSize),
+    C_GetAttributeValue: Some(crate::C_GetAttributeValue),
+    C_SetAttributeValue: Some(C_SetAttributeValue),
+    C_FindObjectsInit: Some(crate::C_FindObjectsInit),
+    C_FindObjects: Some(crate::C_FindObjects),
+    C_FindObjectsFinal: Some(crate::C_FindObjectsFinal),
+    C_EncryptInit: Some(crate::C_EncryptInit),
+    C_Encrypt: Some(crate::C_Encrypt),
+    C_EncryptUpdate: Some(crate::C_EncryptUpdate),
+    C_EncryptFinal: Some(crate::C_EncryptFinal),
+    C_DecryptInit: Some(crate::C_DecryptInit),
+    C_Decrypt: Some(crate::C_Decrypt),
+    C_DecryptUpdate: Some(crate::C_DecryptUpdate),
+    C_DecryptFinal: Some(crate::C_DecryptFinal),
+    C_DigestInit: Some(C_DigestInit),
+    C_Digest: Some(C_Digest),
+    C_DigestUpdate: Some(C_DigestUpdate),
+    C_DigestKey: Some(C_DigestKey),
+    C_DigestFinal: Some(C_DigestFinal),
+    C_SignInit: Some(crate::C_SignInit),
+    C_Sign: Some(crate::C_Sign),
+    C_SignUpdate: Some(crate::C_SignUpdate),
+    C_SignFinal: Some(crate::C_SignFinal),
+    C_SignRecoverInit: Some(C_SignRecoverInit),
+    C_SignRecover: Some(C_SignRecover),
+    C_VerifyInit: Some(C_VerifyInit),
+    C_Verify: Some(C_Verify),
+    C_VerifyUpdate: Some(C_VerifyUpdate),
+    C_VerifyFinal: Some(C_VerifyFinal),
+    C_VerifyRecoverInit: Some(C_VerifyRecoverInit),
+    C_VerifyRecover: Some(C_VerifyRecover),
+    C_DigestEncryptUpdate: Some(C_DigestEncryptUpdate),
+    C_DecryptDigestUpdate: Some(C_DecryptDigestUpdate),
+    C_SignEncryptUpdate: Some(C_SignEncryptUpdate),
+    C_DecryptVerifyUpdate: Some(C_DecryptVerifyUpdate),
+    C_GenerateKey: Some(crate::C_GenerateKey),
+    C_GenerateKeyPair: Some(crate::C_GenerateKeyPair),
+    C_WrapKey: Some(C_WrapKey),
+    C_UnwrapKey: Some(C_UnwrapKey),
+    C_DeriveKey: Some(C_DeriveKey),
+    C_SeedRandom: Some(C_SeedRandom),
+    C_GenerateRandom: Some(crate::C_GenerateRandom),
+    C_GetFunctionStatus: Some(C_GetFunctionStatus),
+    C_CancelFunction: Some(C_CancelFunction),
+    C_WaitForSlotEvent: Some(C_WaitForSlotEvent),
+    C_GetInterfaceList: Some(crate::C_GetInterfaceList),
+    C_GetInterface: Some(crate::C_GetInterface),
+    C_LoginUser: Some(C_LoginUser),
+    C_SessionCancel: Some(C_SessionCancel),
+    C_MessageEncryptInit: Some(C_MessageEncryptInit),
+    C_EncryptMessage: Some(C_EncryptMessage),
+    C_EncryptMessageBegin: Some(C_EncryptMessageBegin),
+    C_EncryptMessageNext: Some(C_EncryptMessageNext),
+    C_MessageEncryptFinal: Some(C_MessageEncryptFinal),
+    C_MessageDecryptInit: Some(C_MessageDecryptInit),
+    C_DecryptMessage: Some(C_DecryptMessage),
+    C_DecryptMessageBegin: Some(C_DecryptMessageBegin),
+    C_DecryptMessageNext: Some(C_DecryptMessageNext),
+    C_MessageDecryptFinal: Some(C_MessageDecryptFinal),
+    C_MessageSignInit: Some(C_MessageSignInit),
+    C_SignMessage: Some(C_SignMessage),
+    C_SignMessageBegin: Some(C_SignMessageBegin),
+    C_SignMessageNext: Some(C_SignMessageNext),
+    C_MessageSignFinal: Some(C_MessageSignFinal),
+    C_MessageVerifyInit: Some(C_MessageVerifyInit),
+    C_VerifyMessage: Some(C_VerifyMessage),
+    C_VerifyMessageBegin: Some(C_VerifyMessageBegin),
+    C_VerifyMessageNext: Some(C_VerifyMessageNext),
+    C_MessageVerifyFinal: Some(C_MessageVerifyFinal),
+    C_EncapsulateKey: Some(C_EncapsulateKey),
+    C_DecapsulateKey: Some(C_DecapsulateKey),
+    C_VerifySignatureInit: Some(C_VerifySignatureInit),
+    C_VerifySignature: Some(C_VerifySignature),
+    C_VerifySignatureUpdate: Some(C_VerifySignatureUpdate),
+    C_VerifySignatureFinal: Some(C_VerifySignatureFinal),
+    C_GetSessionValidationFlags: Some(C_GetSessionValidationFlags),
+    C_AsyncComplete: Some(C_AsyncComplete),
+    C_AsyncGetID: Some(C_AsyncGetID),
+    C_AsyncJoin: Some(C_AsyncJoin),
+    C_WrapKeyAuthenticated: Some(C_WrapKeyAuthenticated),
+    C_UnwrapKeyAuthenticated: Some(C_UnwrapKeyAuthenticated),
 };

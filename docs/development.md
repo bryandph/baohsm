@@ -11,6 +11,7 @@ direnv allow                    # or: nix develop --no-pure-eval
 cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
 nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
+nix run .#p11test [-- --module PATH] [--keep]
 nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
 nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
 nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
@@ -109,6 +110,22 @@ destroyed when it ends. OpenBao listens on port 18299 and step-ca on 19443; set
 `BAOHSM_INTEROP_BAO_PORT` and `BAOHSM_INTEROP_CA_PORT` to change them. On a board
 the whole run takes a few minutes, since every OpenBao and step-ca operation goes
 through the device.
+
+## CONFORMANCE
+
+`nix run .#p11test` runs OpenSC's `p11test` against the module on a new emulator
+token. The flake builds `p11test` from the same OpenSC release as `pkcs11-tool`,
+with the tests nixpkgs leaves out. The script makes one key of each kind `p11test`
+knows: EC P-384 and P-521, RSA 3072, Ed25519 and AES-256. `p11test` then checks the
+mechanism list, the interfaces, every key's attributes and use, multi-part signing,
+ECDSA signature lengths, and every PSS and OAEP hash and MGF1 pair.
+
+The script fails when a test fails, or when a test is skipped that is not listed in
+its `SKIPPED`. Today that list holds only `wait_test`, which runs only interactively
+and then needs `C_WaitForSlotEvent`. A combination of mechanism and parameters the
+module refuses is shown as not working, but does not fail a test; what the module
+refuses and why is in [pkcs11.md](pkcs11.md). `--keep` keeps the log and the JSON
+report.
 
 ## BENCHMARK
 
@@ -298,7 +315,8 @@ request:
 - each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
 - the test vectors, fetched by `scripts/fetch-vectors.sh` (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
-- `nix run .#interop` and one round of `nix run .#bench`, both against the emulator;
+- `nix run .#interop`, `nix run .#p11test` and one round of `nix run .#bench`, all
+  against the emulator;
 - `nix build .#uf2 .#uf2-oem-test`, kept as an artifact for 14 days;
 - on a pull request, that its title is a conventional commit.
 

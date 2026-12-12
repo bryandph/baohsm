@@ -762,6 +762,83 @@ pub unsafe extern "C" fn C_GetFunctionList(list: *mut *mut CK_FUNCTION_LIST) -> 
     })
 }
 
+/// The name every interface the module offers goes by.
+const INTERFACE_NAME: &[u8] = b"PKCS 11\0";
+
+/// The interfaces `C_GetInterfaceList` offers, newest first: the first is the
+/// one `C_GetInterface` gives when asked for no name or version. Each list
+/// begins with its version, as PKCS#11 requires.
+struct Interfaces([CK_INTERFACE; 3]);
+
+// SAFETY: the interfaces point only at the name and the function lists, which
+// are immutable statics.
+unsafe impl Sync for Interfaces {}
+
+const fn interface(list: *const std::os::raw::c_void) -> CK_INTERFACE {
+    CK_INTERFACE {
+        pInterfaceName: INTERFACE_NAME.as_ptr().cast_mut(),
+        pFunctionList: list.cast_mut(),
+        flags: 0,
+    }
+}
+
+static INTERFACES: Interfaces = Interfaces([
+    interface(ptr::addr_of!(generated::FUNCTION_LIST_3_2).cast()),
+    interface(ptr::addr_of!(generated::FUNCTION_LIST_3_0).cast()),
+    interface(ptr::addr_of!(generated::FUNCTION_LIST).cast()),
+]);
+
+/// The version at the start of an interface's function list.
+fn interface_version(interface: &CK_INTERFACE) -> CK_VERSION {
+    // SAFETY: every list in INTERFACES starts with its CK_VERSION.
+    unsafe { *interface.pFunctionList.cast::<CK_VERSION>() }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GetInterfaceList(
+    list: *mut CK_INTERFACE,
+    count: *mut CK_ULONG,
+) -> CK_RV {
+    catch_panics(|| {
+        // SAFETY: forwarded from the caller.
+        match unsafe { write_list(&INTERFACES.0, list, count) } {
+            Ok(()) => CKR_OK,
+            Err(rv) => rv,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn C_GetInterface(
+    name: *mut CK_UTF8CHAR,
+    version: *mut CK_VERSION,
+    interface: *mut *mut CK_INTERFACE,
+    flags: CK_FLAGS,
+) -> CK_RV {
+    catch_panics(|| {
+        if interface.is_null() {
+            return CKR_ARGUMENTS_BAD;
+        }
+        // SAFETY: a name, when there is one, is a NUL-terminated string, and a
+        // version, when there is one, points to a CK_VERSION.
+        let name = (!name.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(name.cast()) });
+        let version = (!version.is_null()).then(|| unsafe { *version });
+        let found = INTERFACES.0.iter().find(|offered| {
+            let have = interface_version(offered);
+            name.is_none_or(|name| name.to_bytes_with_nul() == INTERFACE_NAME)
+                && version.is_none_or(|want| (want.major, want.minor) == (have.major, have.minor))
+                && offered.flags & flags == flags
+        });
+        let Some(found) = found else {
+            return CKR_ARGUMENTS_BAD;
+        };
+        // SAFETY: the caller passes a valid pointer. The interface is
+        // immutable; the mutable pointer type is what the C interface declares.
+        unsafe { *interface = ptr::from_ref(found).cast_mut() };
+        CKR_OK
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> CK_RV {
     catch_panics(|| {
@@ -2868,6 +2945,118 @@ mod tests {
             CKR_SESSION_HANDLE_INVALID
         );
         *module() = None;
+    }
+
+    /// What `C_GetInterface` gives for a name, version and flags, as the
+    /// version of its list.
+    fn interface_for(
+        name: Option<&[u8]>,
+        version: Option<(u8, u8)>,
+        flags: CK_FLAGS,
+    ) -> Result<(u8, u8), CK_RV> {
+        let mut name = name.map(<[u8]>::to_vec);
+        let mut version = version.map(|(major, minor)| CK_VERSION { major, minor });
+        let mut found = ptr::null_mut();
+        let rv = unsafe {
+            C_GetInterface(
+                name.as_mut()
+                    .map_or(ptr::null_mut(), |name| name.as_mut_ptr()),
+                version.as_mut().map_or(ptr::null_mut(), ptr::from_mut),
+                &mut found,
+                flags,
+            )
+        };
+        if rv != CKR_OK {
+            return Err(rv);
+        }
+        // SAFETY: the module returned one of its own interfaces.
+        let found = unsafe { &*found };
+        // SAFETY: the name is NUL-terminated.
+        let found_name = unsafe { std::ffi::CStr::from_ptr(found.pInterfaceName.cast()) };
+        assert_eq!(found_name.to_bytes_with_nul(), INTERFACE_NAME);
+        assert_eq!(found.flags, 0);
+        let have = interface_version(found);
+        Ok((have.major, have.minor))
+    }
+
+    #[test]
+    fn the_interfaces_are_3_2_3_0_and_2_40() {
+        let mut count: CK_ULONG = 0;
+        assert_eq!(
+            unsafe { C_GetInterfaceList(ptr::null_mut(), ptr::null_mut()) },
+            CKR_ARGUMENTS_BAD
+        );
+        assert_eq!(
+            unsafe { C_GetInterfaceList(ptr::null_mut(), &mut count) },
+            CKR_OK
+        );
+        assert_eq!(count, 3);
+        let mut list = [interface(ptr::null()); 3];
+        count = 2;
+        assert_eq!(
+            unsafe { C_GetInterfaceList(list.as_mut_ptr(), &mut count) },
+            CKR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(count, 3);
+        assert_eq!(
+            unsafe { C_GetInterfaceList(list.as_mut_ptr(), &mut count) },
+            CKR_OK
+        );
+        let versions: Vec<_> = list
+            .iter()
+            .map(|i| {
+                let v = interface_version(i);
+                (v.major, v.minor)
+            })
+            .collect();
+        assert_eq!(versions, [(3, 2), (3, 0), (2, 40)]);
+
+        // The 2.40 interface is the list C_GetFunctionList gives.
+        let mut legacy = ptr::null_mut();
+        assert_eq!(unsafe { C_GetFunctionList(&mut legacy) }, CKR_OK);
+        assert_eq!(list[2].pFunctionList, legacy.cast());
+
+        // The newer lists reach the same functions through their 2.40 part.
+        assert_eq!(
+            generated::FUNCTION_LIST_3_2.C_Sign.map(|f| f as usize),
+            generated::FUNCTION_LIST.C_Sign.map(|f| f as usize),
+        );
+        assert_eq!(
+            generated::FUNCTION_LIST_3_0
+                .C_GetInterface
+                .map(|f| f as usize),
+            {
+                let own: CK_C_GetInterface = Some(C_GetInterface);
+                own.map(|f| f as usize)
+            },
+        );
+    }
+
+    #[test]
+    fn an_interface_is_chosen_by_name_version_and_flags() {
+        assert_eq!(interface_for(None, None, 0), Ok((3, 2)));
+        assert_eq!(interface_for(Some(b"PKCS 11\0"), None, 0), Ok((3, 2)));
+        assert_eq!(
+            interface_for(Some(b"PKCS 11\0"), Some((3, 0)), 0),
+            Ok((3, 0))
+        );
+        assert_eq!(interface_for(None, Some((2, 40)), 0), Ok((2, 40)));
+        assert_eq!(
+            interface_for(Some(b"PKCS 11 other\0"), None, 0),
+            Err(CKR_ARGUMENTS_BAD)
+        );
+        assert_eq!(
+            interface_for(Some(b"PKCS 11\0"), Some((4, 50)), 0),
+            Err(CKR_ARGUMENTS_BAD)
+        );
+        assert_eq!(
+            interface_for(Some(b"PKCS 11\0"), None, CKF_INTERFACE_FORK_SAFE),
+            Err(CKR_ARGUMENTS_BAD)
+        );
+        assert_eq!(
+            unsafe { C_GetInterface(ptr::null_mut(), ptr::null_mut(), ptr::null_mut(), 0) },
+            CKR_ARGUMENTS_BAD,
+        );
     }
 
     #[test]
