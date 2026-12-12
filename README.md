@@ -54,7 +54,7 @@ nix build .#tool     # the baohsm command, for backups
 ```
 
 Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
-Rust toolchain. [DEVELOPMENT.md](DEVELOPMENT.md) covers the emulator, the tests and
+Rust toolchain. [docs/development.md](docs/development.md) covers the emulator, the tests and
 benchmark, the firmware and board images, flashing, and the Linux packages.
 
 To reach the board, the user running the application needs access to its serial
@@ -76,9 +76,10 @@ device, usually through the `dialout` group.
 - `device/xous/`: the Xous application for the Dabao.
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
-- `host/tool/`: the `baohsm` command, for backups.
-- `scripts/`: the interoperability test, the benchmark and the Linux packaging.
-- `BENCHMARK.md`: times measured on a Dabao.
+- `host/tool/`: the `baohsm` command, for backups and the collateral evidence.
+- `scripts/`: the interoperability test, the benchmark, the OEM signing checks and the
+  Linux packaging.
+- `docs/`: the design, development, security and benchmark documents.
 - `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.
 
@@ -98,7 +99,7 @@ outside a lab.
 The cryptography comes from RustCrypto crates and ed25519-dalek, none of them
 audited for this use. RSA, ECDSA and AES-GCM run partly on the chip's public-key and
 AES engines, and every engine path falls back to software if the engine fails.
-[SECURITY.md](SECURITY.md) lists the crates and says how each engine is used and
+[docs/security.md](docs/security.md) lists the crates and says how each engine is used and
 checked.
 
 ## Inspiration
@@ -118,11 +119,14 @@ This work is built on the shoulders of giants. With all respect to the authors o
 
 ## SEE ALSO
 
-- [DEVELOPMENT.md](DEVELOPMENT.md): building, the emulator and flashing a board.
+- [docs/development.md](docs/development.md): building, the emulator and flashing a board.
 - [docs/protocol.md](docs/protocol.md): the wire protocol.
 - [docs/token.md](docs/token.md): roles, PINs, key hierarchy, storage and backup.
 - [docs/pkcs11.md](docs/pkcs11.md): the PKCS#11 module and its link to the device.
-- [SECURITY.md](SECURITY.md): the cryptography, and how the chip's engines are used.
+- [docs/security.md](docs/security.md): the cryptography, and how the chip's engines are used.
+- [docs/benchmark.md](docs/benchmark.md): times measured on a Dabao.
+- [docs/oem-signing.md](docs/oem-signing.md): Baochip's six tests for a signed third-party
+  boot1, and how to show each one.
 
 ## LICENSE
 

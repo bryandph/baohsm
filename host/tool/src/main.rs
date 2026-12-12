@@ -4,9 +4,10 @@
 //! baohsm backup-passphrase   set or change the passphrase backups are sealed under
 //! baohsm backup FILE         write a backup of every key to FILE
 //! baohsm restore FILE        put the keys in FILE onto a newly initialised token
+//! baohsm collateral          show the chip's evidence of keyed collateral
 //! ```
 //!
-//! Every command needs the security officer PIN. PINs and passphrases are
+//! Every command but `collateral` needs the security officer PIN. PINs and passphrases are
 //! read from the terminal without echo, or a line each from standard input
 //! when it is not a terminal. The device is found as the PKCS#11 module
 //! finds it, through `BAOHSM_DEVICE` or `BAOHSM_SOCKET`, and checked
@@ -22,12 +23,12 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use baohsm_link::{self as transport, Link, Wiped};
 use baohsm_proto::message::{
-    BACKUP_CHUNK_LEN, ErrorCode, MAX_BACKUP_LEN, MAX_PASSPHRASE_LEN, MAX_PIN_LEN, Request,
-    Response, Role,
+    BACKUP_CHUNK_LEN, CollateralState, ErrorCode, MAX_BACKUP_LEN, MAX_PASSPHRASE_LEN, MAX_PIN_LEN,
+    Request, Response, Role,
 };
 use zeroize::Zeroizing;
 
-const USAGE: &str = "usage: baohsm backup-passphrase | backup FILE | restore FILE";
+const USAGE: &str = "usage: baohsm backup-passphrase | backup FILE | restore FILE | collateral";
 
 enum Failure {
     Usage,
@@ -56,6 +57,7 @@ fn explain(code: ErrorCode) -> &'static str {
             "the token has had keys made on it; restore needs a newly initialised token"
         }
         ErrorCode::StorageFull => "the token has no room for the keys",
+        ErrorCode::Unsupported => "the device cannot answer this; the emulator has no collateral",
         ErrorCode::InvalidArgument => "the device refused the request as malformed",
         ErrorCode::AnotherRoleLoggedIn | ErrorCode::AlreadyLoggedIn => {
             "another program is logged in to the token"
@@ -325,6 +327,32 @@ fn restore(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Prints what the chip shows about its collateral, one `name value` pair a
+/// line, for a person or a script to read. Needs no PIN.
+fn collateral() -> Result<(), Failure> {
+    let device = Device(transport::Device::from_env()?.connect()?);
+    let hello = match device.call(&Request::Hello)? {
+        Response::Hello(hello) => hello,
+        other => return Err(Failure::Unexpected(other)),
+    };
+    let info = match device.call(&Request::Collateral)? {
+        Response::Collateral(info) => info,
+        other => return Err(Failure::Unexpected(other)),
+    };
+    let state = match info.secret {
+        CollateralState::Keyed => "keyed",
+        CollateralState::Erased => "erased",
+        CollateralState::Mixed => "mixed",
+    };
+    let public: String = info.public.iter().map(|b| format!("{b:02x}")).collect();
+    println!("serial {}", hello.serial);
+    println!("developer {}", if hello.developer { "yes" } else { "no" });
+    println!("oem-mode {}", info.oem_mode);
+    println!("secret-slots {state}");
+    println!("public-slot {public}");
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut input = io::stdin().lock();
@@ -332,6 +360,7 @@ fn main() -> ExitCode {
         ["backup-passphrase"] => set_passphrase(&mut input),
         ["backup", path] => backup(path, &mut input),
         ["restore", path] => restore(path, &mut input),
+        ["collateral"] => collateral(),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

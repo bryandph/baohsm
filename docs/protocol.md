@@ -85,8 +85,12 @@ the end.
 | 26 | `RsaPssSign` | `handle: u32`, `hash: HashAlg`, `salt_len: u16`, `digest: bytes` | user |
 | 27 | `RsaOaepDecrypt` | `handle: u32`, `hash: HashAlg`, `label: bytes`, `ciphertext: bytes` | user |
 | 28 | `Ed25519Sign` | `handle: u32`, `message: bytes` | user |
+| 29 | `Collateral` | | nothing |
 
 `Reset` ends any login and any operation in progress, as closing the link would.
+`Collateral` reports what the chip shows about its collateral keys, which Baochip
+asks to see before it signs a third-party boot1; [oem-signing.md](oem-signing.md)
+has the procedure. The emulator answers it with `Unsupported`.
 
 ## RESPONSES
 
@@ -100,6 +104,7 @@ the end.
 | 5 | `Object` | `ObjectInfo` |
 | 6 | `ObjectHandles` | list of `u32` |
 | 7 | `Data` | bytes: ciphertext, plaintext or a signature |
+| 8 | `Collateral` | `CollateralInfo` |
 
 ## TYPES
 
@@ -122,6 +127,12 @@ the end.
   key, the modulus of an RSA key (big-endian, as long as the key; the public exponent
   is always 65537), the 32-byte public key of an Ed25519 key, the encoded public key
   of an ML-DSA key, and empty for an AES key.
+- `CollateralInfo`: `oem_mode: u32`, `secret: CollateralState`, `public: [u8; 32]`.
+  `oem_mode` is the chip's OEM_MODE one-way counter. `secret` says what the three
+  secret collateral slots hold, without reading them out: 0 `Keyed` (each holds
+  something other than all zeros or all erase value), 1 `Erased` (all erase value),
+  2 `Mixed` (anything else). `public` is the fourth slot, which exists to be
+  disclosed.
 
 Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at most
 32 bytes; an object label at most 64; a key id at most 32.
@@ -151,6 +162,7 @@ Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at 
 | 18 | `NoBackupPassphrase` | No backup passphrase is set. | `CKR_FUNCTION_FAILED` |
 | 19 | `PassphraseIncorrect` | Wrong passphrase, or a damaged backup. | `CKR_PIN_INCORRECT` |
 | 20 | `TokenNotEmpty` | Keys have been made since initialisation. | `CKR_FUNCTION_FAILED` |
+| 21 | `Unsupported` | The device cannot answer this request. | `CKR_FUNCTION_NOT_SUPPORTED` |
 
 ## OPERATIONS
 
@@ -236,4 +248,4 @@ passphrase (see BACKUP in [token.md](token.md)).
 ## SEE ALSO
 
 [token.md](token.md), [pkcs11.md](pkcs11.md),
-[README.md](../README.md), [DEVELOPMENT.md](../DEVELOPMENT.md).
+[README.md](../README.md), [development.md](development.md).

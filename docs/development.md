@@ -12,6 +12,7 @@ cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
 nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
 nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
+nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
 nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
@@ -117,7 +118,7 @@ three sizes, and key generation and signing or decryption with every key type. I
 plain Python with ctypes and needs no packages. Each time is the wall-clock time of
 the PKCS#11 call, link included. The table gives the number of runs, the minimum,
 median, mean, maximum and standard deviation, and for random bytes and AES-GCM the
-throughput at the median. `BENCHMARK.md` has the times measured on a Dabao.
+throughput at the median. [benchmark.md](benchmark.md) has the times measured on a Dabao.
 
 - Without `--device` it starts an emulator with a new token; the emulator's times
   are the host's, not the chip's. With `--device`, or `BAOHSM_DEVICE` set, it uses
@@ -153,7 +154,9 @@ upstream `dev` plus
   panics on, any request of 64 bytes or more. And it fills large requests in chunks
   the buffer holds; without that a request of 4,096 bytes or more panics.
 - `keystore-oem-collateral`, which mixes the collateral keys into the keystore master
-  key in OEM mode and leaves it unchanged otherwise.
+  key in OEM mode and leaves it unchanged otherwise. It also adds `CollateralAudit`,
+  which reports OEM_MODE, whether the secret collateral slots are keyed and the public
+  slot's value, for the checks in [oem-signing.md](oem-signing.md).
 - `bao1x-pke-clock`, which gives the public-key engine a clock it can run on. The
   engine's clock comes from PLL1 through a gate that only drops ticks, and PLL1 was
   left at the 2.1 GHz VCO, ten times what the engine is good for: it hung or
@@ -174,11 +177,11 @@ Build variants:
   checking every result, and whether the time depends on the exponent, and times
   the software steps around an RSA private operation, then multiplies points on
   P-256, P-384 and P-521 against the p256, p384 and p521 crates.
-  `BENCHMARK.md` has its results.
+  [benchmark.md](benchmark.md) has its results.
 - `build-xous --features soft-bench`, or `nix build .#uf2-oem-test-soft-bench`:
   checks the SCE's AES engine against the aes crate and times it, then times
   AES-GCM, SHAKE and ML-DSA in software on the chip, split into AES and GHASH, and
-  into key expansion and signing. `BENCHMARK.md` has its results.
+  into key expansion and signing. [benchmark.md](benchmark.md) has its results.
 
 ## BOARD IMAGES
 
@@ -281,5 +284,6 @@ field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage
 
 ## SEE ALSO
 
-[README.md](README.md), [docs/protocol.md](docs/protocol.md), [docs/token.md](docs/token.md),
-[docs/pkcs11.md](docs/pkcs11.md).
+[README.md](../README.md), [protocol.md](protocol.md), [token.md](token.md),
+[pkcs11.md](pkcs11.md), [security.md](security.md), [benchmark.md](benchmark.md),
+[oem-signing.md](oem-signing.md).

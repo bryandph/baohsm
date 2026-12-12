@@ -214,6 +214,10 @@ pub enum Request {
         handle: u32,
         message: Vec<u8>,
     },
+    /// Report what the chip shows about its collateral keys, which Baochip
+    /// asks to see before it signs a third-party boot1. Needs no login:
+    /// nothing in the answer is secret.
+    Collateral,
 }
 
 /// A hash function an RSA padding uses.
@@ -340,6 +344,37 @@ pub enum Response {
     ObjectHandles(Vec<u32>),
     /// The output of a cryptographic operation.
     Data(Vec<u8>),
+    Collateral(CollateralInfo),
+}
+
+/// What the chip shows about its collateral keys.
+///
+/// The collateral is four 32-byte slots that boot0 erases whenever the boot1
+/// that follows is not one the third party counter-signed. The keystore mixes
+/// the first three into the key everything on the token is sealed under; the
+/// fourth exists to be disclosed, so that an outsider can see the collateral
+/// was written and, by its value changing, that it was erased and written
+/// again. Erasure runs from the first slot to the last.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollateralInfo {
+    /// The chip's OEM_MODE one-way counter. A third-party boot1 sets it, and
+    /// it never goes back to zero.
+    pub oem_mode: u32,
+    /// The state of the three secret slots, which are never read out.
+    pub secret: CollateralState,
+    /// The fourth slot, which is public.
+    pub public: [u8; 32],
+}
+
+/// The state of the secret collateral slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollateralState {
+    /// Each slot holds something other than all zeros or all erase value.
+    Keyed,
+    /// Every slot reads as the erase value.
+    Erased,
+    /// Anything else: a slot never written, or an erase cut short.
+    Mixed,
 }
 
 /// A three-part version number.
@@ -427,6 +462,9 @@ pub enum ErrorCode {
     /// The token holds keys made since it was initialised, so a backup
     /// cannot be restored onto it.
     TokenNotEmpty,
+    /// The device cannot answer this request, as the emulator cannot report
+    /// collateral.
+    Unsupported,
 }
 
 /// A message could not be serialised or parsed.
@@ -567,6 +605,7 @@ mod tests {
                 label: vec![],
                 ciphertext: vec![3; 512],
             },
+            Request::Collateral,
             Request::Ed25519Sign {
                 handle: 7,
                 message: vec![4; 100],
@@ -619,6 +658,12 @@ mod tests {
             }),
             Response::Random(vec![1, 2, 3]),
             Response::Error(ErrorCode::InvalidArgument),
+            Response::Error(ErrorCode::Unsupported),
+            Response::Collateral(CollateralInfo {
+                oem_mode: 1,
+                secret: CollateralState::Keyed,
+                public: [0xa5; 32],
+            }),
         ];
         for response in responses {
             assert_eq!(

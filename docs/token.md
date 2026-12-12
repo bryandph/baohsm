@@ -178,7 +178,7 @@ standard input, and finds the device as the PKCS#11 module does.
   passes through on its way in, including the USB service's in Xous (on the fork's
   `baohsm-dabao` branch). The usbd-serial crate's own packet buffer and the USB
   controller keep the last bytes received until they are overwritten.
-- The cryptography is from RustCrypto; [SECURITY.md](../SECURITY.md) lists the crates.
+- The cryptography is from RustCrypto; [security.md](security.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.
 - RSA private operations, and the nonce times the base point in ECDSA signing, run
@@ -193,4 +193,4 @@ standard input, and finds the device as the PKCS#11 module does.
 ## SEE ALSO
 
 [protocol.md](protocol.md), [pkcs11.md](pkcs11.md),
-[README.md](../README.md), [DEVELOPMENT.md](../DEVELOPMENT.md).
+[README.md](../README.md), [development.md](development.md).

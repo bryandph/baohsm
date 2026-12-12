@@ -43,6 +43,7 @@ fn engine() -> &'static std::sync::Mutex<Option<crate::pke::Pke>> {
 
 pub struct Chip {
     trng: Trng,
+    keystore: Keystore,
     serial: String,
     developer: bool,
 }
@@ -55,10 +56,12 @@ impl Chip {
         let serial = std::env::var("PUBLIC_SERIAL").unwrap_or_else(|_| "unknown".into());
         // If the keystore cannot say, assume the worse: a developer board,
         // which cannot keep a secret.
-        let developer = Keystore::new(names).is_developer().unwrap_or(true);
+        let keystore = Keystore::new(names);
+        let developer = keystore.is_developer().unwrap_or(true);
         engine();
         Self {
             trng,
+            keystore,
             serial,
             developer,
         }
@@ -76,6 +79,24 @@ impl Platform for Chip {
 
     fn is_developer(&self) -> bool {
         self.developer
+    }
+
+    fn collateral(&mut self) -> Option<baohsm_core::CollateralInfo> {
+        use baohsm_core::CollateralState;
+        let audit = self
+            .keystore
+            .collateral_audit()
+            .inspect_err(|e| log::warn!("collateral audit: {e:?}"))
+            .ok()?;
+        Some(baohsm_core::CollateralInfo {
+            oem_mode: audit.oem_mode,
+            secret: match audit.state {
+                keystore::CollateralState::Keyed => CollateralState::Keyed,
+                keystore::CollateralState::Erased => CollateralState::Erased,
+                keystore::CollateralState::Mixed => CollateralState::Mixed,
+            },
+            public: audit.public,
+        })
     }
 
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), PlatformError> {

@@ -7,7 +7,7 @@ against an attacker with physical access and lab equipment.
 
 No warranty or guarantee of security is given for this project. Consider it
 research-grade, and unsuitable for any use outside a lab. The limits that are known
-are listed under SECURITY CONSIDERATIONS in [docs/token.md](docs/token.md).
+are listed under SECURITY CONSIDERATIONS in [token.md](token.md).
 
 ## CRYPTOGRAPHY
 
@@ -131,5 +131,5 @@ tag are encrypted in software, and GHASH, the tag and its check are software too
 
 ## SEE ALSO
 
-[README.md](README.md), [docs/token.md](docs/token.md),
-[BENCHMARK.md](BENCHMARK.md), [LICENSE.md](LICENSE.md).
+[README.md](../README.md), [token.md](token.md),
+[benchmark.md](benchmark.md), [LICENSE.md](../LICENSE.md).

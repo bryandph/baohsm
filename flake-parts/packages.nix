@@ -58,5 +58,20 @@
         text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts/bench.py} "$@"'';
       }}/bin/baohsm-bench";
     };
+
+    # `nix run .#oem-check -- COMMAND`: the evidence Baochip asks for before
+    # it signs a third-party boot1. See docs/oem-signing.md.
+    apps.oem-check = {
+      type = "app";
+      program = "${pkgs.writeShellApplication {
+        name = "baohsm-oem-check";
+        runtimeEnv = {
+          BAOHSM_MODULE = "${host}/lib/${library}";
+          BAOHSM_TOOL = "${host}/bin/baohsm";
+        };
+        # The directory, so that the script finds bench.py beside it.
+        text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts}/oem-check.py "$@"'';
+      }}/bin/baohsm-oem-check";
+    };
   };
 }

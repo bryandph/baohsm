@@ -13,7 +13,7 @@
 #   nix build .#uf2-oem-test-soft-bench  the same, timing AES-GCM, SHAKE
 #                                 and ML-DSA in software in place of the token
 #
-# Each image set is loader.uf2, xous.uf2 and apps.uf2; see DEVELOPMENT.md for
+# Each image set is loader.uf2, xous.uf2 and apps.uf2; see docs/development.md for
 # flashing them. The keys that sign them are the test and developer keys in
 # xous-core's devkey/, which are public: these images protect nothing.
 {inputs, ...}: {
@@ -53,7 +53,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-mFcLXFWXbKDIGOzF4j1xEGLKOAdZnJ5SkgiplZYQZeQ=";
+          hash = "sha256-5xgSIKyO0MG4gnd4Dz76S/XQvaeDTrwxSh6c2dypCoY=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to

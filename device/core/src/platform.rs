@@ -106,6 +106,12 @@ pub trait Platform {
     /// Fills `buf` from a cryptographic random number generator.
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), PlatformError>;
 
+    /// What the chip shows about its collateral keys, or `None` where there
+    /// is no such thing, as in the emulator.
+    fn collateral(&mut self) -> Option<crate::CollateralInfo> {
+        None
+    }
+
     /// Whether [`Platform::mod_exp`] can work at all. A platform without a
     /// public-key engine leaves both as they are, and RSA runs in software.
     fn has_mod_exp(&self) -> bool {

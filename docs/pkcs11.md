@@ -115,7 +115,7 @@ in the module's memory once used. Copies the application holds are its own.
   zero byte to end any partial frame, and discards anything that arrives before the
   answer.
 - The device firmware needs the fork's USB serial fixes (see
-  [DEVELOPMENT.md](../DEVELOPMENT.md)). Without xous-core pull request 1032, bytes
+  [development.md](development.md)). Without xous-core pull request 1032, bytes
   that arrive while the application is busy wait until more bytes follow, and a
   request can go unseen until the module gives up.
 - The module gives up on an answer after 10 seconds, or 30 for an RSA signature or
@@ -147,4 +147,4 @@ in the module's memory once used. Copies the application holds are its own.
 ## SEE ALSO
 
 [protocol.md](protocol.md), [token.md](token.md),
-[README.md](../README.md), [DEVELOPMENT.md](../DEVELOPMENT.md).
+[README.md](../README.md), [development.md](development.md).

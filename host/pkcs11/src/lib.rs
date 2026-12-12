@@ -429,6 +429,7 @@ fn device_error(code: ErrorCode) -> CK_RV {
         // Backups go through the `baohsm` tool, not this module.
         ErrorCode::PassphraseIncorrect => CKR_PIN_INCORRECT,
         ErrorCode::NoBackupPassphrase | ErrorCode::TokenNotEmpty => CKR_FUNCTION_FAILED,
+        ErrorCode::Unsupported => CKR_FUNCTION_NOT_SUPPORTED,
     }
 }
 

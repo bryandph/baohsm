@@ -35,6 +35,7 @@ use baohsm_proto::message::{
 };
 use zeroize::Zeroizing;
 
+pub use baohsm_proto::message::{CollateralInfo, CollateralState};
 #[cfg(any(test, feature = "emulation"))]
 pub use platform::MemoryKeyStore;
 use platform::PlatformRng;
@@ -163,6 +164,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 developer: self.platform.is_developer(),
             })),
             Request::Status => self.status().map(Response::Status),
+            Request::Collateral => self
+                .platform
+                .collateral()
+                .map(Response::Collateral)
+                .ok_or(ErrorCode::Unsupported),
             Request::GetRandom { len } => self.random(len).map(Response::Random),
             // PINs and passphrases are zeroed once they have been used.
             Request::InitToken { so_pin, label } => self.init_token(&Zeroizing::new(so_pin), label),
@@ -1089,6 +1095,16 @@ mod tests {
         assert_eq!(info.model, "test");
         assert_eq!(info.serial, "T0000001");
         assert!(info.developer);
+    }
+
+    #[test]
+    fn collateral_needs_a_chip() {
+        // The test platform, like the emulator, has no collateral to show,
+        // and the request needs no login.
+        assert_eq!(
+            hsm().handle(Request::Collateral),
+            Response::Error(ErrorCode::Unsupported)
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@
     # thirdparty-xous-test branch, which is baohsm-dabao (the revision
     # device/xous/Cargo.toml pins) plus the OEM test-key option.
     xous-core = {
-      url = "github:bryandph/xous-core/4bf8c0a0f431622a863530a3a711c2b1c413f974";
+      url = "github:bryandph/xous-core/ada5a392c72853c2542229ae1273727aa2dc151a";
       flake = false;
     };
   };

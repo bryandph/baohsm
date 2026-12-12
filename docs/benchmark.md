@@ -1,7 +1,7 @@
 # BENCHMARK
 
 Times measured on a Baochip-1x Dabao board, on 2026-12-11. The CPU clock was
-350 MHz (`fclk` 700 MHz, `hclk` 175 MHz, VCO 2.1 GHz). `DEVELOPMENT.md` says how to
+350 MHz (`fclk` 700 MHz, `hclk` 175 MHz, VCO 2.1 GHz). [development.md](development.md) says how to
 run both benchmarks.
 
 ## TOKEN
@@ -89,7 +89,7 @@ measured on the chip around each operation, operand copies included, at 1 ms
 resolution. Every result that was also computed in software matched it.
 
 The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
-0xff. See the note on `bao1x-pke-clock` in `DEVELOPMENT.md`.
+0xff. See the note on `bao1x-pke-clock` in [development.md](development.md).
 
 | modulus bits | exponent bits | PKE median (n) | crypto-bigint median (n) | speedup |
 |---|---|---|---|---|
