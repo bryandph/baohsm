@@ -46,44 +46,57 @@ fn gcm_tag(h: &[u8; 16], aad: &[u8], ciphertext: &[u8], mask: &[u8]) -> [u8; 16]
     tag
 }
 
-/// What GCM's counter mode on an engine gives.
+/// What GCM needs besides GHASH: the hash key, the tag's mask and the data
+/// run through the counter mode.
 struct GcmParts {
     /// The hash key H.
-    h: [u8; 16],
+    h: Zeroizing<[u8; 16]>,
     /// The encrypted first counter block, which masks the tag.
-    mask: [u8; 16],
+    mask: Zeroizing<[u8; 16]>,
     /// The data XORed with the keystream that follows.
     data: Zeroizing<Vec<u8>>,
 }
 
-/// GCM's counter mode on `engine`, in two calls: H, then the mask and the
-/// keystream together.
+/// GCM with the bulk of its counter mode on `engine`: the keystream for the
+/// data, from the second counter block on. H and the tag's mask are two
+/// blocks, and are encrypted in software, so the tag, and its check when
+/// decrypting, never rest on what the engine answered. An engine that gave
+/// back its input, say, would otherwise make H and the mask zero, and with
+/// them every tag.
 fn gcm_on_engine<E: ModExp + ?Sized>(
     engine: &mut E,
     key: &[u8],
     nonce: &[u8],
     data: &[u8],
 ) -> Option<GcmParts> {
+    use aes_gcm::aes::Aes256;
+    use aes_gcm::aes::Block;
+    use aes_gcm::aes::cipher::BlockCipherEncrypt;
     let key: &[u8; 32] = key.try_into().ok()?;
-    let h: [u8; 16] = engine.aes_ctr(key, &[0; 16], &[0; 16])?[..]
-        .try_into()
-        .ok()?;
-    let mut j0 = [0u8; 16];
-    j0[..GCM_NONCE_LEN].copy_from_slice(nonce);
-    j0[15] = 1;
-    let mut input = Zeroizing::new(Vec::with_capacity(16 + data.len()));
-    input.extend_from_slice(&[0; 16]);
-    input.extend_from_slice(data);
-    let out = engine.aes_ctr(key, &j0, &input)?;
-    if out.len() != input.len() {
-        return None;
-    }
-    let mask: [u8; 16] = out[..16].try_into().ok()?;
-    Some(GcmParts {
-        h,
-        mask,
-        data: Zeroizing::new(out[16..].to_vec()),
-    })
+    let mut counter = [0u8; 16];
+    counter[..GCM_NONCE_LEN].copy_from_slice(nonce);
+    counter[15] = 1;
+
+    let cipher = Aes256::new_from_slice(key).ok()?;
+    let mut h = Block::default();
+    cipher.encrypt_block(&mut h);
+    let mut mask = Block::from(counter);
+    cipher.encrypt_block(&mut mask);
+    let h: Zeroizing<[u8; 16]> = Zeroizing::new(h.into());
+    let mask: Zeroizing<[u8; 16]> = Zeroizing::new(mask.into());
+
+    // The data's keystream starts at the block after the mask's.
+    counter[15] = 2;
+    let data = if data.is_empty() {
+        Zeroizing::new(Vec::new())
+    } else {
+        let out = engine.aes_ctr(key, &counter, data)?;
+        if out.len() != data.len() {
+            return None;
+        }
+        out
+    };
+    Some(GcmParts { h, mask, data })
 }
 
 /// Returns the ciphertext followed by the tag. The counter mode runs on the
@@ -107,7 +120,7 @@ pub fn aes_gcm_encrypt<E: ModExp + ?Sized>(
         None
     };
     if let Some(parts) = on_engine {
-        let tag = gcm_tag(&parts.h, aad, &parts.data, &parts.mask);
+        let tag = gcm_tag(&parts.h, aad, &parts.data, &parts.mask[..]);
         let mut sealed = parts.data.to_vec();
         sealed.extend_from_slice(&tag);
         return Ok(sealed);
@@ -146,7 +159,7 @@ pub fn aes_gcm_decrypt<E: ModExp + ?Sized>(
         None
     };
     if let Some(parts) = on_engine {
-        let expected = gcm_tag(&parts.h, aad, body, &parts.mask);
+        let expected = gcm_tag(&parts.h, aad, body, &parts.mask[..]);
         if !bool::from(expected.ct_eq(tag)) {
             return Err(ErrorCode::DecryptFailed);
         }
@@ -920,14 +933,62 @@ mod tests {
                             Err(ErrorCode::DecryptFailed)
                         );
                     }
-                    // Encrypting and three decryptions, each with H and then
-                    // the rest; a failing engine gives up after the first.
-                    let calls = if engine == Engine::Working { 2 } else { 1 };
-                    let decryptions = if len > 0 { 3 } else { 2 };
-                    assert_eq!(rng.2, calls * (1 + decryptions));
+                    // Encrypting and three decryptions, one call each for
+                    // the data's keystream. Without data there is nothing
+                    // to ask the engine for.
+                    let calls = if len > 0 { 4 } else { 0 };
+                    assert_eq!(rng.2, calls);
                 }
             }
         }
+    }
+
+    /// The tag does not rest on the engine. One that hands its input back
+    /// gives a ciphertext equal to the plaintext, which nothing here
+    /// checks, but the tag is still the true one for that ciphertext, and
+    /// a forgery with the tag such an engine would once have accepted is
+    /// refused.
+    #[test]
+    fn a_broken_aes_engine_cannot_forge_a_tag() {
+        struct Echo;
+        impl ModExp for Echo {
+            fn has_mod_exp(&self) -> bool {
+                false
+            }
+            fn mod_exp(&mut self, _: &[u8], _: &[u8], _: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+                None
+            }
+            fn has_aes_ctr(&self) -> bool {
+                true
+            }
+            fn aes_ctr(
+                &mut self,
+                _: &[u8; 32],
+                _: &[u8; 16],
+                data: &[u8],
+            ) -> Option<Zeroizing<Vec<u8>>> {
+                Some(Zeroizing::new(data.to_vec()))
+            }
+        }
+        let (key, nonce) = ([0x31u8; 32], [0x07u8; 12]);
+        let sealed = aes_gcm_encrypt(&key, &nonce, b"aad", &[0x55; 40], &mut Echo).unwrap();
+        let (body, tag) = sealed.split_at(40);
+        assert_eq!(body, [0x55; 40]);
+        // The tag software computes over that ciphertext.
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let payload = Payload {
+            msg: &sealed,
+            aad: b"aad",
+        };
+        assert!(cipher.decrypt(&Nonce::from(nonce), payload).is_ok());
+        assert_ne!(tag, [0; 16]);
+
+        let mut forged = vec![0x66; 40];
+        forged.extend_from_slice(&[0; 16]);
+        assert_eq!(
+            aes_gcm_decrypt(&key, &nonce, b"aad", &forged, &mut Echo),
+            Err(ErrorCode::DecryptFailed)
+        );
     }
 
     /// The engine path makes the very signature software makes, verified on
