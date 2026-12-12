@@ -8,8 +8,9 @@ members = [
   "host/pkcs11",
   "host/tool",
 ]
-# The Xous application builds for the chip with its own toolchain and lock file.
-exclude = ["device/xous"]
+# The Xous application builds for the chip with its own toolchain and lock file,
+# and the fuzz targets with cargo-fuzz and theirs.
+exclude = ["device/xous", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"
