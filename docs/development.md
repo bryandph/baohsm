@@ -291,6 +291,7 @@ request:
   Linux and macOS;
 - the Kani proofs in `proto` and `device/core` (see VERIFICATION);
 - each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
+- the test vectors, fetched by `scripts/fetch-vectors.sh` (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
 - `nix run .#interop` and one round of `nix run .#bench`, both against the emulator;
 - `nix build .#uf2 .#uf2-oem-test`, kept as an artifact for 14 days;
@@ -332,6 +333,33 @@ value; the test vectors do that. It runs 64 sequences with `cargo test`; for mor
 ```sh
 PROPTEST_CASES=10000 cargo test -p baohsm-core --lib model
 ```
+
+Standard test vectors go through the device's own entry points in
+`device/core/src/crypto_vectors.rs`:
+- Wycheproof's AES-256-GCM, RSA PKCS#1 v1.5 signing and RSA OAEP decryption at 3072
+  and 4096 bits;
+- NIST's ACVP vectors for ML-DSA key generation from a seed, and for signing from a
+  context and message or from mu, with and without randomness.
+
+- RFC 6979's ECDSA examples on P-384 and P-521, and RFC 8032's Ed25519 test vectors,
+  read from the RFCs' text.
+
+Each runs in software and through a stand-in engine. RSA-PSS signatures are checked
+with the rsa crate's verifier. RFC 6979 draws k with the message's hash, and the token,
+like the ecdsa crate, with the curve's, so only the examples hashed with SHA-384 on
+P-384 and SHA-512 on P-521 must match; the others must verify. Wycheproof's ECDSA and
+Ed25519 files hold only public keys, which the token has no use for.
+
+The files are not kept in the repository. `device/core/vectors.txt` lists each with
+the commit it comes from and its SHA-256. `scripts/fetch-vectors.sh` downloads them
+into `target/vectors` and checks them, and `BAOHSM_VECTORS` names another directory.
+Without the files the tests say so and pass; with `BAOHSM_VECTORS_REQUIRED` set, as in
+CI, they fail.
+
+One Wycheproof vector in each OAEP file has a first byte of 1 in the encoded message,
+which RFC 8017 says must be zero. Both paths decrypt it: the rsa crate's software
+path and the engine path ignore that byte, as `draft-irtf-cfrg-rsa-guidance`
+section 7 asks. The test expects exactly that.
 
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for

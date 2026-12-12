@@ -466,7 +466,11 @@ fn oaep_decode<D: Digest>(encoded: &mut [u8], label: &[u8]) -> Result<Vec<u8>, B
         return Err(BadPadding);
     }
     let label_hash = D::digest(label);
-    let (first, rest) = encoded.split_at_mut(1);
+    // The first byte, which RFC 8017 says must be zero, is not looked at:
+    // the CFRG's RSA guidance (draft-irtf-cfrg-rsa-guidance, section 7)
+    // asks for that, and the rsa crate's own decoding, which the software
+    // path uses, does the same.
+    let (_, rest) = encoded.split_at_mut(1);
     let (seed, db) = rest.split_at_mut(hash_len);
     mgf1_xor::<D>(seed, db);
     mgf1_xor::<D>(db, seed);
@@ -482,7 +486,7 @@ fn oaep_decode<D: Digest>(encoded: &mut [u8], label: &[u8]) -> Result<Vec<u8>, B
         looking &= !is_one;
         nonzero_before_one |= looking & !byte.ct_eq(&0);
     }
-    let valid = first[0].ct_eq(&0) & hash.ct_eq(&label_hash[..]) & !nonzero_before_one & !looking;
+    let valid = hash.ct_eq(&label_hash[..]) & !nonzero_before_one & !looking;
     if !bool::from(valid) {
         return Err(BadPadding);
     }
@@ -529,12 +533,16 @@ mod tests {
                 |mut encoded: Vec<u8>, label: &[u8]| oaep_decode::<Sha256>(&mut encoded, label);
             assert_eq!(decode(encoded.clone(), b"label").unwrap(), message);
             assert_eq!(decode(encoded.clone(), b"other"), Err(BadPadding));
-            // Any one bit wrong anywhere spoils it, the first byte included.
-            for at in [0, 1, 32, 33, 64, 65, 200, 383] {
+            // Any one bit wrong anywhere after the first byte spoils it.
+            for at in [1, 32, 33, 64, 65, 200, 383] {
                 let mut altered = encoded.clone();
                 altered[at] ^= 0x10;
                 assert_eq!(decode(altered, b"label"), Err(BadPadding), "byte {at}");
             }
+            // The first byte is not looked at, as in the rsa crate.
+            let mut altered = encoded.clone();
+            altered[0] = 1;
+            assert_eq!(decode(altered, b"label").unwrap(), message);
         }
         assert_eq!(oaep_decode::<Sha256>(&mut [0; 65], b""), Err(BadPadding));
     }

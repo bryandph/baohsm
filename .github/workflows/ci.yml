@@ -62,7 +62,11 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test vectors
+        run: scripts/fetch-vectors.sh
       - name: test
+        env:
+          BAOHSM_VECTORS_REQUIRED: "1"
         run: cargo test --workspace --locked
 
   # Kani's proofs: the PIN counters in device/core/src/tries.rs and COBS in
