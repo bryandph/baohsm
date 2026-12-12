@@ -29,7 +29,7 @@ loaded.
 
 ## STATUS
 
-Version 0.1.0. Everything described above is built and tested, on the emulator and
+Version 0.2.0. Everything described above is built and tested, on the emulator and
 on a Dabao developer board over USB serial. What is missing is secrecy on real
 hardware: see the last paragraph.
 
@@ -50,6 +50,16 @@ its published test keys: the collateral is written, a swap to a stock boot1 and 
 loses the token for good, and the collateral changes.
 [docs/oem-signing.md](docs/oem-signing.md) describes the tests and how to run them.
 
+Version 0.2.0 adds verification and the fixes it led to. A harness cuts the power
+at every storage write, and Kani proves the PIN counter rules and the framing. The
+protocol and the token's request handling are fuzzed, and Miri runs the PKCS#11
+module's C boundary. Wycheproof, ACVP and RFC vectors run through the device's own
+crypto, and OpenSC's p11test runs against the module. The chip's engines are checked
+against software on the board. Timing was measured on the board: nothing depends on
+a PIN, a key or a GCM tag, and ECDSA no longer gives the engine its nonce, whose
+multiplication time showed it. [docs/security.md](docs/security.md) and
+[docs/development.md](docs/development.md) have the details.
+
 The board protects nothing yet. Its A0 silicon lets boot0 be rewritten, its boot0
 predates the counter-signature check, and the images are signed with keys anyone
 has. Secrecy needs a `-WD` (A2) part and a boot1 carrying our own keys, signed by
@@ -64,8 +74,8 @@ board images, with a `SHA256SUMS` file. Every file carries a build attestation f
 GitHub Actions:
 
 ```sh
-gh attestation verify baohsm_0.1.0-1_amd64.deb --repo bryandph/baohsm
-sudo apt install ./baohsm_0.1.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.1.0-1.x86_64.rpm
+gh attestation verify baohsm_0.2.0-1_amd64.deb --repo bryandph/baohsm
+sudo apt install ./baohsm_0.2.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.2.0-1.x86_64.rpm
 ```
 
 The packages put the module in the distribution's PKCS#11 directory, such as
