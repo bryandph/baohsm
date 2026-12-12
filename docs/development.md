@@ -306,23 +306,27 @@ Nothing in CI touches a board: the interoperability test, the benchmark and
 
 `device/core/src/crash.rs` cuts the power at every storage effect of a set of
 scripted request sequences: each slot write, lost or half written, and each counter
-increment, lost or made as the power goes. After each cut it starts the token again
-on what storage holds and checks that the record loaded is the last committed or the
-one being written, that no wrong PIN goes uncounted, that the PIN that should open
-each role does, that the keys are those from before or after, and that putting back
-any storage image seen during the run does not bring back a replaced PIN. It runs
-with `cargo test`.
+increment, lost or made as the power goes. The sequences cover PINs, logins,
+initialisation, making and destroying keys, RSA keys of several blocks, the backup
+passphrase, a restore, and a PIN counter moving to the next of its bank. After each
+cut it starts the token again on what storage holds and checks that the record
+loaded is the last committed or the one being written, that no wrong PIN goes
+uncounted, that the PIN that should open each role does, that the keys are those
+from before or after, that a restore cut short can be finished, that the backup
+passphrase is the old or the new, that a key made next takes a handle never given
+out, and that putting back any storage image seen during the run does not bring
+back a replaced PIN. It runs with `cargo test`.
 
 `device/core/src/model.rs` holds a model of the token: its PINs and the attempts
 each has used, who is logged in, the keys and their handles, a signature in parts,
 a backup going out or coming in, and the backup passphrase. With
 [proptest-state-machine](https://docs.rs/proptest-state-machine) it sends random
-sequences of requests, restarts, worn counters, backups and restores to the model
-and to `Hsm::handle`, and every answer and the status after every step must agree;
-a failing sequence is shrunk to a short one. Steps are drawn from what the model
-holds, so most requests name keys that exist and PINs that are current. Signatures
-and ciphertexts are checked for being there, not for their value; the test vectors
-do that. It runs 64 sequences with `cargo test`; for more:
+sequences of requests, restarts, closed links, worn counters, backups and restores
+to the model and to `Hsm::handle`, and every answer and the status after every
+step must agree; a failing sequence is shrunk to a short one. Steps are drawn from
+what the model holds, so most requests name keys that exist and PINs that are
+current. Signatures and ciphertexts are checked for being there, not for their
+value; the test vectors do that. It runs 64 sequences with `cargo test`; for more:
 
 ```sh
 PROPTEST_CASES=10000 cargo test -p baohsm-core --lib model
