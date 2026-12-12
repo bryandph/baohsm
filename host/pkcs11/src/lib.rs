@@ -3016,20 +3016,22 @@ mod tests {
         assert_eq!(unsafe { C_GetFunctionList(&mut legacy) }, CKR_OK);
         assert_eq!(list[2].pFunctionList, legacy.cast());
 
-        // The newer lists reach the same functions through their 2.40 part.
+        // The newer lists' entries work when called through them. Function
+        // addresses are not compared: Rust does not promise a function has
+        // only one, and Miri gives it several.
+        let get_list = generated::FUNCTION_LIST_3_2.C_GetInterfaceList.unwrap();
+        let mut count = 0;
+        assert_eq!(unsafe { get_list(ptr::null_mut(), &mut count) }, CKR_OK);
+        assert_eq!(count, 3);
+        let get_interface = generated::FUNCTION_LIST_3_0.C_GetInterface.unwrap();
+        let mut version = CK_VERSION { major: 3, minor: 0 };
+        let mut found = ptr::null_mut();
         assert_eq!(
-            generated::FUNCTION_LIST_3_2.C_Sign.map(|f| f as usize),
-            generated::FUNCTION_LIST.C_Sign.map(|f| f as usize),
+            unsafe { get_interface(ptr::null_mut(), &mut version, &mut found, 0) },
+            CKR_OK
         );
-        assert_eq!(
-            generated::FUNCTION_LIST_3_0
-                .C_GetInterface
-                .map(|f| f as usize),
-            {
-                let own: CK_C_GetInterface = Some(C_GetInterface);
-                own.map(|f| f as usize)
-            },
-        );
+        // SAFETY: the module returned one of its own interfaces.
+        assert_eq!(interface_version(unsafe { &*found }).minor, 0);
     }
 
     #[test]
