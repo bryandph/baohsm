@@ -8,7 +8,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod backup;
@@ -16,6 +16,8 @@ mod backup;
 mod crash;
 mod crypto;
 mod ecdsa_engine;
+#[cfg(test)]
+mod model;
 mod objects;
 mod platform;
 mod rsa_engine;

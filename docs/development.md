@@ -313,6 +313,21 @@ each role does, that the keys are those from before or after, and that putting b
 any storage image seen during the run does not bring back a replaced PIN. It runs
 with `cargo test`.
 
+`device/core/src/model.rs` holds a model of the token: its PINs and the attempts
+each has used, who is logged in, the keys and their handles, a signature in parts,
+a backup going out or coming in, and the backup passphrase. With
+[proptest-state-machine](https://docs.rs/proptest-state-machine) it sends random
+sequences of requests, restarts, worn counters, backups and restores to the model
+and to `Hsm::handle`, and every answer and the status after every step must agree;
+a failing sequence is shrunk to a short one. Steps are drawn from what the model
+holds, so most requests name keys that exist and PINs that are current. Signatures
+and ciphertexts are checked for being there, not for their value; the test vectors
+do that. It runs 64 sequences with `cargo test`; for more:
+
+```sh
+PROPTEST_CASES=10000 cargo test -p baohsm-core --lib model
+```
+
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for
 every counter value, and in `proto/src/cobs.rs` that encoding gives no zero byte and

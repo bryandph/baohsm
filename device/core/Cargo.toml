@@ -35,5 +35,9 @@ aes-gcm.workspace = true
 ghash.workspace = true
 argon2.workspace = true
 
+[dev-dependencies]
+proptest = "1.12"
+proptest-state-machine = "0.9"
+
 [lints]
 workspace = true
