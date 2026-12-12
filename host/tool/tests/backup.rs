@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
-use baohsm_emu::{new_hsm, serve};
-use baohsm_link::{self as transport, Link, Target};
+use baohsm_emu::{SERIAL, new_hsm, serve};
+use baohsm_link::{self as transport, Device, Link, Target};
 use baohsm_proto::message::{KeyKind, ObjectInfo, Request, Response, Role, Usage};
 
 const PASSPHRASE: &str = "correct horse battery staple";
@@ -181,4 +181,66 @@ fn a_backup_moves_keys_between_tokens() {
         stderr(&out)
     );
     let _ = std::fs::remove_file(&file);
+}
+
+#[test]
+fn the_device_has_to_be_named() {
+    // With neither variable set the tool looks nowhere, least of all in a
+    // directory anyone can write to.
+    let out = Command::new(env!("CARGO_BIN_EXE_baohsm"))
+        .args(["backup-passphrase"])
+        .env_remove("BAOHSM_DEVICE")
+        .env_remove("BAOHSM_SOCKET")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("set BAOHSM_DEVICE"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn a_device_with_another_serial_number_is_refused() {
+    let socket = emulator("serial-number");
+    let device = |serial: &str| Device {
+        target: Target::Socket(socket.clone()),
+        serial: Some(serial.into()),
+    };
+    assert!(device("not this one").connect().is_err());
+    let link = device(SERIAL).connect().unwrap();
+    assert!(matches!(call(&link, Request::Hello), Response::Hello(_)));
+    drop(link);
+
+    // The tool reads the expected number from the environment, and gives up
+    // before it sends the PIN: the token is not even initialised, which a
+    // login would have said.
+    let out = Command::new(env!("CARGO_BIN_EXE_baohsm"))
+        .args(["backup-passphrase"])
+        .env_remove("BAOHSM_DEVICE")
+        .env("BAOHSM_SOCKET", &socket)
+        .env("BAOHSM_SERIAL", "not this one")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("BAOHSM_SERIAL"), "{}", stderr(&out));
+}
+
+#[test]
+fn a_pin_too_long_to_be_one_is_not_sent() {
+    let socket = emulator("long-pin");
+    let out = tool(
+        &socket,
+        &["backup-passphrase"],
+        &format!("{}\n", "1".repeat(65)),
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("at most 64 bytes"),
+        "{}",
+        stderr(&out)
+    );
 }

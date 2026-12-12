@@ -98,6 +98,7 @@ version = "0.1.0"
 dependencies = [
  "baohsm-proto",
  "libc",
+ "zeroize",
 ]
 
 [[package]]
@@ -116,6 +117,7 @@ dependencies = [
  "rsa",
  "sha2",
  "shake",
+ "zeroize",
 ]
 
 [[package]]
@@ -136,6 +138,7 @@ dependencies = [
  "baohsm-link",
  "baohsm-proto",
  "libc",
+ "zeroize",
 ]
 
 [[package]]

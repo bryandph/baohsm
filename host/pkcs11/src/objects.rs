@@ -17,7 +17,10 @@
 use std::mem::size_of;
 use std::slice;
 
-use baohsm_proto::message::{KeyFamily, KeyKind, ObjectInfo, RSA_PUBLIC_EXPONENT, Usage};
+use baohsm_proto::message::{
+    KeyFamily, KeyKind, MAX_KEY_ID_LEN, MAX_OBJECT_LABEL_LEN, ObjectInfo, RSA_PUBLIC_EXPONENT,
+    Usage,
+};
 use cryptoki_sys::*;
 
 /// DER encoding of the named-curve object identifiers.
@@ -61,6 +64,39 @@ pub fn handle(device_handle: u32, class: Class) -> CK_OBJECT_HANDLE {
 pub fn device_handle(handle: CK_OBJECT_HANDLE) -> Option<(u32, bool)> {
     let device = u32::try_from(handle / 2).ok()?;
     (device != 0).then_some((device, handle % 2 == 1))
+}
+
+/// Most keys a device is believed to hold. The token has room for 188.
+pub const MAX_OBJECTS: usize = 256;
+
+/// Length of the public part of a key of this kind, in bytes, as the device
+/// reports it. `None` for a kind the device no longer reports.
+fn public_len(kind: KeyKind) -> Option<usize> {
+    match kind {
+        KeyKind::Aes256 => Some(0),
+        // An uncompressed point: a byte, then two coordinates.
+        KeyKind::EcP384 => Some(97),
+        KeyKind::EcP521 => Some(133),
+        // The encoded public keys of FIPS 204.
+        KeyKind::MlDsa44 => Some(1312),
+        KeyKind::MlDsa65 => Some(1952),
+        KeyKind::MlDsa87 => Some(2592),
+        // The modulus, as long as the key.
+        KeyKind::Rsa3072 => Some(384),
+        KeyKind::Rsa4096 => Some(512),
+        KeyKind::Ed25519 => Some(32),
+        KeyKind::RetiredEcP256 => None,
+    }
+}
+
+/// Whether what the device said of an object could be true. The device is
+/// not taken on trust: these fields are handed on to the application, and
+/// the encodings built from them assume their lengths.
+pub fn plausible(info: &ObjectInfo) -> bool {
+    info.handle != 0
+        && info.label.len() <= MAX_OBJECT_LABEL_LEN
+        && info.key_id.len() <= MAX_KEY_ID_LEN
+        && public_len(info.kind) == Some(info.public.len())
 }
 
 /// The PKCS#11 objects one device key appears as.
@@ -638,6 +674,51 @@ mod tests {
         assert_eq!(device_handle(11), Some((5, true)));
         assert_eq!(device_handle(0), None);
         assert_eq!(device_handle(1), None);
+    }
+
+    #[test]
+    fn what_the_device_says_of_an_object_is_checked() {
+        assert!(plausible(&ec_info()));
+        let aes = ObjectInfo {
+            kind: KeyKind::Aes256,
+            public: vec![],
+            ..ec_info()
+        };
+        assert!(plausible(&aes));
+        for wrong in [
+            ObjectInfo {
+                handle: 0,
+                ..ec_info()
+            },
+            ObjectInfo {
+                label: "x".repeat(MAX_OBJECT_LABEL_LEN + 1),
+                ..ec_info()
+            },
+            ObjectInfo {
+                key_id: vec![0; MAX_KEY_ID_LEN + 1],
+                ..ec_info()
+            },
+            // A point too long for its one length byte.
+            ObjectInfo {
+                public: vec![4; 300],
+                ..ec_info()
+            },
+            ObjectInfo {
+                kind: KeyKind::EcP521,
+                ..ec_info()
+            },
+            ObjectInfo {
+                kind: KeyKind::RetiredEcP256,
+                public: vec![4; 65],
+                ..ec_info()
+            },
+            ObjectInfo {
+                public: vec![1],
+                ..aes
+            },
+        ] {
+            assert!(!plausible(&wrong), "{wrong:?}");
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ use baohsm_proto::message::{
     Response, Role, StatusInfo, Usage,
 };
 use cryptoki_sys::*;
+use zeroize::Zeroizing;
 
 /// The one slot this module exposes.
 pub const SLOT_ID: CK_SLOT_ID = 0;
@@ -332,12 +333,20 @@ struct Crypt {
     params: CryptParams,
     /// What `C_EncryptUpdate` or `C_DecryptUpdate` has taken in. The device
     /// works on a whole message, so the parts wait here for the last call.
-    parts: Vec<u8>,
+    /// They can be data to encrypt, so they are zeroed when dropped, and
+    /// given their full room at the first part so that they never move.
+    parts: Zeroizing<Vec<u8>>,
 }
 
 struct Module {
-    /// Where the device is reached.
-    target: transport::Target,
+    /// The process that initialised the module. A child made by `fork`
+    /// inherits the module's memory and its open link, but must not use
+    /// either: it would mix its frames with its parent's and share the
+    /// parent's login.
+    pid: u32,
+    /// Where the device is reached, and which device it must be. `None` if
+    /// the environment names no device, in which case no token is present.
+    device: Option<transport::Device>,
     /// Open while any session exists.
     link: Option<transport::Link>,
     sessions: BTreeMap<CK_SESSION_HANDLE, Session>,
@@ -352,7 +361,20 @@ static MODULE: Mutex<Option<Module>> = Mutex::new(None);
 fn module() -> MutexGuard<'static, Option<Module>> {
     // Every path that changes the state leaves it consistent before it can
     // fail, so a panic elsewhere cannot leave it broken.
-    MODULE.lock().unwrap_or_else(PoisonError::into_inner)
+    let mut guard = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
+    // In a child made by `fork` the module is not initialised, as PKCS#11
+    // has it. What was inherited is let go without a word to the device,
+    // so the parent's login and whatever it is in the middle of are left
+    // alone.
+    if guard
+        .as_ref()
+        .is_some_and(|module| module.pid != std::process::id())
+    {
+        if let Some(inherited) = guard.take() {
+            inherited.abandon();
+        }
+    }
+    guard
 }
 
 /// Runs an entry point, turning a panic into `CKR_GENERAL_ERROR`. A panic is
@@ -421,6 +443,24 @@ fn wrong_length_is_incorrect(code: CK_RV) -> CK_RV {
 }
 
 impl Module {
+    /// Lets go of everything without telling the device.
+    fn abandon(mut self) {
+        if let Some(link) = self.link.take() {
+            link.abandon();
+        }
+    }
+
+    /// The login is over. It is the token's, so every session's operations
+    /// end with it, along with anything they were holding.
+    fn logged_out(&mut self) {
+        self.login = None;
+        for state in self.sessions.values_mut() {
+            state.found = None;
+            state.crypt = None;
+            state.sign = None;
+        }
+    }
+
     /// The link failed. The device has dropped any login with it, so the
     /// sessions that depended on it are gone too.
     fn link_lost(&mut self) -> CK_RV {
@@ -451,15 +491,24 @@ impl Module {
         let body = transport::encode(request).ok_or(CKR_DATA_LEN_RANGE)?;
         let link = match self.link.take() {
             Some(link) => link,
-            None => match transport::connect(&self.target) {
-                Ok(link) => link,
-                Err(_) => return Err(self.link_lost()),
+            // No device was named, or none is there, or it is not the one
+            // the operator named.
+            None => match self.device.as_ref().map(transport::Device::connect) {
+                Some(Ok(link)) => link,
+                _ => return Err(self.link_lost()),
             },
         };
         let response = match transport::call(&link, &body) {
             Ok(response) => response,
             Err(_) => return Err(self.link_lost()),
         };
+        // The module only asks for what the role it believes is logged in
+        // may do, so this means the device has lost the login: it restarted,
+        // or something else on the port ended it. Believing otherwise would
+        // leave the application unable to log in again.
+        if response == Response::Error(ErrorCode::NotLoggedIn) {
+            self.logged_out();
+        }
         // Without sessions there is no login to preserve, and letting go of
         // the link lets other applications reach the device.
         if !self.sessions.is_empty() {
@@ -487,10 +536,14 @@ impl Module {
     }
 
     /// The last session closed. PKCS#11 logs the application out at that
-    /// point; closing the link makes the device do the same.
-    fn sessions_ended(&mut self) {
-        self.link = None;
+    /// point; closing the link makes the device do the same. An error means
+    /// the device was not heard to do so, and may still be logged in.
+    fn sessions_ended(&mut self) -> Result<(), CK_RV> {
         self.login = None;
+        match self.link.take() {
+            Some(link) => link.close().map_err(|_| CKR_DEVICE_ERROR),
+            None => Ok(()),
+        }
     }
 }
 
@@ -514,14 +567,27 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
     field
 }
 
-/// Borrows a PIN or other byte string the caller passed. A null pointer
-/// would mean a PIN pad on the device, which it does not have.
+/// Borrows a byte string the caller passed.
 unsafe fn bytes<'a>(pointer: *const u8, len: CK_ULONG) -> Result<&'a [u8], CK_RV> {
     if pointer.is_null() {
         return Err(CKR_ARGUMENTS_BAD);
     }
     // SAFETY: the caller passes `len` readable bytes.
     Ok(unsafe { slice::from_raw_parts(pointer, len as usize) })
+}
+
+/// Borrows a PIN the caller passed. A null pointer would mean a PIN pad on
+/// the device, which it does not have. A PIN longer than any the device
+/// takes is refused before a byte of it is read.
+unsafe fn pin_bytes<'a>(pointer: *const u8, len: CK_ULONG) -> Result<&'a [u8], CK_RV> {
+    if pointer.is_null() {
+        return Err(CKR_ARGUMENTS_BAD);
+    }
+    if len > MAX_PIN_LEN as CK_ULONG {
+        return Err(CKR_PIN_LEN_RANGE);
+    }
+    // SAFETY: forwarded from the caller.
+    unsafe { bytes(pointer, len) }
 }
 
 /// Writes a list through the two-call convention PKCS#11 uses: a null buffer
@@ -595,7 +661,8 @@ pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> C
             return CKR_CRYPTOKI_ALREADY_INITIALIZED;
         }
         *guard = Some(Module {
-            target: transport::Target::from_env(),
+            pid: std::process::id(),
+            device: transport::Device::from_env().ok(),
             link: None,
             sessions: BTreeMap::new(),
             next_handle: 1,
@@ -611,11 +678,13 @@ pub unsafe extern "C" fn C_Finalize(reserved: *mut std::os::raw::c_void) -> CK_R
         if !reserved.is_null() {
             return CKR_ARGUMENTS_BAD;
         }
-        // Dropping the module closes the link, which logs out on the device.
-        match module().take() {
-            Some(_) => CKR_OK,
-            None => CKR_CRYPTOKI_NOT_INITIALIZED,
-        }
+        // Closing the link logs out on the device. The module is finalised
+        // either way; an error says the device was not heard to log out.
+        let Some(mut module) = module().take() else {
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
+        };
+        module.sessions.clear();
+        module.sessions_ended().err().unwrap_or(CKR_OK)
     })
 }
 
@@ -979,17 +1048,17 @@ pub unsafe extern "C" fn C_InitToken(
             // padded with spaces.
             let (so_pin, label) = unsafe {
                 (
-                    bytes(pin, pin_len)?,
+                    pin_bytes(pin, pin_len)?,
                     bytes(label, MAX_LABEL_LEN as CK_ULONG)?,
                 )
             };
             let label = std::str::from_utf8(label)
                 .map_err(|_| CKR_ARGUMENTS_BAD)?
                 .trim_end_matches(' ');
-            module.expect_ok(&Request::InitToken {
+            module.expect_ok(&transport::Wiped(Request::InitToken {
                 so_pin: so_pin.to_vec(),
                 label: label.into(),
-            })
+            }))
         })
     })
 }
@@ -1007,8 +1076,8 @@ pub unsafe extern "C" fn C_InitPIN(
                 return Err(CKR_USER_NOT_LOGGED_IN);
             }
             // SAFETY: the caller passes the PIN.
-            let pin = unsafe { bytes(pin, pin_len)? };
-            module.expect_ok(&Request::InitPin { pin: pin.to_vec() })
+            let pin = unsafe { pin_bytes(pin, pin_len)? };
+            module.expect_ok(&transport::Wiped(Request::InitPin { pin: pin.to_vec() }))
         })
     })
 }
@@ -1026,18 +1095,27 @@ pub unsafe extern "C" fn C_SetPIN(
             if !module.session(session)?.read_write {
                 return Err(CKR_SESSION_READ_ONLY);
             }
-            // SAFETY: the caller passes both PINs.
-            let (old, new) = unsafe { (bytes(old_pin, old_len)?, bytes(new_pin, new_len)?) };
+            if old_pin.is_null() || new_pin.is_null() {
+                return Err(CKR_ARGUMENTS_BAD);
+            }
+            // SAFETY: the caller passes both PINs. An old PIN too long to be
+            // one is simply wrong.
+            let (old, new) = unsafe {
+                (
+                    pin_bytes(old_pin, old_len).map_err(wrong_length_is_incorrect)?,
+                    pin_bytes(new_pin, new_len)?,
+                )
+            };
             if !(MIN_PIN_LEN..=MAX_PIN_LEN).contains(&new.len()) {
                 return Err(CKR_PIN_LEN_RANGE);
             }
             // The new PIN's length is fine, so a length complaint from the device
             // is about the old one.
             module
-                .expect_ok(&Request::SetPin {
+                .expect_ok(&transport::Wiped(Request::SetPin {
                     old: old.to_vec(),
                     new: new.to_vec(),
-                })
+                }))
                 .map_err(wrong_length_is_incorrect)
         })
     })
@@ -1092,8 +1170,10 @@ pub unsafe extern "C" fn C_CloseSession(session: CK_SESSION_HANDLE) -> CK_RV {
                 .sessions
                 .remove(&session)
                 .ok_or(CKR_SESSION_HANDLE_INVALID)?;
+            // The session is closed either way; an error says the device
+            // was not heard to log out.
             if module.sessions.is_empty() {
-                module.sessions_ended();
+                module.sessions_ended()?;
             }
             Ok(())
         })
@@ -1106,8 +1186,7 @@ pub unsafe extern "C" fn C_CloseAllSessions(slot_id: CK_SLOT_ID) -> CK_RV {
         run(|module| {
             check_slot(slot_id)?;
             module.sessions.clear();
-            module.sessions_ended();
-            Ok(())
+            module.sessions_ended()
         })
     })
 }
@@ -1171,12 +1250,12 @@ pub unsafe extern "C" fn C_Login(
                 return Err(CKR_SESSION_READ_ONLY_EXISTS);
             }
             // SAFETY: the caller passes the PIN.
-            let pin = unsafe { bytes(pin, pin_len)? };
+            let pin = unsafe { pin_bytes(pin, pin_len).map_err(wrong_length_is_incorrect)? };
             module
-                .expect_ok(&Request::Login {
+                .expect_ok(&transport::Wiped(Request::Login {
                     role,
                     pin: pin.to_vec(),
-                })
+                }))
                 .map_err(wrong_length_is_incorrect)?;
             module.login = Some(role);
             Ok(())
@@ -1192,16 +1271,11 @@ pub unsafe extern "C" fn C_Logout(session: CK_SESSION_HANDLE) -> CK_RV {
             if module.login.is_none() {
                 return Err(CKR_USER_NOT_LOGGED_IN);
             }
-            // The login is the token's, so every session's operations end with
-            // it, along with anything they were holding.
-            for state in module.sessions.values_mut() {
-                state.found = None;
-                state.crypt = None;
-                state.sign = None;
-            }
-            module.expect_ok(&Request::Logout)?;
-            module.login = None;
-            Ok(())
+            // The module forgets the login whatever the device answers. If
+            // the device had lost it already, holding on to it here would
+            // leave the application unable to log in or out.
+            module.logged_out();
+            module.expect_ok(&Request::Logout)
         })
     })
 }
@@ -1262,7 +1336,19 @@ impl Module {
             usage,
         };
         match self.call(&request)? {
-            Response::Object(info) => Ok(info),
+            Response::Object(info) if info.kind == kind && objects::plausible(&info) => Ok(info),
+            _ => Err(CKR_DEVICE_ERROR),
+        }
+    }
+
+    /// Asks the device for one object. The answer is not taken on trust: it
+    /// must be the object asked for, with fields of the lengths that kind
+    /// of key has.
+    fn object_info(&mut self, handle: u32) -> Result<ObjectInfo, CK_RV> {
+        match self.call(&Request::GetObject { handle })? {
+            Response::Object(info) if info.handle == handle && objects::plausible(&info) => {
+                Ok(info)
+            }
             _ => Err(CKR_DEVICE_ERROR),
         }
     }
@@ -1276,12 +1362,14 @@ impl Module {
         let Response::ObjectHandles(handles) = self.call(&Request::ListObjects)? else {
             return Err(CKR_DEVICE_ERROR);
         };
+        // Each handle costs a request, so a device that lists more than it
+        // could hold is not followed.
+        if handles.len() > objects::MAX_OBJECTS {
+            return Err(CKR_DEVICE_ERROR);
+        }
         let mut found = Vec::new();
         for handle in handles {
-            match self.call(&Request::GetObject { handle })? {
-                Response::Object(info) => found.extend(objects::objects_of(info)),
-                _ => return Err(CKR_DEVICE_ERROR),
-            }
+            found.extend(objects::objects_of(self.object_info(handle)?));
         }
         Ok(found)
     }
@@ -1293,12 +1381,8 @@ impl Module {
             return Err(CKR_OBJECT_HANDLE_INVALID);
         }
         let (device, public) = objects::device_handle(handle).ok_or(CKR_OBJECT_HANDLE_INVALID)?;
-        match self.call(&Request::GetObject { handle: device })? {
-            Response::Object(info) => {
-                objects::Object::resolve(info, public).ok_or(CKR_OBJECT_HANDLE_INVALID)
-            }
-            _ => Err(CKR_DEVICE_ERROR),
-        }
+        let info = self.object_info(device)?;
+        objects::Object::resolve(info, public).ok_or(CKR_OBJECT_HANDLE_INVALID)
     }
 }
 
@@ -1721,7 +1805,7 @@ unsafe fn crypt_init(
         decrypt,
         key: object.info.handle,
         params,
-        parts: Vec::new(),
+        parts: Zeroizing::new(Vec::new()),
     });
     Ok(())
 }
@@ -1776,7 +1860,10 @@ unsafe fn crypt(
     }
 
     let Some(Crypt {
-        key, params, parts, ..
+        key,
+        params,
+        mut parts,
+        ..
     }) = state.crypt.take()
     else {
         return Err(CKR_OPERATION_NOT_INITIALIZED);
@@ -1795,7 +1882,8 @@ unsafe fn crypt(
         return Err(too_long);
     }
     let data = match input {
-        None => parts,
+        // Moved out, not copied; the request zeroes it.
+        None => std::mem::take(&mut *parts),
         Some((_, 0)) => Vec::new(),
         // SAFETY: the caller passes `input_len` readable bytes.
         Some((data, _)) => unsafe { slice::from_raw_parts(data, input_len).to_vec() },
@@ -1829,11 +1917,14 @@ unsafe fn crypt(
             false,
         ),
     };
+    // The request may hold data to encrypt and the answer what was
+    // decrypted, so both are zeroed once they have been used.
+    let request = transport::Wiped(request);
     let result = match module.call(&request) {
         Ok(Response::Data(result))
             if result.len() == needed || (!exact && result.len() < needed) =>
         {
-            result
+            Zeroizing::new(result)
         }
         Ok(_) => return Err(CKR_DEVICE_ERROR),
         // The device refuses a ciphertext that cannot be right as invalid.
@@ -1915,7 +2006,12 @@ unsafe fn crypt_update(
         // SAFETY: the caller passes a valid length pointer.
         unsafe { output_len.write(0) };
         return Ok(());
-    } else if crypt.parts.len() + part_len as usize > limit {
+    } else if !matches!(
+        crypt.parts.len().checked_add(part_len as usize),
+        Some(total) if total <= limit
+    ) {
+        // Checked before the part is touched: a length that is too large,
+        // or large enough to wrap the sum, must not be read from.
         Err(if decrypt {
             CKR_ENCRYPTED_DATA_LEN_RANGE
         } else {
@@ -1923,6 +2019,9 @@ unsafe fn crypt_update(
         })
     } else {
         if part_len != 0 {
+            if crypt.parts.capacity() < limit {
+                crypt.parts.reserve_exact(limit);
+            }
             // SAFETY: the caller passes `part_len` readable bytes.
             crypt
                 .parts
@@ -2463,15 +2562,179 @@ pub unsafe extern "C" fn C_SignFinal(
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_panic_becomes_an_error_and_drops_the_link() {
-        *module() = Some(Module {
-            target: transport::Target::from_env(),
+    /// The tests here share the module's one state, so they take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    fn module_without_a_device() -> Module {
+        Module {
+            pid: std::process::id(),
+            device: None,
             link: None,
             sessions: BTreeMap::new(),
             next_handle: 1,
             login: Some(Role::User),
+        }
+    }
+
+    /// A module with one session, linked to a device in this process that
+    /// answers each request as `answer` says. Such a device can say what a
+    /// real one never would.
+    fn module_with_a_device(name: &str, answer: fn(Request) -> Response) -> Module {
+        use baohsm_proto::frame::Direction;
+        use baohsm_proto::message;
+        use baohsm_proto::stdio::{read_message, write_message};
+        use std::os::unix::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!("baohsm-{}-{name}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                while let Ok(Some(request)) = read_message(&mut reader) {
+                    let reply = answer(message::decode(&request.body).unwrap());
+                    let body = message::encode(&reply).unwrap();
+                    let id = request.request_id;
+                    write_message(&mut &stream, Direction::Response, id, &body).unwrap();
+                }
+            }
         });
+        let mut module = module_without_a_device();
+        module.device = Some(transport::Device {
+            target: transport::Target::Socket(path),
+            serial: None,
+        });
+        module.sessions.insert(
+            1,
+            Session {
+                read_write: true,
+                found: Some(vec![2]),
+                crypt: None,
+                sign: None,
+            },
+        );
+        module
+    }
+
+    #[test]
+    fn a_login_the_device_has_lost_is_forgotten() {
+        let mut module =
+            module_with_a_device("lost-login", |_| Response::Error(ErrorCode::NotLoggedIn));
+        assert_eq!(module.login, Some(Role::User));
+        assert_eq!(
+            module.call(&Request::ListObjects).err(),
+            Some(CKR_USER_NOT_LOGGED_IN)
+        );
+        // The module no longer believes in the login, so the application can
+        // log in again, and what the sessions held under it is gone.
+        assert_eq!(module.login, None);
+        assert!(module.sessions[&1].found.is_none());
+    }
+
+    #[test]
+    fn what_the_device_lists_is_not_taken_on_trust() {
+        let mut module = module_with_a_device("long-list", |request| match request {
+            Request::ListObjects => Response::ObjectHandles(vec![1; objects::MAX_OBJECTS + 1]),
+            _ => Response::Error(ErrorCode::Device),
+        });
+        assert_eq!(module.visible_objects().err(), Some(CKR_DEVICE_ERROR));
+
+        // An object other than the one asked for, and one whose public key
+        // is no length a key of its kind has.
+        let mut module = module_with_a_device("odd-objects", |request| match request {
+            Request::GetObject { handle } => Response::Object(ObjectInfo {
+                handle: if handle == 5 { 6 } else { handle },
+                kind: KeyKind::EcP384,
+                label: String::new(),
+                key_id: Vec::new(),
+                usage: Usage::default(),
+                public: vec![4; if handle == 7 { 300 } else { 97 }],
+            }),
+            _ => Response::Error(ErrorCode::Device),
+        });
+        assert_eq!(module.object_info(5).err(), Some(CKR_DEVICE_ERROR));
+        assert_eq!(module.object_info(7).err(), Some(CKR_DEVICE_ERROR));
+        assert_eq!(module.object_info(8).map(|info| info.handle), Ok(8));
+    }
+
+    #[test]
+    fn a_forked_child_starts_uninitialised() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        // As a child sees the module it inherited: made by another process.
+        *module() = Some(Module {
+            pid: std::process::id().wrapping_add(1),
+            ..module_without_a_device()
+        });
+        assert_eq!(run(|_| Ok(())), CKR_CRYPTOKI_NOT_INITIALIZED);
+        assert!(module().is_none());
+    }
+
+    #[test]
+    fn no_token_is_present_when_no_device_is_named() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut module = module_without_a_device();
+        module.login = None;
+        assert_eq!(module.hello(), Err(CKR_TOKEN_NOT_PRESENT));
+    }
+
+    #[test]
+    fn an_update_with_an_impossible_length_reads_nothing() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut module = module_without_a_device();
+        module.sessions.insert(
+            1,
+            Session {
+                read_write: false,
+                found: None,
+                sign: None,
+                crypt: Some(Crypt {
+                    decrypt: false,
+                    key: 1,
+                    params: CryptParams::Gcm {
+                        nonce: vec![0; GCM_NONCE_LEN],
+                        aad: Vec::new(),
+                    },
+                    parts: Zeroizing::new(vec![1, 2, 3]),
+                }),
+            },
+        );
+        // Added to what is already held, this length wraps round to a small
+        // one. The part is never read, so a pointer to one byte will do.
+        let (mut part, mut output, mut output_len) = ([0u8], [0u8], 0);
+        let rv = unsafe {
+            crypt_update(
+                &mut module,
+                1,
+                part.as_mut_ptr(),
+                CK_ULONG::MAX,
+                output.as_mut_ptr(),
+                &mut output_len,
+                false,
+            )
+        };
+        assert_eq!(rv, Err(CKR_DATA_LEN_RANGE));
+        // A failure ends the operation.
+        assert!(module.sessions[&1].crypt.is_none());
+    }
+
+    #[test]
+    fn a_pin_too_long_to_be_one_is_not_read() {
+        let pin = [b'1'; 1];
+        // The length is a lie; the PIN must be refused without reading it.
+        let long = unsafe { pin_bytes(pin.as_ptr(), MAX_PIN_LEN as CK_ULONG + 1) };
+        assert_eq!(long.err(), Some(CKR_PIN_LEN_RANGE));
+        assert_eq!(unsafe { pin_bytes(pin.as_ptr(), 1) }, Ok(&pin[..]));
+        assert_eq!(
+            unsafe { pin_bytes(ptr::null(), 1) }.err(),
+            Some(CKR_ARGUMENTS_BAD)
+        );
+    }
+
+    #[test]
+    fn a_panic_becomes_an_error_and_drops_the_link() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        *module() = Some(module_without_a_device());
         // A panic with the module locked, which poisons the lock.
         let rv = catch_panics(|| {
             let _held = module();

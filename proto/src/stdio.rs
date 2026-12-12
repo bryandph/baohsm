@@ -1,7 +1,6 @@
 //! Blocking message transfer over `std::io`.
 
 use std::io::{self, BufRead, Read, Write};
-use std::path::PathBuf;
 
 use crate::frame::{Direction, Frame, FrameError, MAX_WIRE, Message, Reassembler, fragment};
 
@@ -17,7 +16,10 @@ pub fn write_message<W: Write>(
     body: &[u8],
 ) -> io::Result<()> {
     for frame in fragment(direction, request_id, body).map_err(invalid)? {
-        writer.write_all(&frame.to_wire().map_err(invalid)?)?;
+        // A request can carry a PIN, so the encoded frame is zeroed once it
+        // has been written.
+        let wire = zeroize::Zeroizing::new(frame.to_wire().map_err(invalid)?);
+        writer.write_all(&wire)?;
     }
     writer.flush()
 }
@@ -61,20 +63,6 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Message>> {
             return Ok(Some(message));
         }
     }
-}
-
-/// Where the emulated device listens and the host module connects when no
-/// device path is configured: `$BAOHSM_SOCKET`, else `baohsm.sock` in
-/// `$XDG_RUNTIME_DIR`, else in the system temporary directory.
-pub fn default_socket_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("BAOHSM_SOCKET").filter(|p| !p.is_empty()) {
-        return PathBuf::from(path);
-    }
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("baohsm.sock")
 }
 
 #[cfg(test)]

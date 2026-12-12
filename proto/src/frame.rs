@@ -79,6 +79,8 @@ pub enum FrameError {
     Sequence,
     /// The message exceeds [`MAX_MESSAGE`].
     MessageTooLarge,
+    /// A fragment with more to follow carried nothing.
+    EmptyFragment,
 }
 
 impl fmt::Display for FrameError {
@@ -92,6 +94,7 @@ impl fmt::Display for FrameError {
             Self::PayloadTooLarge => f.write_str("frame payload too large"),
             Self::Sequence => f.write_str("fragment out of sequence"),
             Self::MessageTooLarge => f.write_str("message too large"),
+            Self::EmptyFragment => f.write_str("empty fragment with more to follow"),
         }
     }
 }
@@ -112,7 +115,11 @@ impl Frame {
         if self.more {
             flags |= FLAG_MORE;
         }
-        let mut raw = Vec::with_capacity(HEADER_LEN + self.payload.len() + CRC_LEN);
+        // A request can carry a PIN, so the bytes before encoding are zeroed.
+        // Sized to fit, so it never moves and leaves a copy.
+        let mut raw = zeroize::Zeroizing::new(Vec::with_capacity(
+            HEADER_LEN + self.payload.len() + CRC_LEN,
+        ));
         raw.push(VERSION);
         raw.push(flags);
         raw.extend_from_slice(&self.request_id.to_le_bytes());
@@ -227,6 +234,11 @@ impl Reassembler {
             Some(current) if current == key && frame.sequence == self.next_sequence => {}
             _ => return Err(FrameError::Sequence),
         }
+        // A sender has no reason to split off nothing, and frames that add
+        // nothing would let a message go on without end.
+        if frame.more && frame.payload.is_empty() {
+            return Err(FrameError::EmptyFragment);
+        }
         if self.body.len() + frame.payload.len() > MAX_MESSAGE {
             return Err(FrameError::MessageTooLarge);
         }
@@ -239,7 +251,10 @@ impl Reassembler {
             self.body = larger;
         }
         self.body.extend_from_slice(&frame.payload);
-        self.next_sequence += 1;
+        self.next_sequence = self
+            .next_sequence
+            .checked_add(1)
+            .ok_or(FrameError::Sequence)?;
         if frame.more {
             return Ok(None);
         }
@@ -356,5 +371,24 @@ mod tests {
         assert_eq!(reassembler.push(other), Err(FrameError::Sequence));
         let single = fragment(Direction::Request, 3, b"ok").unwrap().remove(0);
         assert_eq!(reassembler.push(single).unwrap().unwrap().body, b"ok");
+    }
+
+    #[test]
+    fn rejects_an_empty_fragment_with_more_to_follow() {
+        let mut reassembler = Reassembler::new();
+        let mut empty = frame(vec![]);
+        empty.more = true;
+        assert_eq!(
+            reassembler.push(empty.clone()),
+            Err(FrameError::EmptyFragment)
+        );
+        // Mid-message as well, and the reassembler recovers afterwards.
+        let frames = fragment(Direction::Response, 0xBEEF, &[9; MAX_PAYLOAD + 1]).unwrap();
+        assert_eq!(reassembler.push(frames[0].clone()), Ok(None));
+        empty.sequence = 1;
+        assert_eq!(reassembler.push(empty), Err(FrameError::EmptyFragment));
+        // An empty message is one frame with nothing after it.
+        let message = reassembler.push(frame(vec![])).unwrap().unwrap();
+        assert!(message.body.is_empty());
     }
 }

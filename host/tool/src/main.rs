@@ -9,15 +9,23 @@
 //! Every command needs the security officer PIN. PINs and passphrases are
 //! read from the terminal without echo, or a line each from standard input
 //! when it is not a terminal. The device is found as the PKCS#11 module
-//! finds it, through `BAOHSM_DEVICE` or `BAOHSM_SOCKET`.
+//! finds it, through `BAOHSM_DEVICE` or `BAOHSM_SOCKET`, and checked
+//! against `BAOHSM_SERIAL` if that is set.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::mem::MaybeUninit;
 use std::os::unix::fs::OpenOptionsExt;
 use std::process::ExitCode;
+use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 
-use baohsm_link::{self as transport, Link, Target};
-use baohsm_proto::message::{BACKUP_CHUNK_LEN, ErrorCode, Request, Response, Role};
+use baohsm_link::{self as transport, Link, Wiped};
+use baohsm_proto::message::{
+    BACKUP_CHUNK_LEN, ErrorCode, MAX_BACKUP_LEN, MAX_PASSPHRASE_LEN, MAX_PIN_LEN, Request,
+    Response, Role,
+};
+use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: baohsm backup-passphrase | backup FILE | restore FILE";
 
@@ -56,27 +64,90 @@ fn explain(code: ErrorCode) -> &'static str {
     }
 }
 
-/// Reads one secret, without echo when it comes from a terminal.
-fn secret(prompt: &str, input: &mut impl BufRead) -> io::Result<Vec<u8>> {
-    let mut line = String::new();
+/// Reads one secret of at most `max` bytes, without echo when it comes from
+/// a terminal. It is zeroed when it is dropped.
+fn secret(prompt: &str, input: &mut impl BufRead, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     if io::stdin().is_terminal() {
         let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
         write!(tty, "{prompt}: ")?;
         tty.flush()?;
         let _echo = EchoOff::new(&tty)?;
-        io::BufReader::new(&tty).read_line(&mut line)?;
+        let line = secret_line(&mut &tty, max);
         writeln!(tty)?;
+        line
     } else {
-        input.read_line(&mut line)?;
+        // Standard input keeps its own buffer, which cannot be zeroed from
+        // here.
+        secret_line(input, max)
     }
-    let trimmed = line.trim_end_matches(['\n', '\r']).as_bytes().to_vec();
-    Ok(trimmed)
 }
 
-/// Turns terminal echo off until dropped.
+/// Reads up to the end of a line, a byte at a time, into a buffer that is
+/// never moved and is zeroed when dropped, so no copy of the secret is left
+/// behind. A line longer than `max` cannot be right and is not read to its
+/// end.
+fn secret_line(input: &mut impl Read, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
+    // Room for the longest secret and a carriage return after it.
+    let mut line = Zeroizing::new(Vec::with_capacity(max + 1));
+    let mut byte = Zeroizing::new([0u8]);
+    loop {
+        match input.read(&mut *byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) if line.len() > max => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("a PIN or passphrase here is at most {max} bytes"),
+                ));
+            }
+            Ok(_) => line.push(byte[0]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    if line.len() > max {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("a PIN or passphrase here is at most {max} bytes"),
+        ));
+    }
+    Ok(line)
+}
+
+/// The terminal whose echo is off, and the settings to put back, for the
+/// signal handler. The descriptor is -1 when there is nothing to put back.
+static ECHO_FD: AtomicI32 = AtomicI32::new(-1);
+static mut ECHO_SAVED: MaybeUninit<libc::termios> = MaybeUninit::uninit();
+
+/// The signals that end the program from the keyboard or from outside.
+const ENDING: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+
+/// Puts the terminal's echo back, then lets the signal do what it would
+/// have done. Only calls that are safe in a signal handler are made.
+extern "C" fn restore_echo(signal: libc::c_int) {
+    let fd = ECHO_FD.load(Ordering::SeqCst);
+    // SAFETY: the settings were written before the descriptor was, and are
+    // not written again while it is set. The signal is raised again with
+    // its default action, which ends the program.
+    unsafe {
+        if fd >= 0 {
+            libc::tcsetattr(fd, libc::TCSANOW, ptr::addr_of!(ECHO_SAVED).cast());
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Turns terminal echo off until dropped, or until a signal ends the
+/// program: Ctrl-C at the prompt must not leave the terminal silent.
 struct EchoOff {
     fd: i32,
     saved: libc::termios,
+    /// What each of the ending signals did before.
+    handlers: [libc::sighandler_t; ENDING.len()],
 }
 
 impl EchoOff {
@@ -88,20 +159,49 @@ impl EchoOff {
         if unsafe { libc::tcgetattr(fd, &mut saved) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: no handler reads the settings until the descriptor is set,
+        // which comes after.
+        unsafe { ptr::addr_of_mut!(ECHO_SAVED).write(MaybeUninit::new(saved)) };
+        ECHO_FD.store(fd, Ordering::SeqCst);
+        let handler = restore_echo as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        let handlers = ENDING.map(|signal| {
+            // SAFETY: the handler is a function of the right type.
+            let before = unsafe { libc::signal(signal, handler) };
+            // A signal the program was started ignoring stays ignored.
+            if before == libc::SIG_IGN {
+                // SAFETY: as above.
+                unsafe { libc::signal(signal, libc::SIG_IGN) };
+            }
+            before
+        });
+        let echo = Self {
+            fd,
+            saved,
+            handlers,
+        };
         let mut quiet = saved;
         quiet.c_lflag &= !libc::ECHO;
-        // SAFETY: as above.
+        // SAFETY: as above. Dropping `echo` on failure undoes the rest.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self { fd, saved })
+        Ok(echo)
     }
 }
 
 impl Drop for EchoOff {
     fn drop(&mut self) {
-        // SAFETY: restores the settings read in `new` on the same terminal.
-        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved) };
+        // SAFETY: restores the settings read in `new` on the same terminal,
+        // and the signals' earlier handlers.
+        unsafe {
+            libc::tcsetattr(self.fd, libc::TCSANOW, &self.saved);
+            ECHO_FD.store(-1, Ordering::SeqCst);
+            for (signal, before) in ENDING.into_iter().zip(self.handlers) {
+                if before != libc::SIG_ERR {
+                    libc::signal(signal, before);
+                }
+            }
+        }
     }
 }
 
@@ -126,12 +226,13 @@ impl Device {
 
     /// Connects and logs the officer in.
     fn officer(input: &mut impl BufRead) -> Result<Self, Failure> {
-        let device = Self(transport::connect(&Target::from_env())?);
-        let pin = secret("Security officer PIN", input)?;
-        device.expect_ok(&Request::Login {
+        let device = Self(transport::Device::from_env()?.connect()?);
+        let mut pin = secret("Security officer PIN", input, MAX_PIN_LEN)?;
+        // The PIN is moved into the request, not copied, and zeroed with it.
+        device.expect_ok(&Wiped(Request::Login {
             role: Role::SecurityOfficer,
-            pin,
-        })?;
+            pin: std::mem::take(&mut *pin),
+        }))?;
         Ok(device)
     }
 }
@@ -145,13 +246,17 @@ impl Drop for Device {
 
 fn set_passphrase(input: &mut impl BufRead) -> Result<(), Failure> {
     let device = Device::officer(input)?;
-    let old = secret("Current backup passphrase (empty if none)", input)?;
-    let new = secret("New backup passphrase", input)?;
-    if secret("New backup passphrase again", input)? != new {
+    let max = MAX_PASSPHRASE_LEN;
+    let mut old = secret("Current backup passphrase (empty if none)", input, max)?;
+    let mut new = secret("New backup passphrase", input, max)?;
+    if secret("New backup passphrase again", input, max)? != new {
         eprintln!("baohsm: the passphrases differ");
         return Err(Failure::Usage);
     }
-    device.expect_ok(&Request::SetBackupPassphrase { old, new })?;
+    device.expect_ok(&Wiped(Request::SetBackupPassphrase {
+        old: std::mem::take(&mut *old),
+        new: std::mem::take(&mut *new),
+    }))?;
     eprintln!("baohsm: backup passphrase set");
     Ok(())
 }
@@ -172,6 +277,15 @@ fn backup(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
         };
         let last = chunk.len() < BACKUP_CHUNK_LEN;
         blob.extend_from_slice(&chunk);
+        // The device takes back no backup longer than this, so it makes
+        // none; one that goes on past it is not a backup.
+        if blob.len() > MAX_BACKUP_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the device sent more than a backup can hold",
+            )
+            .into());
+        }
         if last {
             break;
         }
@@ -191,7 +305,7 @@ fn restore(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
     let mut blob = Vec::new();
     File::open(path)?.read_to_end(&mut blob)?;
     let device = Device::officer(input)?;
-    let passphrase = secret("Backup passphrase", input)?;
+    let mut passphrase = secret("Backup passphrase", input, MAX_PASSPHRASE_LEN)?;
     // An empty file still starts a restore, which the device then refuses.
     let chunks: Vec<&[u8]> = if blob.is_empty() {
         vec![&[]]
@@ -204,7 +318,9 @@ fn restore(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
             data: chunk.to_vec(),
         })?;
     }
-    device.expect_ok(&Request::RestoreFinish { passphrase })?;
+    device.expect_ok(&Wiped(Request::RestoreFinish {
+        passphrase: std::mem::take(&mut *passphrase),
+    }))?;
     eprintln!("baohsm: restored the keys from {path}");
     Ok(())
 }

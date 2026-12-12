@@ -9,8 +9,10 @@ use alloc::vec::Vec;
 pub struct DecodeError;
 
 /// Encodes `input`. The result has no zero byte and no trailing delimiter.
+/// It has room for the delimiter, and is never moved while it is built, so
+/// no copy of it is left behind for the caller to miss when zeroing it.
 pub fn encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() + input.len() / 254 + 2);
+    let mut out = Vec::with_capacity(input.len() + input.len() / 254 + 3);
     let mut code_index = 0;
     let mut code = 1u8;
     out.push(0);

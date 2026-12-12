@@ -447,6 +447,21 @@ pub fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, CodecError> {
     postcard::to_allocvec(message).map_err(|_| CodecError)
 }
 
+/// Serialises a message that may hold a secret, such as a PIN, into at most
+/// `limit` bytes. The buffer is zeroed when it is dropped, and is never
+/// moved while it is filled, so no copy of the secret is left behind.
+pub fn encode_secret<T: Serialize>(
+    message: &T,
+    limit: usize,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, CodecError> {
+    let mut buffer = zeroize::Zeroizing::new(alloc::vec![0u8; limit]);
+    let used = postcard::to_slice(message, &mut buffer)
+        .map_err(|_| CodecError)?
+        .len();
+    buffer.truncate(used);
+    Ok(buffer)
+}
+
 /// Parses a message.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, CodecError> {
     postcard::from_bytes(bytes).map_err(|_| CodecError)
@@ -558,7 +573,13 @@ mod tests {
             },
         ];
         for request in requests {
-            assert_eq!(decode::<Request>(&encode(&request).unwrap()), Ok(request));
+            let encoded = encode(&request).unwrap();
+            // The zeroed form is the same bytes, and has a hard limit.
+            assert_eq!(*encode_secret(&request, encoded.len()).unwrap(), encoded);
+            if !encoded.is_empty() {
+                assert!(encode_secret(&request, encoded.len() - 1).is_err());
+            }
+            assert_eq!(decode::<Request>(&encoded), Ok(request));
         }
         let responses = [
             Response::Hello(HelloInfo {

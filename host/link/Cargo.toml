@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 baohsm-proto = { workspace = true, features = ["std"] }
 libc.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

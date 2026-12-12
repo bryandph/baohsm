@@ -42,9 +42,14 @@ fn logged_in(path: &Path) -> Option<Role> {
     }
 }
 
-/// Whether another program could take the port now.
+/// Whether another program could take the port now. While the module has
+/// it, the port cannot even be opened.
 fn port_is_free(path: &Path) -> bool {
-    let port = File::open(path).unwrap();
+    let port = match File::open(path) {
+        Ok(port) => port,
+        Err(err) if err.raw_os_error() == Some(libc::EBUSY) => return false,
+        Err(err) => panic!("opening the port: {err}"),
+    };
     // SAFETY: the descriptor is open. The lock goes when `port` is dropped.
     unsafe { libc::flock(port.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
@@ -118,6 +123,15 @@ fn drives_the_token_over_a_serial_port() {
     assert_eq!(login(session, CKU_SO, SO_PIN), CKR_OK);
     // While it is logged in the port is the module's alone.
     assert!(!port_is_free(&path));
+    // Not only by the lock, which a program need not ask for: nobody but
+    // root can open the port at all. A pseudo-terminal stands in for the
+    // port here, and only Linux makes one of those exclusive; macOS does so
+    // for real serial devices alone.
+    // SAFETY: takes no arguments and cannot fail.
+    if cfg!(target_os = "linux") && unsafe { libc::geteuid() } != 0 {
+        let busy = File::open(&path).unwrap_err();
+        assert_eq!(busy.raw_os_error(), Some(libc::EBUSY));
+    }
     let rv = unsafe {
         list.C_InitPIN.unwrap()(
             session,
