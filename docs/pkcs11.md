@@ -22,8 +22,18 @@ Functions: `C_Initialize`, `C_Finalize`, `C_GetInfo`, `C_GetFunctionList`,
 `C_GetAttributeValue`, `C_FindObjectsInit`, `C_FindObjects`, `C_FindObjectsFinal`,
 `C_EncryptInit`, `C_Encrypt`, `C_EncryptUpdate`, `C_EncryptFinal`, `C_DecryptInit`,
 `C_Decrypt`, `C_DecryptUpdate`, `C_DecryptFinal`, `C_SignInit`, `C_Sign`,
-`C_SignUpdate`, `C_SignFinal`. Everything else returns `CKR_FUNCTION_NOT_SUPPORTED`.
-There is no `C_Verify`: verification needs only the public key.
+`C_SignUpdate`, `C_SignFinal`, `C_GetInterfaceList`, `C_GetInterface`. Everything
+else returns `CKR_FUNCTION_NOT_SUPPORTED`. There is no `C_Verify`: verification needs
+only the public key.
+
+Interfaces: `C_GetInterfaceList` offers three, all named `PKCS 11` with no flags,
+whose function lists are versions 3.2, 3.0 and 2.40. `C_GetInterface` with no name
+and no version gives 3.2; the 2.40 list is the one `C_GetFunctionList` gives. Each
+list holds the same functions, and the functions new in 3.0 and 3.2 return
+`CKR_FUNCTION_NOT_SUPPORTED`, apart from the two above. `C_GetInfo` reports
+Cryptoki 2.40 whichever list it came from. NSS takes the version from `C_GetInfo`
+rather than from the list, and would otherwise look for 3.x functions past the end
+of the 2.40 list.
 
 Mechanisms:
 
@@ -140,6 +150,20 @@ in the module's memory once used. Copies the application holds are its own.
   sessions as if the link had failed, since the panic may have come in the middle
   of an exchange. The panic's message goes to standard error. A request too large for one message is refused with
   `CKR_DATA_LEN_RANGE` and changes nothing.
+
+## CONFORMANCE
+
+OpenSC's `p11test` passes against the module (see [development.md](development.md)),
+apart from these departures:
+
+- `C_WaitForSlotEvent` returns `CKR_FUNCTION_NOT_SUPPORTED`, so `wait_test` is
+  skipped. The one slot always holds the token; a device that goes away is seen at
+  the next call that reaches it.
+- PSS signing refuses SHA-1, and PSS and OAEP refuse an MGF1 hash other than the
+  mechanism's. `p11test` tries every pair and shows these as not working.
+- The module offers no `CKM_ECDH1_DERIVE`, wrapping or unwrapping, and no secret
+  key other than AES, so the derive, wrap and secret key tests find nothing to do
+  beyond AES encryption.
 
 ## SECURITY CONSIDERATIONS
 

@@ -209,6 +209,8 @@ jobs:
           skipPush: true
       - name: interop
         run: nix run -L .#interop
+      - name: p11test
+        run: nix run -L .#p11test
       - name: bench
         run: nix run -L .#bench -- --rounds 1 --keygen-rounds 1
 

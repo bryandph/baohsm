@@ -1,5 +1,8 @@
 # `nix run .#interop`: the interoperability test against a board or the
 # emulator, with every tool it drives. See scripts/interop.sh.
+#
+# `nix run .#p11test`: OpenSC's PKCS#11 conformance test against the emulator.
+# See scripts/p11test.sh.
 {
   perSystem = {
     config,
@@ -78,6 +81,39 @@
 
     inherit (config.packages) host;
 
+    module = "${host}/lib/libbaohsm_pkcs11${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+
+    # OpenSC's p11test is built only with the tests, which nixpkgs leaves out.
+    p11test = pkgs.opensc.overrideAttrs (old: {
+      pname = "opensc-p11test";
+      configureFlags = (old.configureFlags or []) ++ ["--enable-tests"];
+      buildInputs = (old.buildInputs or []) ++ [pkgs.cmocka];
+      doCheck = false;
+      postInstall =
+        (old.postInstall or "")
+        + ''
+          if [ -x src/tests/p11test/.libs/p11test ]; then
+            install -Dm755 src/tests/p11test/.libs/p11test $out/bin/p11test
+          else
+            install -Dm755 src/tests/p11test/p11test $out/bin/p11test
+          fi
+        '';
+    });
+
+    conformance = pkgs.writeShellApplication {
+      name = "baohsm-p11test";
+      runtimeInputs = [
+        p11test
+        pkgs.jq
+        host
+        pkgs.coreutils
+        pkgs.gnugrep
+        pkgs.gnused
+      ];
+      runtimeEnv.BAOHSM_P11TEST_MODULE = module;
+      text = builtins.readFile ../scripts/p11test.sh;
+    };
+
     interop = pkgs.writeShellApplication {
       name = "baohsm-interop";
       runtimeInputs = with pkgs; [
@@ -97,15 +133,19 @@
       ];
       runtimeEnv = {
         BAOHSM_KMS_PLUGIN = "${openbaoKmsPkcs11}/bin/openbao-plugin-kms-pkcs11";
-        BAOHSM_INTEROP_MODULE = "${host}/lib/libbaohsm_pkcs11${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
+        BAOHSM_INTEROP_MODULE = module;
       };
       text = builtins.readFile ../scripts/interop.sh;
     };
   in {
-    packages = {inherit openbaoKmsPkcs11;};
+    packages = {inherit openbaoKmsPkcs11 p11test;};
     apps.interop = {
       type = "app";
       program = "${interop}/bin/baohsm-interop";
+    };
+    apps.p11test = {
+      type = "app";
+      program = "${conformance}/bin/baohsm-p11test";
     };
   };
 }
