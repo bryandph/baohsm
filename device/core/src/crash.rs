@@ -14,7 +14,10 @@
 //! - the wrong PINs answered plus the attempts left never come to more than
 //!   were left before;
 //! - one of the PINs that should open each role does;
-//! - the keys are those from before or those from after;
+//! - the keys are those from before or those from after, and a restore cut
+//!   short can be finished;
+//! - a key made next takes a handle no key holds;
+//! - the backup passphrase is the one from before or the one from after;
 //! - once the user PIN is replaced again, putting back any storage image seen
 //!   during the run does not bring back an older PIN.
 //!
@@ -26,11 +29,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use baohsm_proto::message::{KeyKind, Request, Response, Role, Usage};
+use std::sync::OnceLock;
+
+use baohsm_proto::message::{BACKUP_CHUNK_LEN, ErrorCode, KeyKind, Request, Response, Role, Usage};
 
 use crate::platform::{KeyStore, MemoryKeyStore, PlatformError};
 use crate::tests::{TestPlatform, platform};
-use crate::{Hsm, store};
+use crate::{Hsm, store, tries};
 
 const SO_PIN: &[u8] = b"so-secret";
 const SO_NEW: &[u8] = b"so-secret-2";
@@ -39,6 +44,8 @@ const NEW_PIN: &[u8] = b"abcdef";
 /// The user PIN set after recovery, before storage is rolled back.
 const LAST_PIN: &[u8] = b"last-pin";
 const WRONG: &[u8] = b"wrong-pin";
+const PASSPHRASE: &[u8] = b"the first passphrase";
+const PASSPHRASE_NEW: &[u8] = b"the second passphrase";
 
 /// How the power fails at the chosen effect.
 #[derive(Clone, Copy, Debug)]
@@ -250,6 +257,113 @@ fn with_keys() -> MemoryKeyStore {
     hsm.keystore
 }
 
+/// As [`with_keys`], with a backup passphrase set.
+fn with_passphrase() -> MemoryKeyStore {
+    let mut hsm = Hsm::new(platform(), with_keys());
+    officer(&mut hsm, |hsm| {
+        ok(
+            hsm,
+            Request::SetBackupPassphrase {
+                old: Vec::new(),
+                new: PASSPHRASE.to_vec(),
+            },
+        )
+    });
+    hsm.keystore
+}
+
+fn officer(hsm: &mut Token, then: impl FnOnce(&mut Token)) {
+    ok(
+        hsm,
+        Request::Login {
+            role: Role::SecurityOfficer,
+            pin: SO_PIN.to_vec(),
+        },
+    );
+    then(hsm);
+    ok(hsm, Request::Logout);
+}
+
+/// As [`with_passphrase`], with an RSA-4096 and an RSA-3072 key as handles
+/// 3 and 4, each of several blocks. Made once: RSA keys are slow to make.
+fn with_rsa() -> MemoryKeyStore {
+    static MADE: OnceLock<MemoryKeyStore> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let mut hsm = Hsm::new(platform(), with_passphrase());
+        ok(
+            &mut hsm,
+            Request::Login {
+                role: Role::User,
+                pin: USER_PIN.to_vec(),
+            },
+        );
+        for (kind, label) in [(KeyKind::Rsa4096, "big"), (KeyKind::Rsa3072, "less big")] {
+            assert!(matches!(
+                hsm.handle(generate(kind, label)),
+                Response::Object(_)
+            ));
+        }
+        ok(&mut hsm, Request::Logout);
+        hsm.keystore
+    })
+    .clone()
+}
+
+/// A backup of [`with_rsa`], and that token initialised again with both
+/// PINs set and no backup passphrase, ready for the backup to come back.
+fn emptied() -> &'static (MemoryKeyStore, Vec<u8>) {
+    static MADE: OnceLock<(MemoryKeyStore, Vec<u8>)> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let mut hsm = Hsm::new(platform(), with_rsa());
+        let mut blob = Vec::new();
+        officer(&mut hsm, |hsm| {
+            let Response::Data(chunk) = hsm.handle(Request::BackupRead { offset: 0 }) else {
+                panic!("no backup");
+            };
+            assert!(chunk.len() < BACKUP_CHUNK_LEN);
+            blob = chunk;
+        });
+        ok(
+            &mut hsm,
+            Request::InitToken {
+                so_pin: SO_PIN.to_vec(),
+                label: "emptied".into(),
+            },
+        );
+        officer(&mut hsm, |hsm| {
+            ok(
+                hsm,
+                Request::InitPin {
+                    pin: USER_PIN.to_vec(),
+                },
+            )
+        });
+        (hsm.keystore, blob)
+    })
+}
+
+/// As [`ready`], with the user's counter worn to the point where the next
+/// PIN forgiven moves the user to the next counter of the bank.
+fn worn() -> MemoryKeyStore {
+    let mut keystore = ready();
+    let counter = tries::bank(Role::User).start;
+    while keystore.counter(counter).unwrap() < tries::ROTATE_AT - 1 {
+        keystore.increment_counter(counter).unwrap();
+    }
+    // Setting the PIN again starts its record on the worn counter.
+    let mut hsm = Hsm::new(platform(), keystore);
+    officer(&mut hsm, |hsm| {
+        ok(
+            hsm,
+            Request::InitPin {
+                pin: USER_PIN.to_vec(),
+            },
+        )
+    });
+    assert!(hsm.keystore.counter(counter).unwrap() >= tries::ROTATE_AT);
+    hsm.keystore
+}
+
 /// What may happen to the keys.
 #[derive(Clone, Copy, PartialEq)]
 enum Keys {
@@ -257,6 +371,9 @@ enum Keys {
     BeforeOrAfter,
     /// Some of those from before may be gone. A wipe cut short leaves this.
     FewerOfBefore,
+    /// Some of those from after may be missing, and sending the requests
+    /// again brings them all. A restore cut short leaves this.
+    SomeOfAfter,
 }
 
 struct Scenario {
@@ -270,6 +387,9 @@ struct Scenario {
     keys: Keys,
     /// Replace the user PIN after recovery and put back old storage.
     roll_back: bool,
+    /// The backup passphrases that may be set afterwards, `None` for none.
+    /// Empty: not checked.
+    passphrases: &'static [Option<&'static [u8]>],
 }
 
 /// What a role's state was before the requests.
@@ -516,20 +636,83 @@ fn check(
         assert_eq!(hsm.handle(Request::Logout), Response::Ok);
     }
 
+    if !scenario.passphrases.is_empty() {
+        let mut copy = Hsm::new(platform(), hsm.keystore.clone());
+        let set = passphrase(&mut copy, scenario);
+        assert!(
+            scenario.passphrases.contains(&set),
+            "{where_}: the backup passphrase is {:?}",
+            set.map(String::from_utf8_lossy)
+        );
+    }
+
     // The keys.
     if info.user_pin_set && !scenario.user_pins.is_empty() {
-        let now = keys(&mut hsm, scenario.user_pins).expect("the user PIN opened above");
+        let mut now = keys(&mut hsm, scenario.user_pins).expect("the user PIN opened above");
         let old = before.keys.clone().unwrap_or_default();
         let new = after_keys.clone().unwrap_or_default();
         let fine = match scenario.keys {
             Keys::BeforeOrAfter => now == old || now == new,
             Keys::FewerOfBefore => now.is_subset(&old),
+            Keys::SomeOfAfter => now.is_subset(&new),
         };
         assert!(
             fine,
             "{where_}: keys {now:?}, before {old:?}, after {new:?}"
         );
+        if scenario.keys == Keys::SomeOfAfter && now != new {
+            for request in &requests {
+                hsm.handle(request.clone());
+            }
+            now = keys(&mut hsm, scenario.user_pins).expect("the user PIN opened above");
+            assert_eq!(now, new, "{where_}: sending the requests again");
+        }
+
+        // A key made now takes a handle that none holds, nor any made
+        // before: a handle is not given out twice.
+        open(&mut hsm, Role::User, scenario.user_pins).expect("the user PIN opened above");
+        let Response::Object(made) = hsm.handle(generate(KeyKind::Ed25519, "next")) else {
+            panic!("{where_}: no key could be made");
+        };
+        // Given out: held now or before, or told to the host.
+        let told = answers.iter().filter_map(|answer| match answer {
+            Response::Object(info) => Some(info.handle),
+            _ => None,
+        });
+        let given = now
+            .iter()
+            .chain(&old)
+            .copied()
+            .chain(told)
+            .max()
+            .unwrap_or(0);
+        assert!(
+            made.handle > given,
+            "{where_}: a new key took handle {}, with keys {now:?} there and up to {given} given out",
+            made.handle
+        );
     }
+}
+
+/// The backup passphrase set, of those the scenario allows.
+fn passphrase(hsm: &mut Token, scenario: &Scenario) -> Option<&'static [u8]> {
+    assert!(open(hsm, Role::SecurityOfficer, scenario.so_pins).is_some());
+    if hsm.handle(Request::BackupRead { offset: 0 })
+        == Response::Error(ErrorCode::NoBackupPassphrase)
+    {
+        return None;
+    }
+    // With a passphrase set, it can only be replaced by giving it.
+    for candidate in scenario.passphrases.iter().flatten() {
+        let request = Request::SetBackupPassphrase {
+            old: candidate.to_vec(),
+            new: candidate.to_vec(),
+        };
+        if hsm.handle(request) == Response::Ok {
+            return Some(candidate);
+        }
+    }
+    Some(b"(another)")
 }
 
 /// Replaces the user PIN, then puts back each storage image seen, as
@@ -609,6 +792,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
     };
     wrong_officer_pins: Scenario {
         name: "wrong officer PINs",
@@ -618,6 +802,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
     };
     user_login: Scenario {
         name: "user login",
@@ -631,6 +816,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
     };
     user_changes_pin: Scenario {
         name: "user changes PIN",
@@ -640,6 +826,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: true,
+        passphrases: &[],
     };
     officer_sets_user_pin: Scenario {
         name: "officer sets user PIN",
@@ -653,6 +840,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: true,
+        passphrases: &[],
     };
     officer_changes_pin: Scenario {
         name: "officer changes PIN",
@@ -666,6 +854,7 @@ scenarios! {
         so_pins: &[SO_PIN, SO_NEW],
         keys: Keys::BeforeOrAfter,
         roll_back: true,
+        passphrases: &[],
     };
     first_initialisation: Scenario {
         name: "first initialisation",
@@ -680,6 +869,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
     };
     reinitialisation: Scenario {
         name: "reinitialisation",
@@ -689,6 +879,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::FewerOfBefore,
         roll_back: true,
+        passphrases: &[],
     };
     generating_a_key: Scenario {
         name: "generating a key",
@@ -702,6 +893,7 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
     };
     destroying_a_key: Scenario {
         name: "destroying a key",
@@ -715,5 +907,79 @@ scenarios! {
         so_pins: &[SO_PIN],
         keys: Keys::BeforeOrAfter,
         roll_back: false,
+        passphrases: &[],
+    };
+    setting_the_backup_passphrase: Scenario {
+        name: "setting the backup passphrase",
+        start: with_keys,
+        requests: || vec![
+            Request::Login { role: Role::SecurityOfficer, pin: SO_PIN.to_vec() },
+            Request::SetBackupPassphrase { old: Vec::new(), new: PASSPHRASE.to_vec() },
+            Request::Logout,
+        ],
+        user_pins: &[USER_PIN],
+        so_pins: &[SO_PIN],
+        keys: Keys::BeforeOrAfter,
+        roll_back: false,
+        passphrases: &[None, Some(PASSPHRASE)],
+    };
+    changing_the_backup_passphrase: Scenario {
+        name: "changing the backup passphrase",
+        start: with_passphrase,
+        requests: || vec![
+            Request::Login { role: Role::SecurityOfficer, pin: SO_PIN.to_vec() },
+            Request::SetBackupPassphrase { old: PASSPHRASE.to_vec(), new: PASSPHRASE_NEW.to_vec() },
+            Request::Logout,
+        ],
+        user_pins: &[USER_PIN],
+        so_pins: &[SO_PIN],
+        keys: Keys::BeforeOrAfter,
+        roll_back: false,
+        passphrases: &[Some(PASSPHRASE), Some(PASSPHRASE_NEW)],
+    };
+    restoring_rsa_keys: Scenario {
+        name: "restoring RSA keys",
+        start: || emptied().0.clone(),
+        requests: || vec![
+            Request::Login { role: Role::SecurityOfficer, pin: SO_PIN.to_vec() },
+            Request::RestoreWrite { offset: 0, data: emptied().1.clone() },
+            Request::RestoreFinish { passphrase: PASSPHRASE.to_vec() },
+            Request::Logout,
+        ],
+        user_pins: &[USER_PIN],
+        so_pins: &[SO_PIN],
+        keys: Keys::SomeOfAfter,
+        roll_back: false,
+        passphrases: &[None, Some(PASSPHRASE)],
+    };
+    destroying_an_rsa_key: Scenario {
+        name: "destroying an RSA key",
+        start: with_rsa,
+        requests: || vec![
+            Request::Login { role: Role::User, pin: USER_PIN.to_vec() },
+            Request::DestroyObject { handle: 3 },
+            Request::Logout,
+        ],
+        user_pins: &[USER_PIN],
+        so_pins: &[SO_PIN],
+        keys: Keys::BeforeOrAfter,
+        roll_back: false,
+        passphrases: &[Some(PASSPHRASE)],
+    };
+    moving_to_the_next_counter: Scenario {
+        name: "moving to the next counter",
+        start: worn,
+        requests: || vec![
+            Request::Login { role: Role::User, pin: WRONG.to_vec() },
+            Request::Login { role: Role::User, pin: USER_PIN.to_vec() },
+            Request::Logout,
+            Request::Login { role: Role::User, pin: USER_PIN.to_vec() },
+            Request::Logout,
+        ],
+        user_pins: &[USER_PIN],
+        so_pins: &[SO_PIN],
+        keys: Keys::BeforeOrAfter,
+        roll_back: true,
+        passphrases: &[],
     };
 }

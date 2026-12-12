@@ -126,7 +126,8 @@ restored onto any baohsm token, which keeps its own PINs.
   the last ended; offset 0 starts afresh. A backup is at most 64 KiB.
   `RestoreFinish` opens it and stores its keys under their original handles. Only a
   token on which no key has been made since initialisation takes a restore; if
-  power cuts one short, running it again finishes it. A token with no backup
+  power cuts one short, running it again finishes it. A key made before then
+  takes a handle past those of the keys the restore left. A token with no backup
   passphrase takes on the one that opened the backup, with a key it derives itself:
   a new salt and its own cost, whatever cost the backup names.
 - A backup in progress ends with the login.

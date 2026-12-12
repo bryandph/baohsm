@@ -8,7 +8,7 @@
 #![no_std]
 
 extern crate alloc;
-#[cfg(feature = "std")]
+#[cfg(any(test, feature = "std"))]
 extern crate std;
 
 mod backup;
@@ -16,6 +16,8 @@ mod backup;
 mod crash;
 mod crypto;
 mod ecdsa_engine;
+#[cfg(test)]
+mod model;
 mod objects;
 mod platform;
 mod rsa_engine;
@@ -696,8 +698,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             (secret, public.ok_or(ErrorCode::Device)?)
         };
 
+        // Past any key already there, too: a restore cut short leaves keys
+        // that the stored last handle does not count.
+        let highest = self.objects.handles().into_iter().max().unwrap_or(0);
         let state = self.state_mut()?;
-        let handle = state.last_handle.checked_add(1).ok_or(ErrorCode::Device)?;
+        let handle = state
+            .last_handle
+            .max(highest)
+            .checked_add(1)
+            .ok_or(ErrorCode::Device)?;
         state.last_handle = handle;
         self.persist()?;
 
