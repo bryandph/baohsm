@@ -16,9 +16,10 @@ mkdir -p "$out"
 headless=()
 [[ -t 0 ]] || headless=(--headless)
 
-nix shell .#tool nixpkgs#opensc nixpkgs#openssl nixpkgs#asciinema -c \
+demo=$(nix build .#demo --no-link --print-out-paths)/bin/baohsm-demo
+nix shell nixpkgs#asciinema -c \
   asciinema rec "${headless[@]}" --overwrite --return --idle-time-limit 2 --window-size 110x30 \
-  --title "baohsm on a Dabao" --command scripts/demo.sh "$out/demo.cast"
+  --title "baohsm on a Dabao" --command "$demo" "$out/demo.cast"
 
 nix run nixpkgs#asciinema-agg -- --quiet --font-size 24 --theme monokai \
   --last-frame-duration 5 "$out/demo.cast" "$out/demo.gif"
