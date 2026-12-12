@@ -64,7 +64,12 @@
         rev = "kms-pkcs11-v0.4.0";
         hash = "sha256-9OreEmEBkfO9b6+dw69/3OW1r63LHFVL2HL1ZNW7ljU=";
       };
-      vendorHash = "sha256-goKq07yMc0VsdAiaR0LRZwvln+ROIb18EoZCU/jX2Ro=";
+      # The vendored modules hash differently on macOS and Linux; the Linux
+      # hash is the one GitHub's x86_64 runners get.
+      vendorHash =
+        if pkgs.stdenv.hostPlatform.isDarwin
+        then "sha256-goKq07yMc0VsdAiaR0LRZwvln+ROIb18EoZCU/jX2Ro="
+        else "sha256-TSdrt0eykNSS3d2S5VLQp7TuYbxSrH0fkd4LmE0X8B8=";
       subPackages = ["kms/pkcs11/cmd"];
       env.CGO_ENABLED = "1";
       postInstall = "mv $out/bin/cmd $out/bin/openbao-plugin-kms-pkcs11";
