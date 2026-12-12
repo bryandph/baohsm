@@ -18,10 +18,10 @@ headless=()
 
 demo=$(nix build .#demo --no-link --print-out-paths)/bin/baohsm-demo
 nix shell nixpkgs#asciinema -c \
-  asciinema rec "${headless[@]}" --overwrite --return --idle-time-limit 2 --window-size 110x30 \
+  asciinema rec "${headless[@]}" --overwrite --return --idle-time-limit 2 --window-size 140x36 \
   --title "baohsm on a Dabao" --command "$demo" "$out/demo.cast"
 
-nix run nixpkgs#asciinema-agg -- --quiet --font-size 24 --theme monokai \
+nix run nixpkgs#asciinema-agg -- --quiet --font-size 20 --theme monokai \
   --last-frame-duration 5 "$out/demo.cast" "$out/demo.gif"
 
 # The GIF's frames at 30 fps, centred on a 1920x1080 frame in the theme's
