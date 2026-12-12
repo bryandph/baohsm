@@ -98,6 +98,9 @@ The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
   never changed in place. A record that does not decrypt is treated as free, and so
   is each of the blocks its length claims. Room is checked before a key is made, so
   an RSA key is not generated for nothing.
+- The device never writes two records with one handle. If storage holds them, as it
+  would if a record were copied, the first is listed and the others are cleared when
+  the index is built, so the key shows once and goes when it is destroyed.
 - ML-DSA keys are stored as their 32-byte seed, Ed25519 keys as their 32-byte secret,
   EC keys as their scalar and RSA keys as their two primes, each half the length of
   the modulus. The rest of an RSA key is computed from the primes when it is used.
