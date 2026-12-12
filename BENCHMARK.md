@@ -15,41 +15,42 @@ its AES engine; everything else is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
-| random, 32 bytes | 5 | 417 µs | 422 µs | 460 µs | 74.0 KiB/s |
-| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.5 ms | 180.9 KiB/s |
-| logout and login | 5 | 4.3 ms | 4.3 ms | 4.4 ms |  |
-| find all objects | 5 | 3.3 ms | 3.3 ms | 3.3 ms |  |
-| AES-256 key generation | 2 | 5.3 ms | 5.3 ms | 5.4 ms |  |
-| AES-GCM encrypt, 64 bytes | 5 | 2.1 ms | 2.1 ms | 2.1 ms | 29.2 KiB/s |
-| AES-GCM encrypt, 1 KiB | 5 | 4.2 ms | 4.2 ms | 4.2 ms | 240.4 KiB/s |
-| AES-GCM encrypt, 12 KiB | 5 | 28.4 ms | 28.4 ms | 28.5 ms | 422.7 KiB/s |
-| P-384 key generation | 2 | 16.8 ms | 16.9 ms | 17.0 ms |  |
-| P-384 ECDSA sign, 1 KiB | 10 | 49.2 ms | 49.2 ms | 49.3 ms |  |
-| P-521 key generation | 2 | 30.6 ms | 30.7 ms | 30.8 ms |  |
-| P-521 ECDSA sign, 1 KiB | 10 | 96.0 ms | 96.1 ms | 96.2 ms |  |
-| RSA-3072 key generation | 2 | 4.20 s | 5.89 s | 7.58 s |  |
-| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 83.1 ms | 83.2 ms | 83.2 ms |  |
-| RSA-3072 PSS sign, SHA-256 | 5 | 83.5 ms | 83.6 ms | 88.0 ms |  |
-| RSA-3072 OAEP decrypt, SHA-256 | 5 | 83.7 ms | 83.8 ms | 83.8 ms |  |
-| RSA-4096 key generation | 2 | 9.96 s | 11.23 s | 12.50 s |  |
-| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 166.5 ms | 166.6 ms | 166.6 ms |  |
-| RSA-4096 PSS sign, SHA-256 | 5 | 167.0 ms | 167.1 ms | 167.2 ms |  |
-| RSA-4096 OAEP decrypt, SHA-256 | 5 | 167.1 ms | 167.3 ms | 167.3 ms |  |
-| Ed25519 key generation | 2 | 22.3 ms | 22.3 ms | 22.4 ms |  |
-| Ed25519 sign, 64 bytes | 5 | 36.1 ms | 36.2 ms | 36.2 ms |  |
-| Ed25519 sign, 1 KiB | 5 | 39.2 ms | 39.2 ms | 39.2 ms |  |
-| ML-DSA-44 key generation | 2 | 52.5 ms | 54.8 ms | 57.1 ms |  |
-| ML-DSA-44 sign, 1 KiB | 5 | 41.3 ms | 90.3 ms | 219.9 ms |  |
-| ML-DSA-65 key generation | 2 | 83.1 ms | 83.1 ms | 83.1 ms |  |
-| ML-DSA-65 sign, 1 KiB | 5 | 33.9 ms | 121.4 ms | 428.7 ms |  |
-| ML-DSA-87 key generation | 2 | 131.7 ms | 131.7 ms | 131.7 ms |  |
-| ML-DSA-87 sign, 1 KiB | 5 | 46.5 ms | 113.1 ms | 326.2 ms |  |
+| random, 32 bytes | 5 | 370 µs | 479 µs | 512 µs | 65.3 KiB/s |
+| random, 1 KiB | 5 | 5.5 ms | 5.5 ms | 5.6 ms | 180.7 KiB/s |
+| logout and login | 5 | 4.3 ms | 4.4 ms | 4.5 ms |  |
+| find all objects | 5 | 3.4 ms | 3.4 ms | 3.4 ms |  |
+| AES-256 key generation | 2 | 5.3 ms | 7.6 ms | 9.9 ms |  |
+| AES-GCM encrypt, 64 bytes | 5 | 2.2 ms | 2.2 ms | 2.3 ms | 27.8 KiB/s |
+| AES-GCM encrypt, 1 KiB | 5 | 3.9 ms | 3.9 ms | 4.0 ms | 253.4 KiB/s |
+| AES-GCM encrypt, 12 KiB | 5 | 24.7 ms | 24.8 ms | 24.8 ms | 484.5 KiB/s |
+| P-384 key generation | 2 | 16.9 ms | 16.9 ms | 17.0 ms |  |
+| P-384 ECDSA sign, 1 KiB | 5 | 49.1 ms | 49.1 ms | 49.2 ms |  |
+| P-521 key generation | 2 | 30.7 ms | 30.8 ms | 30.9 ms |  |
+| P-521 ECDSA sign, 1 KiB | 5 | 95.9 ms | 95.9 ms | 96.0 ms |  |
+| RSA-3072 key generation | 2 | 5.04 s | 5.64 s | 6.25 s |  |
+| RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 82.9 ms | 83.0 ms | 83.1 ms |  |
+| RSA-3072 PSS sign, SHA-256 | 5 | 83.4 ms | 83.5 ms | 83.6 ms |  |
+| RSA-3072 OAEP decrypt, SHA-256 | 5 | 83.6 ms | 83.6 ms | 83.7 ms |  |
+| RSA-4096 key generation | 2 | 11.41 s | 11.96 s | 12.51 s |  |
+| RSA-4096 PKCS#1 v1.5 sign, SHA-256 | 5 | 166.5 ms | 166.6 ms | 166.7 ms |  |
+| RSA-4096 PSS sign, SHA-256 | 5 | 167.2 ms | 167.3 ms | 171.7 ms |  |
+| RSA-4096 OAEP decrypt, SHA-256 | 5 | 167.4 ms | 167.5 ms | 167.6 ms |  |
+| Ed25519 key generation | 2 | 22.6 ms | 22.6 ms | 22.6 ms |  |
+| Ed25519 sign, 64 bytes | 5 | 36.2 ms | 36.3 ms | 36.3 ms |  |
+| Ed25519 sign, 1 KiB | 5 | 39.4 ms | 39.4 ms | 39.5 ms |  |
+| ML-DSA-44 key generation | 2 | 52.7 ms | 52.7 ms | 52.8 ms |  |
+| ML-DSA-44 sign, 1 KiB | 5 | 41.3 ms | 57.7 ms | 90.1 ms |  |
+| ML-DSA-65 key generation | 2 | 83.2 ms | 83.3 ms | 83.3 ms |  |
+| ML-DSA-65 sign, 1 KiB | 5 | 33.9 ms | 77.8 ms | 209.2 ms |  |
+| ML-DSA-87 key generation | 2 | 132.0 ms | 132.1 ms | 132.1 ms |  |
+| ML-DSA-87 sign, 1 KiB | 5 | 46.5 ms | 108.5 ms | 232.7 ms |  |
 
-Every row is from one run, at commit `b2e24b0`. AES-GCM decryption takes the same
-time as encryption, and destroying a key takes 2.3 to 6.2 ms. RSA key generation
+Every row is from one run, at commit `f40f2fc`. AES-GCM decryption takes the same
+time as encryption, and destroying a key takes 2.4 to 6.5 ms. RSA key generation
 varies with how long the search for primes runs, and ML-DSA signing with how many
 attempts a signature takes: with five signatures a median moves a lot, and a run of
-ten (`--only mldsa --rounds 10`) gave medians of 66 ms, 100 ms and 109 ms. The
+ten (`--only mldsa --rounds 10`) at commit `b2e24b0` gave medians of 66 ms, 100 ms
+and 109 ms. The
 first ML-DSA signature with a key includes expanding it; the token keeps expanded
 keys between signatures. Finding all objects took 0.83 ms at commit `147cf8e`;
 how many objects the token held then was not recorded, and it held 10 for this run.
@@ -62,8 +63,6 @@ Times before an operation moved to the chip's public-key engine, all in software
   minutes at 4096.
 - ECDSA signing, at commit `664aa29`: 306 ms on P-384 and 637 ms on P-521. On the
   engine without verifying each signature, at commit `8a0257b`: 21.3 ms and 37.3 ms.
-  The ECDSA rows in the table are from a later run of 10 rounds
-  (`--only ecdsa`), with the verification.
 - EC key generation, at commit `7e74d97`: 154 ms and 320 ms.
 - ML-DSA signing, expanding the key for every signature, at commit `9d47d79`:
   medians of 80 ms, 187 ms and 216 ms.
@@ -203,6 +202,8 @@ Engine times include copying to and from SCE RAM. Software ECB encrypts one bloc
 at a time; software CTR is its share of `Aes256Gcm`, which works on several blocks
 at once. With the engine's counter mode and GHASH in software, 12 KiB of AES-GCM
 was estimated at about 7.3 ms on the chip instead of 14.6 ms. Since the token began
-using the engine, a call from the host takes 22.3 ms for 12 KiB instead of 28.4 ms,
-3.7 ms for 1 KiB instead of 4.2 ms, and 2.2 ms for 64 bytes instead of 2.1 ms
-(`--only aes --rounds 10`); the token table above is from before.
+using the engine, at commit `8a0257b`, a call from the host took 22.3 ms for 12 KiB
+instead of 28.4 ms, 3.7 ms for 1 KiB instead of 4.2 ms, and 2.2 ms for 64 bytes
+instead of 2.1 ms (`--only aes --rounds 10`). The token table, from after the
+device began zeroing the buffers a request passes through (`4e62b7a`), has 24.8 ms
+and 3.9 ms.
