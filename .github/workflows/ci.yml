@@ -69,9 +69,10 @@ jobs:
           BAOHSM_VECTORS_REQUIRED: "1"
         run: cargo test --workspace --locked
 
-  # Kani's proofs: the PIN counters in device/core/src/tries.rs and COBS in
-  # proto. Kani is not in nixpkgs; it is installed at a fixed version with its
-  # own pinned nightly. See docs/development.md.
+  # Kani's proofs: the PIN counters in device/core/src/tries.rs, COBS in
+  # proto, and the PKCS#11 module's lengths and object handles. Kani is not
+  # in nixpkgs; it is installed at a fixed version with its own pinned
+  # nightly. See docs/development.md.
   kani:
     runs-on: ubuntu-latest
     # Each proof takes seconds to a few minutes and under 3 GB; one that
@@ -97,6 +98,30 @@ jobs:
         run: cargo kani -Z stubbing -p baohsm-proto --output-format terse
       - name: core
         run: cargo kani -p baohsm-core --output-format terse
+      - name: pkcs11
+        run: cargo kani -p baohsm-pkcs11 --output-format terse
+
+  # Miri over the host tests that make no system calls: the PKCS#11 module's
+  # C boundary, its objects and the link's buffers. The nightly is pinned so
+  # that a new Miri does not fail a pull request that changed nothing.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MIRI_NIGHTLY: nightly-2026-09-02
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ env.MIRI_NIGHTLY }}
+          components: miri, rust-src
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: miri-${{ env.MIRI_NIGHTLY }}
+      - name: miri
+        run: cargo +"$MIRI_NIGHTLY" miri test --locked -p baohsm-pkcs11 -p baohsm-link --lib
 
   # Each fuzz target for half a minute from the seeds in fuzz/seeds: what the
   # device reads from the host, from storage and from a backup. The
@@ -216,7 +241,7 @@ jobs:
   # One status for the ruleset to require, whatever jobs come and go above.
   ci:
     if: always()
-    needs: [pr-title, rust, kani, fuzz, nix-lint, interop, firmware]
+    needs: [pr-title, rust, kani, miri, fuzz, nix-lint, interop, firmware]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed or was skipped

@@ -293,7 +293,8 @@ request:
 
 - `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
   Linux and macOS;
-- the Kani proofs in `proto` and `device/core` (see VERIFICATION);
+- the Kani proofs in `proto`, `device/core` and `host/pkcs11` (see VERIFICATION);
+- Miri over the host tests that make no system calls (see VERIFICATION);
 - each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
 - the test vectors, fetched by `scripts/fetch-vectors.sh` (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
@@ -371,19 +372,40 @@ a faithful model must agree everywhere, and models that fail or answer wrongly m
 be caught in each place the engines are used. The `engine-check` board image runs it
 on the chip (see XOUS APPLICATION).
 
+The PKCS#11 module's C boundary is tested in `host/pkcs11/src/tests/boundary.rs`:
+- every null and zero-length combination;
+- lengths no allocation could have, refused before anything is read;
+- the two-call convention, where nothing but the length is written to an absent or
+  short buffer;
+- object handles;
+- that every entry point catches panics;
+- a `fork` while another thread is inside the module.
+
+Those tests, the module's other unit tests and the link's run under
+[Miri](https://github.com/rust-lang/miri) in CI, on a pinned nightly. Tests that need
+a socket, a fork or a real-time deadline are skipped there. To run it locally, with a
+nightly that has the `miri` and `rust-src` components:
+
+```sh
+cargo +nightly miri test -p baohsm-pkcs11 -p baohsm-link --lib
+```
+
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for
 every counter value, and in `proto/src/cobs.rs` that encoding gives no zero byte and
 decoding never panics, for every input of up to four bytes. The COBS round trip is
 left to the tests: decoding what the encoder made needs more than 16 GB in Kani even
-for one byte. The proofs in `proto` replace `zeroize`'s assembly barrier, which Kani
-cannot read, and so need `-Z stubbing`. Kani is not in nixpkgs. Outside the Nix shell, with rustup:
+for one byte. In `host/pkcs11`, object handles decode to the device handle and half
+they were made from, for every handle, and no length the module accepts from a caller
+makes a slice longer than an allocation can be. The proofs in `proto` replace
+`zeroize`'s assembly barrier, which Kani cannot read, and so need `-Z stubbing`. Kani is not in nixpkgs. Outside the Nix shell, with rustup:
 
 ```sh
 cargo install --locked kani-verifier --version 0.68.0
 cargo kani setup
 cargo kani -Z stubbing -p baohsm-proto
 cargo kani -p baohsm-core [--harness tries::proofs]
+cargo kani -p baohsm-pkcs11
 ```
 
 On macOS Kani's CBMC preprocesses with `gcc`; a `gcc` on `PATH` that is a real
