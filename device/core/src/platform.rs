@@ -67,6 +67,19 @@ impl<P: Platform + ?Sized> crate::rsa_engine::ModExp for PlatformRng<'_, P> {
     fn base_mul(&mut self, kind: crate::KeyKind, k: &[u8]) -> Option<Vec<u8>> {
         self.0.base_mul(kind, k)
     }
+
+    fn has_aes_ctr(&self) -> bool {
+        self.0.has_aes_ctr()
+    }
+
+    fn aes_ctr(
+        &mut self,
+        key: &[u8; 32],
+        counter: &[u8; 16],
+        data: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        self.0.aes_ctr(key, counter, data)
+    }
 }
 
 /// Identity and randomness.
@@ -113,6 +126,22 @@ pub trait Platform {
     /// The base point times `k` in hardware, as
     /// [`ModExp::base_mul`](crate::rsa_engine::ModExp::base_mul) describes.
     fn base_mul(&mut self, _kind: crate::KeyKind, _k: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// Whether `aes_ctr` can work at all.
+    fn has_aes_ctr(&self) -> bool {
+        false
+    }
+
+    /// AES-256 in GCM's counter mode in hardware, as
+    /// [`ModExp::aes_ctr`](crate::rsa_engine::ModExp::aes_ctr) describes.
+    fn aes_ctr(
+        &mut self,
+        _key: &[u8; 32],
+        _counter: &[u8; 16],
+        _data: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         None
     }
 }

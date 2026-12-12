@@ -74,8 +74,9 @@ usb-log = ["dep:susres"]
 self-test = ["usb-log", "baohsm-core/emulation"]
 # Measurement only: in place of the self-test, time modular exponentiation on
 # the chip's public-key engine against crypto-bigint, checking every result.
-# Measurement only: in place of the self-test, time AES-GCM, SHAKE and ML-DSA
-# in software on the chip, split into the parts an engine could take over.
+# Measurement only: in place of the self-test, check and time the SCE's AES
+# engine, then time AES-GCM, SHAKE and ML-DSA in software on the chip, split
+# into the parts an engine could take over.
 soft-bench = ["self-test", "dep:aes-gcm", "dep:ml-dsa", "dep:shake"]
 pke-bench = [
   "self-test",

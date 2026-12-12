@@ -130,6 +130,7 @@ fn shake() {
 }
 
 pub fn run() {
+    crate::aes_engine::bench::run();
     log::info!("SOFT start");
     aes();
     shake();

@@ -57,6 +57,7 @@ const MIMMCR_ZERO: u32 = 0;
 
 /// The PKE clock enable in the SCE's `SFR_SUBEN`.
 const SUBEN_PKE: u32 = 1 << 2;
+const SUBEN_AES: u32 = 1 << 1;
 
 /// Longer than any operation here should take: a 4096-bit exponentiation
 /// in software takes seconds, and the engine should be faster.
@@ -214,6 +215,10 @@ pub struct Pke {
     loaded: Vec<u32>,
     /// Whether point multiplication passed its known answers at start-up.
     pub curves: bool,
+    /// The SCE's AES engine, on the same SCE RAM.
+    aes: Option<crate::aes_engine::AesEngine>,
+    /// Whether the AES engine passed its known answers at start-up.
+    pub aes_ok: bool,
 }
 
 fn map(name: &'static str, phys: usize, len: usize) -> Result<xous::MemoryRange, Error> {
@@ -332,12 +337,22 @@ impl Pke {
             words: 0,
             loaded: Vec::new(),
             curves: false,
+            aes: None,
+            aes_ok: false,
         };
         // The loader turns on every SCE block; check rather than assume.
         let suben = this.glb.r(utra::sce_glbsfr::SFR_SUBEN);
-        if suben & SUBEN_PKE == 0 {
-            this.glb.wo(utra::sce_glbsfr::SFR_SUBEN, suben | SUBEN_PKE);
+        if suben & (SUBEN_PKE | SUBEN_AES) != SUBEN_PKE | SUBEN_AES {
+            this.glb
+                .wo(utra::sce_glbsfr::SFR_SUBEN, suben | SUBEN_PKE | SUBEN_AES);
         }
+        this.aes = match crate::aes_engine::AesEngine::new(this.ram) {
+            Ok(aes) => Some(aes),
+            Err(e) => {
+                log::warn!("AES engine: {e}");
+                None
+            }
+        };
         Ok(this)
     }
 
@@ -358,6 +373,10 @@ impl Pke {
         };
         match pke.known_answer() {
             Ok(true) => {
+                pke.aes_ok = pke.aes_known_answers();
+                if !pke.aes_ok {
+                    log::warn!("AES engine: known answers failed; AES-GCM in software");
+                }
                 pke.curves = pke.curve_known_answers();
                 if !pke.curves {
                     log::warn!("public-key engine: curve known answers failed; ECDSA in software");
@@ -368,6 +387,57 @@ impl Pke {
             other => {
                 log::warn!("no public-key engine: known answer {other:?}");
                 pke.recover();
+                None
+            }
+        }
+    }
+
+    /// Whether the AES engine's counter mode gives the answers of test cases
+    /// 14 and 15 in the GCM specification (McGrew and Viega): H for the
+    /// all-zero key, and the ciphertext of case 15.
+    pub fn aes_known_answers(&mut self) -> bool {
+        fn unhex(text: &str) -> Vec<u8> {
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        let h = unhex("dc95c078a2408989ad48a21492842087");
+        let key: [u8; 32] =
+            unhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+                .try_into()
+                .unwrap();
+        let mut counter = [0u8; 16];
+        counter[..12].copy_from_slice(&unhex("cafebabefacedbaddecaf888"));
+        counter[15] = 2;
+        let plaintext = unhex(concat!(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72",
+            "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+        ));
+        let ciphertext = unhex(concat!(
+            "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa",
+            "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+        ));
+        self.aes_ctr(&[0; 32], &[0; 16], &[0; 16])
+            .is_some_and(|out| out[..] == h[..])
+            && self
+                .aes_ctr(&key, &counter, &plaintext)
+                .is_some_and(|out| out[..] == ciphertext[..])
+    }
+
+    /// `data` XORed with the AES-256 keystream from `counter`, GCM's way,
+    /// on the AES engine. `None` if there is no AES engine or it failed.
+    pub fn aes_ctr(
+        &mut self,
+        key: &[u8; 32],
+        counter: &[u8; 16],
+        data: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        match self.aes.as_mut()?.ctr(key, counter, data) {
+            Ok(out) => Some(out),
+            Err(e) => {
+                log::error!("AES engine: {e}");
+                self.recover();
                 None
             }
         }

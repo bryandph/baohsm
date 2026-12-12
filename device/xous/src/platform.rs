@@ -29,9 +29,12 @@ fn engine() -> &'static std::sync::Mutex<Option<crate::pke::Pke>> {
         log::info!(
             "public-key engine: {}",
             match &pke {
-                Some(pke) if pke.curves => "in use, with curves",
-                Some(_) => "in use, without curves",
-                None => "not used",
+                Some(pke) => format!(
+                    "in use; curves {}, AES {}",
+                    if pke.curves { "yes" } else { "no" },
+                    if pke.aes_ok { "yes" } else { "no" }
+                ),
+                None => "not used".into(),
             }
         );
         std::sync::Mutex::new(pke)
@@ -95,6 +98,25 @@ impl Platform for Chip {
             .ok()?
             .as_mut()?
             .mod_exp(modulus, base, exponent)
+    }
+
+    fn has_aes_ctr(&self) -> bool {
+        engine()
+            .lock()
+            .is_ok_and(|pke| pke.as_ref().is_some_and(|pke| pke.aes_ok))
+    }
+
+    fn aes_ctr(
+        &mut self,
+        key: &[u8; 32],
+        counter: &[u8; 16],
+        data: &[u8],
+    ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
+        let out = engine().lock().ok()?.as_mut()?.aes_ctr(key, counter, data);
+        if out.is_none() {
+            log::warn!("AES engine: no keystream");
+        }
+        out
     }
 
     fn has_base_mul(&self, kind: baohsm_proto::message::KeyKind) -> bool {

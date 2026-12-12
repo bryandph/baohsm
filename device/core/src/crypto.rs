@@ -27,17 +27,91 @@ fn cipher(key: &[u8], nonce: &[u8], aad: &[u8]) -> Result<Aes256Gcm, ErrorCode> 
     Aes256Gcm::new_from_slice(key).map_err(|_| ErrorCode::Device)
 }
 
-/// Returns the ciphertext followed by the tag.
-pub fn aes_gcm_encrypt(
+/// GCM's tag: GHASH under `h` of the associated data and the ciphertext,
+/// XORed with `mask`, the encrypted first counter block.
+fn gcm_tag(h: &[u8; 16], aad: &[u8], ciphertext: &[u8], mask: &[u8]) -> [u8; 16] {
+    use ghash::GHash;
+    use ghash::universal_hash::UniversalHash;
+    let mut ghash = GHash::new(&(*h).into());
+    ghash.update_padded(aad);
+    ghash.update_padded(ciphertext);
+    let mut lengths = [0u8; 16];
+    lengths[..8].copy_from_slice(&(aad.len() as u64 * 8).to_be_bytes());
+    lengths[8..].copy_from_slice(&(ciphertext.len() as u64 * 8).to_be_bytes());
+    ghash.update(&[lengths.into()]);
+    let mut tag: [u8; 16] = ghash.finalize().into();
+    for (t, m) in tag.iter_mut().zip(mask) {
+        *t ^= m;
+    }
+    tag
+}
+
+/// What GCM's counter mode on an engine gives.
+struct GcmParts {
+    /// The hash key H.
+    h: [u8; 16],
+    /// The encrypted first counter block, which masks the tag.
+    mask: [u8; 16],
+    /// The data XORed with the keystream that follows.
+    data: Zeroizing<Vec<u8>>,
+}
+
+/// GCM's counter mode on `engine`, in two calls: H, then the mask and the
+/// keystream together.
+fn gcm_on_engine<E: ModExp + ?Sized>(
+    engine: &mut E,
+    key: &[u8],
+    nonce: &[u8],
+    data: &[u8],
+) -> Option<GcmParts> {
+    let key: &[u8; 32] = key.try_into().ok()?;
+    let h: [u8; 16] = engine.aes_ctr(key, &[0; 16], &[0; 16])?[..]
+        .try_into()
+        .ok()?;
+    let mut j0 = [0u8; 16];
+    j0[..GCM_NONCE_LEN].copy_from_slice(nonce);
+    j0[15] = 1;
+    let mut input = Zeroizing::new(Vec::with_capacity(16 + data.len()));
+    input.extend_from_slice(&[0; 16]);
+    input.extend_from_slice(data);
+    let out = engine.aes_ctr(key, &j0, &input)?;
+    if out.len() != input.len() {
+        return None;
+    }
+    let mask: [u8; 16] = out[..16].try_into().ok()?;
+    Some(GcmParts {
+        h,
+        mask,
+        data: Zeroizing::new(out[16..].to_vec()),
+    })
+}
+
+/// Returns the ciphertext followed by the tag. The counter mode runs on the
+/// platform's AES engine when it has one, and everything else in software;
+/// without an engine, or if it fails, all of it is software. Either way the
+/// result is AES-256-GCM's.
+pub fn aes_gcm_encrypt<E: ModExp + ?Sized>(
     key: &[u8],
     nonce: &[u8],
     aad: &[u8],
     plaintext: &[u8],
+    engine: &mut E,
 ) -> Result<Vec<u8>, ErrorCode> {
     if plaintext.len() > MAX_CRYPT_LEN {
         return Err(ErrorCode::InvalidArgument);
     }
     let cipher = cipher(key, nonce, aad)?;
+    let on_engine = if engine.has_aes_ctr() {
+        gcm_on_engine(engine, key, nonce, plaintext)
+    } else {
+        None
+    };
+    if let Some(parts) = on_engine {
+        let tag = gcm_tag(&parts.h, aad, &parts.data, &parts.mask);
+        let mut sealed = parts.data.to_vec();
+        sealed.extend_from_slice(&tag);
+        return Ok(sealed);
+    }
     let nonce = Nonce::try_from(nonce).map_err(|_| ErrorCode::InvalidArgument)?;
     cipher
         .encrypt(
@@ -51,17 +125,33 @@ pub fn aes_gcm_encrypt(
 }
 
 /// Takes the ciphertext followed by the tag. Nothing is returned unless the
-/// tag verifies.
-pub fn aes_gcm_decrypt(
+/// tag verifies. The engine is used as for encryption; the tag is checked
+/// in software before the plaintext it produced is returned.
+pub fn aes_gcm_decrypt<E: ModExp + ?Sized>(
     key: &[u8],
     nonce: &[u8],
     aad: &[u8],
     ciphertext: &[u8],
+    engine: &mut E,
 ) -> Result<Vec<u8>, ErrorCode> {
+    use elliptic_curve::subtle::ConstantTimeEq;
     if ciphertext.len() < GCM_TAG_LEN || ciphertext.len() > MAX_CRYPT_LEN + GCM_TAG_LEN {
         return Err(ErrorCode::InvalidArgument);
     }
     let cipher = cipher(key, nonce, aad)?;
+    let (body, tag) = ciphertext.split_at(ciphertext.len() - GCM_TAG_LEN);
+    let on_engine = if engine.has_aes_ctr() {
+        gcm_on_engine(engine, key, nonce, body)
+    } else {
+        None
+    };
+    if let Some(parts) = on_engine {
+        let expected = gcm_tag(&parts.h, aad, body, &parts.mask);
+        if !bool::from(expected.ct_eq(tag)) {
+            return Err(ErrorCode::DecryptFailed);
+        }
+        return Ok(parts.data.to_vec());
+    }
     let nonce = Nonce::try_from(nonce).map_err(|_| ErrorCode::InvalidArgument)?;
     cipher
         .decrypt(
@@ -600,16 +690,17 @@ mod tests {
     fn matches_the_published_vectors() {
         let (key, nonce) = ([0u8; 32], [0u8; 12]);
         assert_eq!(
-            aes_gcm_encrypt(&key, &nonce, &[], &[]).unwrap(),
+            aes_gcm_encrypt(&key, &nonce, &[], &[], &mut rsa_engine::NoEngine).unwrap(),
             hex("530f8afbc74536b9a963b4f1c4cb738b")
         );
-        let sealed = aes_gcm_encrypt(&key, &nonce, &[], &[0; 16]).unwrap();
+        let sealed =
+            aes_gcm_encrypt(&key, &nonce, &[], &[0; 16], &mut rsa_engine::NoEngine).unwrap();
         assert_eq!(
             sealed,
             hex("cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919")
         );
         assert_eq!(
-            aes_gcm_decrypt(&key, &nonce, &[], &sealed).unwrap(),
+            aes_gcm_decrypt(&key, &nonce, &[], &sealed, &mut rsa_engine::NoEngine).unwrap(),
             [0; 16]
         );
     }
@@ -617,24 +708,55 @@ mod tests {
     #[test]
     fn rejects_anything_altered() {
         let (key, nonce) = ([7u8; 32], [1u8; 12]);
-        let sealed = aes_gcm_encrypt(&key, &nonce, b"header", b"secret").unwrap();
+        let sealed = aes_gcm_encrypt(
+            &key,
+            &nonce,
+            b"header",
+            b"secret",
+            &mut rsa_engine::NoEngine,
+        )
+        .unwrap();
         assert_eq!(sealed.len(), 6 + GCM_TAG_LEN);
         assert_eq!(
-            aes_gcm_decrypt(&key, &nonce, b"header", &sealed).unwrap(),
+            aes_gcm_decrypt(&key, &nonce, b"header", &sealed, &mut rsa_engine::NoEngine).unwrap(),
             b"secret"
         );
 
         let failed = Err(ErrorCode::DecryptFailed);
         let mut altered = sealed.clone();
         altered[0] ^= 1;
-        assert_eq!(aes_gcm_decrypt(&key, &nonce, b"header", &altered), failed);
+        assert_eq!(
+            aes_gcm_decrypt(&key, &nonce, b"header", &altered, &mut rsa_engine::NoEngine),
+            failed
+        );
         let mut altered = sealed.clone();
         *altered.last_mut().unwrap() ^= 1;
-        assert_eq!(aes_gcm_decrypt(&key, &nonce, b"header", &altered), failed);
-        assert_eq!(aes_gcm_decrypt(&key, &nonce, b"other", &sealed), failed);
-        assert_eq!(aes_gcm_decrypt(&key, &[2; 12], b"header", &sealed), failed);
         assert_eq!(
-            aes_gcm_decrypt(&[8; 32], &nonce, b"header", &sealed),
+            aes_gcm_decrypt(&key, &nonce, b"header", &altered, &mut rsa_engine::NoEngine),
+            failed
+        );
+        assert_eq!(
+            aes_gcm_decrypt(&key, &nonce, b"other", &sealed, &mut rsa_engine::NoEngine),
+            failed
+        );
+        assert_eq!(
+            aes_gcm_decrypt(
+                &key,
+                &[2; 12],
+                b"header",
+                &sealed,
+                &mut rsa_engine::NoEngine
+            ),
+            failed
+        );
+        assert_eq!(
+            aes_gcm_decrypt(
+                &[8; 32],
+                &nonce,
+                b"header",
+                &sealed,
+                &mut rsa_engine::NoEngine
+            ),
             failed
         );
     }
@@ -643,18 +765,48 @@ mod tests {
     fn enforces_the_limits() {
         let key = [0u8; 32];
         let invalid = Err(ErrorCode::InvalidArgument);
-        assert_eq!(aes_gcm_encrypt(&key, &[0; 11], &[], b"x"), invalid);
-        assert_eq!(aes_gcm_encrypt(&key, &[0; 16], &[], b"x"), invalid);
         assert_eq!(
-            aes_gcm_encrypt(&key, &[0; 12], &vec![0; MAX_AAD_LEN + 1], b"x"),
+            aes_gcm_encrypt(&key, &[0; 11], &[], b"x", &mut rsa_engine::NoEngine),
             invalid
         );
         assert_eq!(
-            aes_gcm_encrypt(&key, &[0; 12], &[], &vec![0; MAX_CRYPT_LEN + 1]),
+            aes_gcm_encrypt(&key, &[0; 16], &[], b"x", &mut rsa_engine::NoEngine),
             invalid
         );
-        assert!(aes_gcm_encrypt(&key, &[0; 12], &[], &vec![0; MAX_CRYPT_LEN]).is_ok());
-        assert_eq!(aes_gcm_decrypt(&key, &[0; 12], &[], &[0; 15]), invalid);
+        assert_eq!(
+            aes_gcm_encrypt(
+                &key,
+                &[0; 12],
+                &vec![0; MAX_AAD_LEN + 1],
+                b"x",
+                &mut rsa_engine::NoEngine
+            ),
+            invalid
+        );
+        assert_eq!(
+            aes_gcm_encrypt(
+                &key,
+                &[0; 12],
+                &[],
+                &vec![0; MAX_CRYPT_LEN + 1],
+                &mut rsa_engine::NoEngine
+            ),
+            invalid
+        );
+        assert!(
+            aes_gcm_encrypt(
+                &key,
+                &[0; 12],
+                &[],
+                &vec![0; MAX_CRYPT_LEN],
+                &mut rsa_engine::NoEngine
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            aes_gcm_decrypt(&key, &[0; 12], &[], &[0; 15], &mut rsa_engine::NoEngine),
+            invalid
+        );
     }
 
     /// Checks a signature with the public key, as a relying party would.
@@ -712,6 +864,52 @@ mod tests {
             assert!(!verifies(kind, &public, &digest, &altered));
             let other = crate::objects::public_part(kind, &secret_of(0x43)).unwrap();
             assert!(!verifies(kind, &other, &digest, &signature));
+        }
+    }
+
+    /// AES-GCM with the counter mode on an engine is AES-GCM: the same
+    /// ciphertext and tag as the aes-gcm crate, at lengths around the
+    /// engine's blocks and chunks, and a failing engine falls back to it.
+    #[test]
+    fn aes_gcm_on_an_engine_matches_software() {
+        let key = [0x6bu8; 32];
+        let nonce = [0x2cu8; 12];
+        for len in [0, 1, 15, 16, 17, 240, 255, 256, 257, 1000, MAX_CRYPT_LEN] {
+            let plaintext: Vec<u8> = (0..len).map(|i| (i * 13 + 5) as u8).collect();
+            for aad in [&b""[..], b"header", &[7u8; 33][..]] {
+                let software =
+                    aes_gcm_encrypt(&key, &nonce, aad, &plaintext, &mut rsa_engine::NoEngine)
+                        .unwrap();
+                for engine in [Engine::Working, Engine::Failing] {
+                    let mut rng = TestRng::new(b"aes");
+                    rng.1 = engine;
+                    let sealed = aes_gcm_encrypt(&key, &nonce, aad, &plaintext, &mut rng).unwrap();
+                    assert_eq!(sealed, software, "length {len}");
+                    assert_eq!(
+                        aes_gcm_decrypt(&key, &nonce, aad, &sealed, &mut rng).unwrap(),
+                        plaintext
+                    );
+                    let mut altered = sealed.clone();
+                    *altered.last_mut().unwrap() ^= 1;
+                    assert_eq!(
+                        aes_gcm_decrypt(&key, &nonce, aad, &altered, &mut rng),
+                        Err(ErrorCode::DecryptFailed)
+                    );
+                    if len > 0 {
+                        altered = sealed.clone();
+                        altered[0] ^= 1;
+                        assert_eq!(
+                            aes_gcm_decrypt(&key, &nonce, aad, &altered, &mut rng),
+                            Err(ErrorCode::DecryptFailed)
+                        );
+                    }
+                    // Encrypting and three decryptions, each with H and then
+                    // the rest; a failing engine gives up after the first.
+                    let calls = if engine == Engine::Working { 2 } else { 1 };
+                    let decryptions = if len > 0 { 3 } else { 2 };
+                    assert_eq!(rng.2, calls * (1 + decryptions));
+                }
+            }
         }
     }
 
@@ -1053,6 +1251,37 @@ mod tests {
                 result = result.wrapping_add(BoxedUint::one());
             }
             Some(Zeroizing::new(result.to_be_bytes().into_vec()))
+        }
+
+        fn has_aes_ctr(&self) -> bool {
+            self.1 != Engine::Absent
+        }
+
+        fn aes_ctr(
+            &mut self,
+            key: &[u8; 32],
+            counter: &[u8; 16],
+            data: &[u8],
+        ) -> Option<Zeroizing<Vec<u8>>> {
+            use aes_gcm::aes::Aes256;
+            use aes_gcm::aes::cipher::{BlockCipherEncrypt, KeyInit};
+            self.2 += 1;
+            if self.1 == Engine::Failing {
+                return None;
+            }
+            let cipher = Aes256::new_from_slice(key).unwrap();
+            let mut counter = *counter;
+            let mut out = Zeroizing::new(data.to_vec());
+            for chunk in out.chunks_mut(16) {
+                let mut block = aes_gcm::aes::Block::from(counter);
+                cipher.encrypt_block(&mut block);
+                for (byte, key) in chunk.iter_mut().zip(block.iter()) {
+                    *byte ^= key;
+                }
+                let low = u32::from_be_bytes(counter[12..].try_into().unwrap()).wrapping_add(1);
+                counter[12..].copy_from_slice(&low.to_be_bytes());
+            }
+            Some(out)
         }
 
         fn has_base_mul(&self, _kind: KeyKind) -> bool {

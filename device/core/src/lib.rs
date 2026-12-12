@@ -186,7 +186,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                     |kind| kind == KeyKind::Aes256,
                     |usage| usage.encrypt,
                 )
-                .and_then(|(_, key)| crypto::aes_gcm_encrypt(&key, &nonce, &aad, &plaintext))
+                .and_then(|(_, key)| {
+                    crypto::aes_gcm_encrypt(
+                        &key,
+                        &nonce,
+                        &aad,
+                        &plaintext,
+                        &mut PlatformRng(&mut self.platform),
+                    )
+                })
                 .map(Response::Data),
             Request::AesGcmDecrypt {
                 handle,
@@ -199,7 +207,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                     |kind| kind == KeyKind::Aes256,
                     |usage| usage.decrypt,
                 )
-                .and_then(|(_, key)| crypto::aes_gcm_decrypt(&key, &nonce, &aad, &ciphertext))
+                .and_then(|(_, key)| {
+                    crypto::aes_gcm_decrypt(
+                        &key,
+                        &nonce,
+                        &aad,
+                        &ciphertext,
+                        &mut PlatformRng(&mut self.platform),
+                    )
+                })
                 .map(Response::Data),
             Request::EcdsaSign { handle, digest } => self
                 .key(

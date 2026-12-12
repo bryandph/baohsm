@@ -157,7 +157,9 @@ Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at 
 of additional data. The nonce must be 12 bytes and the tag is always 16. The caller
 supplies the nonce and must never repeat one under the same key; the device does not
 check. Encryption returns ciphertext followed by the tag. Decryption returns nothing
-unless the tag verifies.
+unless the tag verifies. On a Dabao the counter mode runs on the chip's AES engine
+when it passes its start-up check; 12 KiB then takes 22 ms, against 28 ms in
+software.
 
 **ECDSA.** The device signs a digest of 20 to 64 bytes that the host computed, with
 P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's field.

@@ -53,7 +53,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-Padg2YunKT8HmdyUwxiGo1XF2HQM3U5YN71Nd7LbIC0=";
+          hash = "sha256-IAO0GsUs9s6HImU+oFyFQvOdjqc02m013EEosNbul9o=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to

@@ -170,6 +170,16 @@ software. The nonce, which is secret, passes through the engine. An EC key's
 public key, when the key is made and when the stored keys are read after power
 comes up, is worked out the same way, with the secret key on the engine.
 
+AES-GCM's counter mode runs on the chip's AES engine (`device/xous/src/aes_engine.rs`),
+which masks its intermediate values with a seed software sets; GHASH, the tag and
+its check are software (`device/core/src/crypto.rs`). The engine must get two GCM
+known answers at start-up, and AES-GCM is software if it does not or if it fails.
+Unlike the public-key engine's results, the keystream is not checked: a fault while
+encrypting would give a wrong ciphertext with a valid tag. While decrypting, the tag
+is checked before the plaintext is returned. The key passes through the engine and
+its RAM is zeroed after each call. Key records and backups are still sealed in
+software.
+
 RSA key generation uses the engine to turn down composite candidates (a Fermat test
 to base 2); every candidate it lets through is then tested in software, as the rsa
 crate tests its primes, so a faulty engine can slow key generation down but cannot

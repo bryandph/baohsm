@@ -10,7 +10,8 @@ run both benchmarks.
 Each time is the wall-clock time of one PKCS#11 call on the host, USB link
 included. RSA private operations, the primality screening in RSA key
 generation, and the point multiplication in ECDSA signing and in working out
-an EC public key use the chip's public-key engine; everything else is software.
+an EC public key use the chip's public-key engine, and the counter mode of AES-GCM
+its AES engine; everything else is software.
 
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
@@ -163,7 +164,7 @@ the mean of the runs shown.
 - Of 12 KiB of AES-GCM, 9.9 ms is AES in counter mode and 4.7 ms is GHASH. The
   token's 28.4 ms for the same call leaves about 14 ms for the link. The chip's AES
   engine does ECB, CBC, CTR, CFB and OFB but not GCM, so it could take over at most
-  the counter mode.
+  the counter mode. The next section measures it.
 - At commit `9d47d79` the token expanded an ML-DSA key from its seed for every
   signature, so a signature cost the expansion and the signing together; it now
   keeps the expanded keys it last signed with. The expansion is mostly SHAKE128
@@ -171,3 +172,34 @@ the mean of the runs shown.
   are from 20 signatures of one message with fresh randomness.
 - The hash engine has one fixed SHA-3 setting and the public-key engine works on
   big numbers, so neither fits ML-DSA's SHAKE or its arithmetic.
+
+## AES ENGINE
+
+The same image first checks the SCE's AES engine against the aes crate and times
+it, through a driver after `aes.c` in Crossbar's SDK
+(`device/xous/src/aes_engine.rs`). The token's AES-GCM uses the same driver.
+
+- ECB with AES-256 gave the FIPS-197 appendix C.3 answer, and 12 KiB matched the
+  aes crate.
+- Counter mode with the `CTR_ZERO` flag in `SFR_OPTLTX` is GCM's: the low 32 bits
+  of the counter block count up big-endian and wrap without carrying. Over 12 KiB in
+  256-byte pieces it matched GCM's keystream, from a counter of 2 and across a wrap
+  of the low word, where a 128-bit counter would differ. Without the flag, every
+  block after the first is wrong.
+- The engine takes its key, input and output through 256-byte segments of SCE RAM
+  and masks its intermediate values with a seed software sets
+  (`SFR_MASKSEED`). The core itself is not in the published RTL.
+
+| operation | engine | software |
+|---|---|---|
+| AES-256 key schedule | 20 µs | 60 µs |
+| ECB, 12 KiB | 2.5 ms | 17 ms |
+| CTR, 12 KiB | 2.5 ms | 9.75 ms |
+
+Engine times include copying to and from SCE RAM. Software ECB encrypts one block
+at a time; software CTR is its share of `Aes256Gcm`, which works on several blocks
+at once. With the engine's counter mode and GHASH in software, 12 KiB of AES-GCM
+was estimated at about 7.3 ms on the chip instead of 14.6 ms. Since the token began
+using the engine, a call from the host takes 22.3 ms for 12 KiB instead of 28.4 ms,
+3.7 ms for 1 KiB instead of 4.2 ms, and 2.2 ms for 64 bytes instead of 2.1 ms
+(`--only aes --rounds 10`); the token table above is from before.

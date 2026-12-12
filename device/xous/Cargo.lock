@@ -219,6 +219,7 @@ dependencies = [
  "ecdsa",
  "ed25519-dalek",
  "elliptic-curve",
+ "ghash",
  "hkdf 0.13.0",
  "ml-dsa",
  "p384",

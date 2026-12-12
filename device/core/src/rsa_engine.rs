@@ -71,6 +71,23 @@ pub trait ModExp {
     fn base_mul(&mut self, _kind: crate::KeyKind, _k: &[u8]) -> Option<Vec<u8>> {
         None
     }
+
+    /// Whether `aes_ctr` can work at all.
+    fn has_aes_ctr(&self) -> bool {
+        false
+    }
+
+    /// `data` XORed with the AES-256 keystream of `key` from the counter
+    /// block `counter`, whose low 32 bits count up big-endian and wrap, as
+    /// in GCM. `None` if it could not be computed.
+    fn aes_ctr(
+        &mut self,
+        _key: &[u8; 32],
+        _counter: &[u8; 16],
+        _data: &[u8],
+    ) -> Option<Zeroizing<Vec<u8>>> {
+        None
+    }
 }
 
 /// The public exponent every key here has. It is prime.

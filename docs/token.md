@@ -174,6 +174,9 @@ standard input, and finds the device as the PKCS#11 module does.
   this project and reviewed by no one else. The engine's power
   behaviour is not known, nor what it keeps inside between operations; the operands
   it is given are zeroed after each one.
+- AES-GCM's counter mode runs on the chip's AES engine, whose keystream is not
+  checked: a fault while encrypting would give a wrong ciphertext with a valid tag,
+  and the data would be lost.
 
 ## SEE ALSO
 

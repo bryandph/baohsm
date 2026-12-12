@@ -20,6 +20,7 @@ macro_rules! trace {
     };
 }
 
+mod aes_engine;
 mod keystore;
 mod pke;
 mod platform;

@@ -81,6 +81,8 @@ ml-dsa = { version = "0.1", default-features = false, features = [
   "zeroize",
 ] }
 shake = { version = "0.1", default-features = false }
+# GHASH for AES-GCM whose counter mode runs on the chip's AES engine.
+ghash = { version = "0.6", default-features = false }
 argon2 = { version = "0.6", default-features = false, features = [
   "alloc",
   "zeroize",
