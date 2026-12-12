@@ -57,6 +57,7 @@ The UF2 files are left in `target/riscv32imac-unknown-xous-elf/release/`.
 ## EMULATOR
 
 ```sh
+export BAOHSM_SOCKET=$PWD/target/baohsm.sock
 cargo run -p baohsm-emu &
 M=target/debug/libbaohsm_pkcs11.dylib   # .so on Linux
 pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
@@ -68,8 +69,10 @@ pkcs11-tool --module $M --login --pin 123456 --list-objects
 cargo run -p baohsm-tool -- backup-passphrase    # then: backup FILE, restore FILE
 ```
 
-The module uses `BAOHSM_DEVICE` if set, else the emulator socket at `BAOHSM_SOCKET`
-or its default path. `--pty` runs the emulator on a pseudo-terminal and prints its
+The module uses `BAOHSM_DEVICE` if set, else the emulator socket `BAOHSM_SOCKET`
+names. The emulator listens on the path given as its argument, else on
+`BAOHSM_SOCKET`; neither has a default path, and with nothing set the module finds
+no token. `--pty` runs the emulator on a pseudo-terminal and prints its
 path, for testing the serial transport:
 
 ```sh

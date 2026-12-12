@@ -63,7 +63,10 @@ device, usually through the `dialout` group.
 ## ENVIRONMENT
 
 - `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`.
-- `BAOHSM_SOCKET`: emulator socket, used when `BAOHSM_DEVICE` is unset.
+- `BAOHSM_SOCKET`: emulator socket, used when `BAOHSM_DEVICE` is unset. With neither
+  set there is no token; no default path is tried.
+- `BAOHSM_SERIAL`: optional. The serial number the device must report; a device with
+  another is treated as absent and is never sent a PIN.
 
 ## FILES
 

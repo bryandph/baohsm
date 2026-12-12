@@ -35,7 +35,8 @@ most 1,024 bytes including the delimiter.
 A message longer than 768 bytes is split across frames with the same request id and
 direction, numbered from 0, with the `more` flag on every frame but the last. A
 message is at most 16 KiB. The receiver rejects a fragment that is out of order,
-belongs to another message, or would make the message too long, and then starts
+belongs to another message, would make the message too long, or is empty with the
+`more` flag set, and then starts
 afresh with the next fragment numbered 0.
 
 A zero byte with nothing before it is not a frame and is skipped anywhere, including
@@ -167,7 +168,8 @@ The per-signature nonce is derived from the key and the digest (RFC 6979). A
 signature takes 21 ms with P-384 and 37 ms with P-521 on a Dabao, the nonce times the
 base point being worked out on the chip's public-key engine; in software, which is
 used if the engine is not working, it takes 0.31 s and 0.64 s. Making a key takes
-17 ms and 31 ms, or 0.15 s and 0.32 s in software.
+about 0.15 s and 0.32 s: its public key is worked out in software, where the result
+does not depend on the engine.
 
 **RSA.** Keys are 3072 or 4096 bits with public exponent 65537. Making one takes
 5 to 7 s for 3072 bits on a Dabao and 10 to 17 s for 4096, with the chip's public-key
@@ -219,8 +221,13 @@ passphrase (see BACKUP in [token.md](token.md)).
 
 ## SECURITY CONSIDERATIONS
 
-- PINs cross the link in the clear. A host that can read the link can usually read
+- Everything crosses the link in the clear, with a checksum and no authentication:
+  PINs, the backup passphrase, and the plaintext going into AES-GCM and coming out
+  of AES-GCM and OAEP decryption. A host that can read the link can usually read
   the PIN where it is typed as well, but the cable is not protected.
+- A login belongs to the link, not to a program. The device cannot tell who is
+  writing to the port, and a serial port does not tell it when the host closes it:
+  the login lasts until `Logout`, `Reset` or power loss.
 - The device does not detect AES-GCM nonce reuse.
 - With `MlDsaSignMu`, as with ECDSA and RSA, the device signs a hash it cannot check
   against a message. A host that can ask for signatures can ask for one over any message, so

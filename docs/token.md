@@ -62,6 +62,11 @@ refused every key operation. One login exists per link; it lasts until
 - The officer's record also holds the token key, which is what lets the officer
   replace a lost user PIN without losing keys. The two roles are separated by
   firmware policy, not by cryptography.
+- The key backups are sealed under (see BACKUP) opens every backup, and a backup
+  holds every key. So it is kept in the token state encrypted under the token key,
+  with AES-256-GCM and `baohsm.backup-key.v1` as additional data, and takes a PIN
+  to read, as the keys do. A state from firmware that kept it in the clear is read,
+  and the key is sealed at the next login.
 - Changing a PIN re-encrypts one record. Initialising the token draws a new token key
   and device secret, forgets the backup passphrase and raises both roles' counters,
   so old storage is useless afterwards.
@@ -106,7 +111,8 @@ restored onto any baohsm token, which keeps its own PINs.
   the current one in `old`; while none is set `old` is ignored. The token keeps the
   key derived from the passphrase, not the passphrase, so taking a backup needs only
   the officer's login, but the officer cannot choose what it is sealed under without
-  knowing the passphrase already.
+  knowing the passphrase already. That holds once a passphrase is set: until then,
+  whoever has the officer's PIN can set one and take a backup.
 - The key is Argon2id (version 0x13, one lane) over the passphrase with a 16-byte
   random salt, 256 KiB of memory and 64 passes, about 2 s on a Dabao. Cost and salt
   are kept with the key and written into every backup.
@@ -117,7 +123,8 @@ restored onto any baohsm token, which keeps its own PINs.
   `RestoreFinish` opens it and stores its keys under their original handles. Only a
   token on which no key has been made since initialisation takes a restore; if
   power cuts one short, running it again finishes it. A token with no backup
-  passphrase takes on the one that opened the backup.
+  passphrase takes on the one that opened the backup, with a key it derives itself:
+  a new salt and its own cost, whatever cost the backup names.
 - A backup in progress ends with the login.
 
 The file, integers little-endian:
@@ -135,8 +142,9 @@ The file, integers little-endian:
 The header is the additional data. The plaintext is the `postcard` encoding of
 `last_handle: u32` and a list of keys, each `handle: u32`, `kind: KeyKind`,
 `label: string`, `key_id: bytes`, `usage: Usage` and `secret: bytes`, the secret as
-stored (see STORAGE). A device refuses a backup that asks for more than 512 KiB or
-256 passes, and any key it could not have made itself.
+stored (see STORAGE). A device refuses a backup that asks for more than 512 KiB,
+more than 256 passes, or more than twice the work of its own setting (memory times
+passes), and any key it could not have made itself.
 
 The `baohsm` command (`host/tool`) drives these requests:
 

@@ -98,7 +98,7 @@
         echo ""
         echo "baohsm development environment"
         echo "  cargo test                 run the workspace tests"
-        echo "  cargo run -p baohsm-emu    start the emulated device on a Unix socket"
+        echo "  cargo run -p baohsm-emu -- PATH   start the emulated device on a Unix socket"
         echo "  pkcs11-tool --module target/debug/libbaohsm_pkcs11.* -L"
         echo "  build-xous                 build the Xous application for the chip"
         echo "  xous-xtask                 run cargo xtask in a xous-core checkout"

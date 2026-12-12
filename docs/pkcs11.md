@@ -68,13 +68,48 @@ the key is protected anyway. `CKA_DERIVE` true, which `pkcs11-tool` asks for on 
 EC key, is accepted and ignored; the key cannot derive and `CKA_DERIVE` reads false.
 Set `BAOHSM_DEBUG=1` to see which attribute a refusal was about.
 
+`CKA_EXTRACTABLE`, `CKA_NEVER_EXTRACTABLE` and `CKA_LOCAL` describe what PKCS#11 can
+do with a key, and no more. No PKCS#11 function takes a key off the token, but the
+security officer can export every key in a backup sealed under the backup passphrase
+(see [token.md](token.md)), and a key restored from one onto another token still
+reads as local and never extractable there.
+
+What the device says of an object is checked before it is passed on: the object must
+be the one asked for, its label and identifier within their limits, and its public
+key the length a key of its kind has. A device that lists more than 256 objects, or
+fails these checks, gets `CKR_DEVICE_ERROR`.
+
+Login state is the device's. If the device answers that nobody is logged in, the
+module forgets the login it believed in, so the application can log in again, and
+`C_Logout` forgets it whatever the device answers.
+
+After `fork`, the child has no module: what it inherited is dropped without a word
+to the device, the parent's link and login are left alone, and every call returns
+`CKR_CRYPTOKI_NOT_INITIALIZED` until the child calls `C_Initialize` itself. A child
+forked while another thread was inside the module may find the module locked for
+good; fork from one thread, or before the first call.
+
+PINs, the requests that carry them, data to encrypt and decrypted answers are zeroed
+in the module's memory once used. Copies the application holds are its own.
+
 ## TRANSPORT
 
-- `BAOHSM_DEVICE` names a serial device. Without it the module connects to the
-  emulator's socket, at `BAOHSM_SOCKET` or its default path.
-- The module opens the port in raw mode without waiting for a carrier and takes an
-  exclusive `flock`, waiting up to 10 seconds. Programs using the module take turns;
-  one that stays logged in keeps the others out. The lock is advisory.
+- `BAOHSM_DEVICE` names a serial device. Without it, `BAOHSM_SOCKET` names the
+  emulator's socket. With neither set there is no token: the module reports
+  `CKR_TOKEN_NOT_PRESENT` and the `baohsm` command stops with an error. No default
+  path is tried, because whoever could create a socket there would be taken for the
+  token and given the PIN.
+- `BAOHSM_SERIAL`, if set, is the serial number the device must report, as
+  `C_GetTokenInfo` shows it. The module and the `baohsm` command ask the device for it
+  each time they connect, before anything else, and treat a device with another
+  number as absent, so it is never sent a PIN. The device is not authenticated: this
+  catches a different device turning up at the same path, not one that lies.
+- The module opens the port in raw mode without waiting for a carrier, takes an
+  exclusive `flock`, and makes the port exclusive with `TIOCEXCL`, waiting up to 10
+  seconds for another program to let go of it. Programs using the module take turns;
+  one that stays logged in keeps the others out. The `flock` is advisory. `TIOCEXCL`
+  is enforced by the system: while the module holds the port no other program can
+  open it, except as root, or one that had it open already.
 - A serial port does not tell the device when the host closes it, so the module sends
   `Reset` when it opens the port and when it releases it. Before the first it sends a
   zero byte to end any partial frame, and discards anything that arrives before the
@@ -85,7 +120,8 @@ Set `BAOHSM_DEBUG=1` to see which attribute a refusal was about.
   request can go unseen until the module gives up.
 - The module gives up on an answer after 10 seconds, or 30 for an RSA signature or
   decryption, 15 minutes for making an RSA-3072 key and an hour for an RSA-4096 key,
-  and closes its sessions. Nothing is retried. Making an RSA-4096 key takes about 14 s
+  and closes its sessions. The limit covers the whole exchange, sending the request
+  included, however the answer trickles in. Nothing is retried. Making an RSA-4096 key takes about 14 s
   on a Dabao, or up to 8 minutes without the public-key engine, and the port stays
   locked meanwhile.
 - A panic in the module, which would be a bug, does not reach the application: the
@@ -99,6 +135,14 @@ Set `BAOHSM_DEBUG=1` to see which attribute a refusal was about.
 - A program that exits without sending `Reset` leaves the device logged in until the
   next user of the module resets it. Meanwhile anything that can open the port has
   that login. The device does not yet notice the host going away.
+- If the device does not answer the `Reset` sent when the last session closes,
+  `C_CloseSession`, `C_CloseAllSessions` and `C_Finalize` return `CKR_DEVICE_ERROR`:
+  the session is closed and the port released all the same, but the device may still
+  be logged in.
+- The link is neither encrypted nor authenticated. PINs, backup passphrases, data to
+  encrypt and decrypted data cross it in the clear, and `BAOHSM_SERIAL` is all that
+  tells one device from another. Name the device by a path that follows the device,
+  such as `/dev/serial/by-id/...` on Linux, not by the order it was plugged in.
 
 ## SEE ALSO
 

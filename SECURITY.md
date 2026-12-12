@@ -55,6 +55,11 @@ do stay in software; an engine that fails an operation is not used for it. Secre
 pass through the engines, whose power behaviour and what they keep inside between
 operations are not known. Their RAM is zeroed after each operation.
 
+The driver resets the security engine's cores before each new modulus and each
+point multiplication. In the published RTL that reset reaches the public-key,
+AES, hash and ALU cores, but not the random number generator, which only the
+chip's own reset clears.
+
 ### RSA
 
 The modular exponentiation of a private operation runs on the public-key engine,
@@ -93,19 +98,35 @@ signature is the one software makes.
   engine is not used for curves until the device restarts. This costs two more
   multiplications per signature.
 
-An EC key's public key, when the key is made and when the stored keys are read
-after power comes up, is worked out the same way, with the secret key on the
-engine. It is checked only to lie on the curve.
+A new EC key's public key is worked out in software. That is the public key
+the world is told, and the engine's answer could only be checked to lie on the
+curve: a wrong one would be the base point times a number close to the key.
+
+When the stored keys are read after power comes up, each EC key's public key is
+worked out on the engine, with the secret key as the scalar, and checked only to
+lie on the curve. A wrong one there is not stored; it would be reported to the
+host until the next power-up, and signatures would be made in software, since
+none would verify against it.
 
 ### AES-GCM
 
-The counter mode runs on the AES engine (`device/xous/src/aes_engine.rs`), which
-masks its intermediate values with a seed software sets. GHASH, the tag and its
-check are software (`device/core/src/crypto.rs`).
+The counter mode over the data runs on the AES engine
+(`device/xous/src/aes_engine.rs`). The hash key H and the block that masks the
+tag are encrypted in software, and GHASH, the tag and its check are software too
+(`device/core/src/crypto.rs`), so no tag rests on what the engine answered.
 
 - Unlike the public-key engine's results, the keystream is not checked: a fault
   while encrypting would give a wrong ciphertext with a valid tag.
-- While decrypting, the tag is checked before the plaintext is returned.
+- While decrypting, the tag is checked, in software, before the plaintext is
+  returned.
+- At start-up the engine must give GCM's known answers, and the same keystream
+  for a message of several 256-byte pieces as for each of its blocks asked for
+  alone. A counter that started again with each piece would repeat keystream
+  inside a message.
+- The engine can mask its intermediate values with a seed software sets
+  (`SFR_MASKSEED`). This firmware does not set one, and neither does Xous, so
+  no masking should be assumed. The core is not in the published RTL, and how
+  the seed is loaded has not been tried on the chip.
 - Key records and backups are sealed in software.
 
 ## SEE ALSO
