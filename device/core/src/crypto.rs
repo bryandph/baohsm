@@ -704,6 +704,10 @@ impl MlDsaKeys {
 }
 
 #[cfg(test)]
+#[path = "crypto_vectors.rs"]
+mod vectors;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
@@ -1307,8 +1311,8 @@ mod tests {
     }
 
     /// What stands for a public-key engine in a test.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Engine {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub(super) enum Engine {
         /// None: RSA runs in software.
         Absent,
         /// One that works, in software.
@@ -1324,13 +1328,17 @@ mod tests {
 
     /// A deterministic generator, so that a failing test can be rerun, and an
     /// engine that counts its calls.
-    struct TestRng(shake::Shake256Reader, Engine, usize);
+    pub(super) struct TestRng(shake::Shake256Reader, Engine, usize);
 
     impl TestRng {
         fn new(seed: &[u8]) -> Self {
+            Self::with_engine(seed, Engine::Absent)
+        }
+
+        pub(super) fn with_engine(seed: &[u8], engine: Engine) -> Self {
             let mut hasher = Shake256::default();
             hasher.update(seed);
-            Self(hasher.finalize_xof(), Engine::Absent, 0)
+            Self(hasher.finalize_xof(), engine, 0)
         }
     }
 
