@@ -1841,6 +1841,7 @@ mod tests {
             // 6 exponentiations, 6 RSA, 18 curve, and two passes of 92
             // lengths, GCM's with the empty message too.
             assert_eq!(report.compared, 6 + 6 + 18 + 91 + 92);
+            assert!(report.limits.is_empty());
         }
 
         #[test]

@@ -72,7 +72,14 @@ wrong answer:
   and refuse a changed tag.
 
 CI runs the check against a software model of the engine interface, faithful and
-faulty. The `engine-check` board image runs it on the chip; its result for the
+faulty.
+
+On the development board everything agreed except the base point times 1 and times
+n - 1, sent as n + 1 and 2n - 1: their ladders pass through n·G, the point at
+infinity, which the engine's formulas do not handle, and it returns a wrong point.
+The check reports these as a known limit. A scalar from a random k meets this with
+a chance near 2^-380, and a signature made with a wrong point does not verify and is
+made again in software. The `engine-check` board image runs it on the chip; its result for the
 development board is kept with the project's plan.
 
 The driver resets the security engine's cores before each new modulus and each
