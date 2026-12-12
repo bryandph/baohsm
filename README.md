@@ -49,66 +49,13 @@ Still to come: the lockdown and countersigning boot path on A1 silicon.
 With Nix (flakes enabled), from a checkout or from the repository's URL:
 
 ```sh
-nix build                    # the PKCS#11 module: result/lib/libbaohsm_pkcs11.so (.dylib on macOS)
-nix build .#tool             # the baohsm command, for backups
-nix build .#emulator         # baohsm-emu
-nix build .#firmware         # the Xous application for the chip
-nix build .#uf2              # loader.uf2, xous.uf2 and apps.uf2 for a developer board
-nix build .#uf2-oem-test     # the same for a board in OEM mode with Baochip's test keys
-nix run .#interop            # the interoperability test
-nix run .#bench              # timings of each operation
+nix build            # the PKCS#11 module: result/lib/libbaohsm_pkcs11.so (.dylib on macOS)
+nix build .#tool     # the baohsm command, for backups
 ```
 
-The images are signed with the developer and test keys published in xous-core, so
-they protect nothing. They are built from the revision of the xous-core fork that
-`flake.nix` pins.
-
-Without Nix, the host programs need a stable Rust toolchain and nothing else:
-
-```sh
-cargo build --release -p baohsm-pkcs11     # target/release/libbaohsm_pkcs11.so or .dylib
-cargo build --release -p baohsm-tool -p baohsm-emu
-cargo test --workspace
-python3 scripts/bench.py --module target/release/libbaohsm_pkcs11.so \
-  --emulator target/release/baohsm-emu
-```
-
-The firmware needs Rust 1.98.0 exactly, with the `riscv32imac-unknown-none-elf`
-target, and the Xous standard library built for that release, unpacked into the
-toolchain's sysroot:
-
-```sh
-rustup toolchain install 1.98.0 --target riscv32imac-unknown-none-elf
-curl -LO https://github.com/betrusted-io/rust/releases/download/1.98.0.2/riscv32imac-unknown-xous_1.98.0.zip
-unzip -d "$(rustc +1.98.0 --print sysroot)" riscv32imac-unknown-xous_1.98.0.zip
-(cd device/xous && cargo +1.98.0 build --release --target riscv32imac-unknown-xous-elf)
-
-git clone -b thirdparty-xous-test https://github.com/bryandph/xous-core
-cd xous-core
-cargo +1.98.0 xtask dabao \
-  baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous \
-  --no-timestamp
-```
-
-The UF2 files are left in `target/riscv32imac-unknown-xous-elf/release/`. For a board in
-OEM mode, and for flashing, see [DEVELOPMENT.md](DEVELOPMENT.md).
-
-Linux packages are built in Docker, with buildx:
-
-```sh
-scripts/package.sh [--platform linux/amd64,linux/arm64] [--test]
-```
-
-This builds the module and the `baohsm` command on AlmaLinux 8, so they need only
-glibc 2.28 or later (RHEL 8, Debian 11, Ubuntu 20.04 and newer), and packages them
-with nfpm into `dist/` as `baohsm_<version>-1_<arch>.deb` and
-`baohsm-<version>-1.<arch>.rpm`. The module goes where each distribution keeps
-PKCS#11 modules: `/usr/lib/<triplet>/pkcs11/libbaohsm_pkcs11.so` in the `.deb`,
-`/usr/lib64/pkcs11/libbaohsm_pkcs11.so` in the `.rpm`; the command goes in
-`/usr/bin`. The packages do not register the module with p11-kit, so only programs
-told its path load it. `--test` installs each package on Debian 12, Ubuntu 24.04,
-AlmaLinux 8 and Fedora and loads the module with `pkcs11-tool`. The maintainer
-field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage.
+Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
+Rust toolchain. [DEVELOPMENT.md](DEVELOPMENT.md) covers the emulator, the tests and
+benchmark, the firmware and board images, flashing, and the Linux packages.
 
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group.

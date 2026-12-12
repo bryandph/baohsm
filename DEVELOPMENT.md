@@ -15,12 +15,44 @@ nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
 nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
+scripts/package.sh [--platform linux/amd64,linux/arm64] [--test]
 ```
 
 ## SHELL
 
 `direnv allow`, or `nix develop --no-pure-eval`, gives a shell with Rust, `pkcs11-tool`,
 SoftHSM and `build-xous`.
+
+## BUILDING WITHOUT NIX
+
+The host programs need a stable Rust toolchain and nothing else:
+
+```sh
+cargo build --release -p baohsm-pkcs11     # target/release/libbaohsm_pkcs11.so or .dylib
+cargo build --release -p baohsm-tool -p baohsm-emu
+cargo test --workspace
+python3 scripts/bench.py --module target/release/libbaohsm_pkcs11.so \
+  --emulator target/release/baohsm-emu
+```
+
+The firmware needs Rust 1.98.0 exactly, with the `riscv32imac-unknown-none-elf`
+target, and the Xous standard library built for that release, unpacked into the
+toolchain's sysroot:
+
+```sh
+rustup toolchain install 1.98.0 --target riscv32imac-unknown-none-elf
+curl -LO https://github.com/betrusted-io/rust/releases/download/1.98.0.2/riscv32imac-unknown-xous_1.98.0.zip
+unzip -d "$(rustc +1.98.0 --print sysroot)" riscv32imac-unknown-xous_1.98.0.zip
+(cd device/xous && cargo +1.98.0 build --release --target riscv32imac-unknown-xous-elf)
+
+git clone -b thirdparty-xous-test https://github.com/bryandph/xous-core
+cd xous-core
+cargo +1.98.0 xtask dabao \
+  baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous \
+  --no-timestamp
+```
+
+The UF2 files are left in `target/riscv32imac-unknown-xous-elf/release/`.
 
 ## EMULATOR
 
@@ -156,6 +188,10 @@ copy the hash Nix reports. Two quirks of xous-core are worked around there: the
 `locales` crate writes generated code beside itself, and its own lock file asks for
 versions the workspace does not have.
 
+The images are signed with the developer and test keys published in xous-core, so
+they protect nothing. They are built from the revision of the xous-core fork that
+`flake.nix` pins.
+
 The steps below do the same by hand, in a checkout.
 
 `cargo xtask` in xous-core builds the loader, the kernel and the services, signs them,
@@ -220,6 +256,25 @@ replaced from the alternate slot: copy an alternate boot1 UF2 to the drive, type
 `altboot toggle` and `reset` on the console, copy the new boot1 UF2, then
 `altboot toggle` and `reset` again. Loading the third-party boot1 sets OEM mode and
 provisions the collateral; both are permanent.
+
+## LINUX PACKAGES
+
+Linux packages are built in Docker, with buildx:
+
+```sh
+scripts/package.sh [--platform linux/amd64,linux/arm64] [--test]
+```
+
+This builds the module and the `baohsm` command on AlmaLinux 8, so they need only
+glibc 2.28 or later (RHEL 8, Debian 11, Ubuntu 20.04 and newer), and packages them
+with nfpm into `dist/` as `baohsm_<version>-1_<arch>.deb` and
+`baohsm-<version>-1.<arch>.rpm`. The module goes where each distribution keeps
+PKCS#11 modules: `/usr/lib/<triplet>/pkcs11/libbaohsm_pkcs11.so` in the `.deb`,
+`/usr/lib64/pkcs11/libbaohsm_pkcs11.so` in the `.rpm`; the command goes in
+`/usr/bin`. The packages do not register the module with p11-kit, so only programs
+told its path load it. `--test` installs each package on Debian 12, Ubuntu 24.04,
+AlmaLinux 8 and Fedora and loads the module with `pkcs11-tool`. The maintainer
+field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage.
 
 ## SEE ALSO
 
