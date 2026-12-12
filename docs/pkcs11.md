@@ -109,7 +109,10 @@ in the module's memory once used. Copies the application holds are its own.
   seconds for another program to let go of it. Programs using the module take turns;
   one that stays logged in keeps the others out. The `flock` is advisory. `TIOCEXCL`
   is enforced by the system: while the module holds the port no other program can
-  open it, except as root, or one that had it open already.
+  open it, except as root, or one that had it open already. The module clears it
+  with `TIOCNXCL` before closing the port, because Linux keeps a terminal exclusive
+  after its last close for as long as the terminal lives, which for a
+  pseudo-terminal is as long as its other end is open.
 - A serial port does not tell the device when the host closes it, so the module sends
   `Reset` when it opens the port and when it releases it. Before the first it sends a
   zero byte to end any partial frame, and discards anything that arrives before the

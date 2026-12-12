@@ -305,6 +305,15 @@ impl Drop for Link {
     /// the login would be left for the next program to open the port.
     fn drop(&mut self) {
         let _ = self.release();
+        // Linux keeps a terminal exclusive after the last close for as long
+        // as the terminal itself lives, which for a pseudo-terminal is as
+        // long as its other end is open. So exclusivity is given up here,
+        // while the lock still keeps other programs that use this module out
+        // until the port closes.
+        if let Port::Serial(port) = &self.port {
+            // SAFETY: the descriptor is open; the request takes no argument.
+            unsafe { libc::ioctl(port.as_raw_fd(), libc::TIOCNXCL as _) };
+        }
     }
 }
 
