@@ -23,9 +23,9 @@ its AES engine; everything else is software.
 | AES-GCM encrypt, 64 bytes | 5 | 2.2 ms | 2.2 ms | 2.3 ms | 27.8 KiB/s |
 | AES-GCM encrypt, 1 KiB | 5 | 3.9 ms | 3.9 ms | 4.0 ms | 253.4 KiB/s |
 | AES-GCM encrypt, 12 KiB | 5 | 24.7 ms | 24.8 ms | 24.8 ms | 484.5 KiB/s |
-| P-384 key generation (see below) | 2 | 16.9 ms | 16.9 ms | 17.0 ms |  |
+| P-384 key generation (see below) | 2 | 154.3 ms | 154.4 ms | 154.5 ms |  |
 | P-384 ECDSA sign, 1 KiB | 5 | 49.1 ms | 49.1 ms | 49.2 ms |  |
-| P-521 key generation (see below) | 2 | 30.7 ms | 30.8 ms | 30.9 ms |  |
+| P-521 key generation (see below) | 2 | 319.4 ms | 319.6 ms | 319.7 ms |  |
 | P-521 ECDSA sign, 1 KiB | 5 | 95.9 ms | 95.9 ms | 96.0 ms |  |
 | RSA-3072 key generation | 2 | 5.04 s | 5.64 s | 6.25 s |  |
 | RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 82.9 ms | 83.0 ms | 83.1 ms |  |
@@ -45,10 +45,11 @@ its AES engine; everything else is software.
 | ML-DSA-87 key generation | 2 | 132.0 ms | 132.1 ms | 132.1 ms |  |
 | ML-DSA-87 sign, 1 KiB | 5 | 46.5 ms | 108.5 ms | 232.7 ms |  |
 
-Every row is from one run, at commit `f40f2fc`. Since then a new EC key's public
-key is worked out in software, not on the engine, so P-384 and P-521 key generation
-now take about what software took, 0.15 s and 0.32 s; they have not been measured
-again. AES-GCM decryption takes the same
+Every row is from one run, at commit `f40f2fc`, except P-384 and P-521 key
+generation, which are from a run at commit `756b96d`: since then a new EC key's
+public key is worked out in software, not on the engine, where it took 16.9 ms and
+30.8 ms. In that later run AES-GCM and ECDSA signing took what they take here.
+AES-GCM decryption takes the same
 time as encryption, and destroying a key takes 2.4 to 6.5 ms. RSA key generation
 varies with how long the search for primes runs, and ML-DSA signing with how many
 attempts a signature takes: with five signatures a median moves a lot, and a run of
