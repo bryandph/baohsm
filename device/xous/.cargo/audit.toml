@@ -1,0 +1,10 @@
+# Advisories `cargo audit` reports for this lock file that do not reach the
+# firmware. Each needs a release of xous-core's own dependencies to go away.
+[advisories]
+ignore = [
+  # quick-xml 0.28: denial of service on hostile XML. It is a build
+  # dependency of utralib (through svd2utra), where it reads the chip's SVD
+  # file from the utralib crate while compiling. Not in the image.
+  "RUSTSEC-2026-0194",
+  "RUSTSEC-2026-0195",
+]
