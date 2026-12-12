@@ -11,6 +11,8 @@ publish.workspace = true
 emulation = []
 # A check of the platform's engines against software, for a board image.
 engine-check = []
+# Measurement only: whether the time operations take depends on secrets.
+timing = ["engine-check"]
 # The loop that answers requests on a byte stream.
 std = ["baohsm-proto/std"]
 # Hooks for the fuzz targets in fuzz/: never for a device build.

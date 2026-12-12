@@ -98,23 +98,23 @@ impl Report {
 /// The inputs: SHAKE256 of the seed. Also a generator for software that
 /// draws randomness, with no engine, so that the software it is passed to
 /// does everything itself.
-struct Inputs(Shake256Reader);
+pub(crate) struct Inputs(Shake256Reader);
 
 impl Inputs {
-    fn new(seed: &[u8; 32]) -> Self {
+    pub(crate) fn new(seed: &[u8; 32]) -> Self {
         let mut hasher = Shake256::default();
         hasher.update(b"baohsm.engine-check");
         hasher.update(seed);
         Self(hasher.finalize_xof())
     }
 
-    fn bytes(&mut self, len: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&mut self, len: usize) -> Vec<u8> {
         let mut out = alloc::vec![0; len];
         self.0.read(&mut out);
         out
     }
 
-    fn below(&mut self, bound: usize) -> usize {
+    pub(crate) fn below(&mut self, bound: usize) -> usize {
         let mut bytes = [0; 8];
         self.0.read(&mut bytes);
         (u64::from_le_bytes(bytes) % bound as u64) as usize
@@ -645,7 +645,7 @@ fn gcm<E: ModExp + ?Sized>(
 }
 
 /// The primes of a 3072-bit test key, one after the other.
-const RSA_3072: &str = concat!(
+pub(crate) const RSA_3072: &str = concat!(
     "e0005cdf8f3c6d6676c5b11c604c0f1f20d56a8664db1af4301119b5d0ad6047",
     "675d4fb3f97a258308915ee4e83bd429f35a1bb08b8c1fb126df957d0aa4e086",
     "c12fb2e43615ee5a806315ef64f75117620accccf38fdd272aa458d5ffa36955",

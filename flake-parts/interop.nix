@@ -3,6 +3,8 @@
 #
 # `nix run .#p11test`: OpenSC's PKCS#11 conformance test against the emulator.
 # See scripts/p11test.sh.
+# `nix run .#timing`: timing through the link, against a board or the
+# emulator. See scripts/timing.py.
 {
   perSystem = {
     config,
@@ -114,6 +116,15 @@
       text = builtins.readFile ../scripts/p11test.sh;
     };
 
+    timing = pkgs.writeShellApplication {
+      name = "baohsm-timing";
+      runtimeInputs = [pkgs.python3 host];
+      runtimeEnv.BAOHSM_TIMING_MODULE = module;
+      text = ''
+        exec python3 -I ${../scripts/timing.py} "$@"
+      '';
+    };
+
     interop = pkgs.writeShellApplication {
       name = "baohsm-interop";
       runtimeInputs = with pkgs; [
@@ -139,13 +150,19 @@
     };
   in {
     packages = {inherit openbaoKmsPkcs11 p11test;};
-    apps.interop = {
-      type = "app";
-      program = "${interop}/bin/baohsm-interop";
-    };
-    apps.p11test = {
-      type = "app";
-      program = "${conformance}/bin/baohsm-p11test";
+    apps = {
+      interop = {
+        type = "app";
+        program = "${interop}/bin/baohsm-interop";
+      };
+      p11test = {
+        type = "app";
+        program = "${conformance}/bin/baohsm-p11test";
+      };
+      timing = {
+        type = "app";
+        program = "${timing}/bin/baohsm-timing";
+      };
     };
   };
 }

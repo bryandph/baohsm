@@ -12,6 +12,7 @@ cargo test --workspace
 cargo run -p baohsm-emu [-- --pty]
 nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
 nix run .#p11test [-- --module PATH] [--keep]
+nix run .#timing [-- --device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]
 nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
 nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
 nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
@@ -199,6 +200,11 @@ Build variants:
   compares the chip's engines with software on random inputs, as
   `device/core/src/engine_check.rs` describes, logs each disagreement and the seed
   that replays it, and ends with a line saying whether everything agreed.
+- `build-xous --features timing`, or `nix build .#uf2-oem-test-timing`: times the
+  PIN check, ECDSA and RSA signing and AES-GCM decryption on two classes of input
+  each, with the RISC-V `cycle` counter, which Xous lets user code read and which
+  counts at the 350 MHz system clock, as `device/core/src/timing.rs` describes, and
+  logs Welch's t for each. [security.md](security.md) has its results.
 - `build-xous --features soft-bench`, or `nix build .#uf2-oem-test-soft-bench`:
   checks the SCE's AES engine against the aes crate and times it, then times
   AES-GCM, SHAKE and ML-DSA in software on the chip, split into AES and GHASH, and
@@ -407,6 +413,18 @@ nightly that has the `miri` and `rust-src` components:
 ```sh
 cargo +nightly miri test -p baohsm-pkcs11 -p baohsm-link --lib
 ```
+
+Timing is measured twice, as dudect does: two classes of input, in random order,
+compared with Welch's t-test, over every time and below several percentiles; |t|
+over 4.5 counts as a difference. `device/core/src/timing.rs` times the operations
+themselves, and the `timing` board image runs it with a cycle counter. `nix run
+.#timing` (`scripts/timing.py`) times `C_Login`, `C_Sign` and `C_Decrypt` through
+the PKCS#11 module, against a board with `--device` and the user PIN from
+`BAOHSM_PIN`, or against an emulator, which checks the script but says nothing
+about the chip. Every login attempt raises a one-way counter on the board, so
+`--pin-rounds` (750 wrong PINs and 250 right ones by default) is kept small; at most
+three wrong PINs come in a row. Keys it makes are labelled `timing-<run>` and
+destroyed at the end. [security.md](security.md) has the results.
 
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for
