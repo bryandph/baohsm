@@ -2,7 +2,7 @@
 # maintainer by a ruleset. The build jobs make the Linux packages and the
 # board images and attest where they came from; the publish job then waits in
 # the `release` environment until the maintainer approves it, and only then
-# creates the GitHub release.
+# creates the GitHub release and writes the builds to the bph Cachix cache.
 name: release
 
 on:
@@ -68,10 +68,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      # Reads only: the token is for the publish job alone.
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: bph
-          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
       # Each set is renamed so that the two can share a release. Both are
       # signed with xous-core's public test and developer keys.
       - name: images
@@ -114,3 +114,22 @@ jobs:
           case "$TAG" in *-*) pre=(--prerelease) ;; esac
           gh release create "$TAG" assets/* --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "$TAG" --generate-notes "${pre[@]}"
+
+      # With the release out, fill the bph cache from the tagged source: the
+      # images, and what CI's interop and lint jobs build. This job is the
+      # only one that holds CACHIX_AUTH_TOKEN, a secret of the release
+      # environment, so only an approved release writes to the cache.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: src
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: bph
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: fill the cache
+        working-directory: src
+        run: |
+          nix build -L --no-link .#uf2 .#uf2-oem-test .#host .#openbaoKmsPkcs11 \
+            .#checks.x86_64-linux.treefmt

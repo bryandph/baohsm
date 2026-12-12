@@ -296,8 +296,8 @@ request:
 
 Its last job, `ci`, passes when every other job passed or was skipped, and is the
 check main's ruleset requires. `.github/workflows/audit.yml` runs `cargo audit` on
-both lock files when either changes, and weekly. Nix jobs read from the `bph`
-Cachix cache, and write to it when the repository has a `CACHIX_AUTH_TOKEN` secret.
+both lock files when either changes, and weekly. Nix jobs only read from the `bph`
+Cachix cache.
 Nothing in CI touches a board: the interoperability test, the benchmark and
 `oem-check` on a Dabao are still run by hand.
 
@@ -308,7 +308,10 @@ Pushing a tag `vX.Y.Z` that matches the workspace version runs
 amd64 and arm64, builds both image sets, and attests the provenance of each file
 (`gh attestation verify FILE --repo bryandph/baohsm`). The publish job then waits in
 the `release` environment for the maintainer's approval before it creates the GitHub
-release, with a `SHA256SUMS` file. A tag with a hyphen, such as `v0.2.0-rc1`, makes
+release, with a `SHA256SUMS` file, and then builds the images and what CI's
+interop and lint jobs need into the `bph` Cachix cache. The cache's token,
+`CACHIX_AUTH_TOKEN`, is a secret of the `release` environment, so only that job,
+after approval, can write to the cache. A tag with a hyphen, such as `v0.2.0-rc1`, makes
 a pre-release. Only the maintainer can push `v*` tags.
 
 ## SEE ALSO
