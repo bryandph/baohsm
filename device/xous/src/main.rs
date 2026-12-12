@@ -169,11 +169,14 @@ fn bring_up() {
     soft_bench::run();
     #[cfg(feature = "engine-check")]
     engine_check(&names);
+    #[cfg(feature = "timing")]
+    timing(&names);
     #[cfg(all(
         feature = "self-test",
         not(feature = "pke-bench"),
         not(feature = "soft-bench"),
-        not(feature = "engine-check")
+        not(feature = "engine-check"),
+        not(feature = "timing")
     ))]
     self_test(&names);
     let trace = TRACE.lock().map(|trace| trace.clone()).unwrap_or_default();
@@ -214,6 +217,80 @@ fn engine_check(names: &xous_names::XousNames) {
         report.compared,
         report.disagreed,
         start.elapsed()
+    );
+}
+
+/// The RISC-V `cycle` counter, read as user code: the system clock, 350 MHz
+/// on a Dabao.
+#[cfg(feature = "timing")]
+struct CycleCsr;
+
+#[cfg(feature = "timing")]
+impl baohsm_core::timing::Clock for CycleCsr {
+    fn now(&mut self) -> u64 {
+        loop {
+            let (high, low, again): (u32, u32, u32);
+            // SAFETY: reads the counter, which Xous lets user code read.
+            unsafe {
+                core::arch::asm!(
+                    "csrr {0}, cycleh",
+                    "csrr {1}, cycle",
+                    "csrr {2}, cycleh",
+                    out(reg) high,
+                    out(reg) low,
+                    out(reg) again,
+                );
+            }
+            if high == again {
+                return (u64::from(high) << 32) | u64::from(low);
+            }
+        }
+    }
+}
+
+/// Measures whether the time the PIN check, signing and decryption take
+/// depends on secrets, timed with the cycle counter, and logs each result.
+#[cfg(feature = "timing")]
+fn timing(names: &xous_names::XousNames) {
+    use baohsm_core::timing::{Clock, Rounds, THRESHOLD, run_on};
+    use std::time::{Duration, Instant};
+
+    // Timer 0 is not free to map (MemoryInUse), but user code may read the
+    // cycle counter.
+    let clock: &mut dyn Clock = &mut CycleCsr;
+    let (start, wall) = (clock.now(), Instant::now());
+    std::thread::sleep(Duration::from_millis(1000));
+    let per_us = (clock.now() - start) as f64 / wall.elapsed().as_micros() as f64;
+    log::info!("timing: the clock counts {per_us:.1} per microsecond");
+    if per_us < 1.0 {
+        log::info!("timing: the clock is too coarse");
+        return;
+    }
+    // Each count can be set when building, such as BAOHSM_TIMING_RSA=0 to
+    // leave RSA out.
+    let count =
+        |set: Option<&str>, default: usize| set.and_then(|s| s.parse().ok()).unwrap_or(default);
+    let rounds = Rounds {
+        pin: count(option_env!("BAOHSM_TIMING_PIN"), 4000),
+        aes: count(option_env!("BAOHSM_TIMING_AES"), 4000),
+        ecdsa: count(option_env!("BAOHSM_TIMING_ECDSA"), 400),
+        nonce: count(option_env!("BAOHSM_TIMING_NONCE"), 4000),
+        rsa: count(option_env!("BAOHSM_TIMING_RSA"), 400),
+    };
+    let mut chip = platform::Chip::new(names);
+    let wall = Instant::now();
+    let found = run_on(&mut chip, clock, rounds, &mut |line| log::info!("{line}"));
+    let leaks = found.iter().filter(|m| m.leaks()).count();
+    log::info!(
+        "timing {}: {} measured, {} over |t| {THRESHOLD}, {:?}",
+        if leaks == 0 {
+            "passed"
+        } else {
+            "FOUND A DIFFERENCE"
+        },
+        found.len(),
+        leaks,
+        wall.elapsed()
     );
 }
 

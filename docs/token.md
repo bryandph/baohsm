@@ -167,6 +167,10 @@ standard input, and finds the device as the PKCS#11 module does.
 
 ## SECURITY CONSIDERATIONS
 
+- ECDSA's multiplication of the base point by the nonce on the chip's engine takes
+  a time that depends on the nonce, by up to about 17 µs in 9 ms. It follows
+  neither the nonce's length nor its weight; see TIMING in
+  [security.md](security.md).
 - The PIN key is one HKDF step with no work factor. A short PIN falls quickly to
   anyone who has the device secret.
 - Each login attempt raises a one-way counter and each successful one writes the

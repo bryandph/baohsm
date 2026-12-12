@@ -1809,6 +1809,84 @@ mod tests {
     /// The board's engine check, against the software model of the engine
     /// interface: a faithful engine agrees everywhere, and one that fails
     /// or answers wrongly is caught in each place it is used.
+    mod timing {
+        use super::{Engine, TestRng};
+        use crate::timing::{Clock, Rounds, run};
+        use alloc::vec::Vec;
+
+        /// A clock that moves one tick per reading, so that every run takes
+        /// the same time and no class can differ.
+        struct Ticks(u64);
+
+        impl Clock for Ticks {
+            fn now(&mut self) -> u64 {
+                self.0 += 1;
+                self.0
+            }
+        }
+
+        #[test]
+        fn every_measurement_runs_on_a_faithful_engine() {
+            let mut rng = TestRng::new(b"timing");
+            rng.1 = Engine::Working;
+            let mut lines = 0;
+            let found = run(
+                &mut rng,
+                &mut Ticks(0),
+                Rounds {
+                    pin: 8,
+                    aes: 8,
+                    ecdsa: 4,
+                    nonce: 8,
+                    rsa: 4,
+                },
+                &mut |_| lines += 1,
+            );
+            let names: Vec<_> = found.iter().map(|m| m.name.as_str()).collect();
+            // Three PIN checks, then AES-GCM and two curves on each path, four
+            // nonce tests for each curve on the engine, then RSA.
+            assert_eq!(found.len(), 18, "{names:?}");
+            assert_eq!(lines, 18);
+            assert!(names[17].starts_with("RSA-3072"), "{names:?}");
+            for m in &found {
+                assert_eq!(
+                    m.counts[0] + m.counts[1],
+                    match &m.name {
+                        n if n.starts_with("PIN")
+                            || n.starts_with("AES")
+                            || n.contains("nonce") =>
+                            8,
+                        _ => 4,
+                    }
+                );
+                assert!(!m.leaks(), "{m:?}");
+            }
+        }
+
+        #[test]
+        fn without_engines_only_software_is_measured() {
+            let mut rng = TestRng::new(b"timing");
+            let found = run(
+                &mut rng,
+                &mut Ticks(0),
+                Rounds {
+                    pin: 4,
+                    aes: 4,
+                    ecdsa: 2,
+                    nonce: 2,
+                    rsa: 2,
+                },
+                &mut |_| {},
+            );
+            let names: Vec<_> = found.iter().map(|m| m.name.as_str()).collect();
+            assert_eq!(found.len(), 6, "{names:?}");
+            assert!(
+                names.iter().all(|n| !n.contains("on the engine")),
+                "{names:?}"
+            );
+        }
+    }
+
     mod engine_check {
         use super::{Engine, TestRng};
         use crate::engine_check::{Report, Rounds, run_with_seed};

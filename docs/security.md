@@ -156,6 +156,76 @@ tag are encrypted in software, and GHASH, the tag and its check are software too
   the seed is loaded has not been tried on the chip.
 - Key records and backups are sealed in software.
 
+## TIMING
+
+A compromised host can time every answer, so timing over USB is in scope. It was
+measured on a Dabao (RAH94S) on 2026-12-12, as dudect does: two classes of input in
+random order, compared with Welch's t-test over every time and below several
+percentiles, |t| over 4.5 counting as a difference. On the chip,
+`device/core/src/timing.rs` timed the operations with the RISC-V `cycle` counter
+(350 MHz) in the `timing` image. Through the link, `nix run .#timing` timed
+`C_Login`, `C_Sign` and `C_Decrypt` with the host's clock. See
+[development.md](development.md).
+
+On the chip, in cycles (means of each class, then t):
+
+| Operation | Classes | Means | t |
+| --- | --- | --- | --- |
+| PIN check | wrong in the first byte, in the last | 127,756, 127,664 | -2.02 |
+| PIN check | random wrong, right but for the last byte | 127,739, 127,824 | -2.88 |
+| AES-GCM decryption, engine | tag wrong in the first byte, in the last | 103,612, 103,559 | 1.82 |
+| AES-GCM decryption, software | tag wrong in the first byte, in the last | 44,757, 44,750 | 1.88 |
+| ECDSA P-384, engine | key A, key B, random digests | 16,525,151, 16,524,386 | -0.71 |
+| ECDSA P-521, engine | key A, key B, random digests | 32,836,915, 32,838,403 | -1.29 |
+| ECDSA P-384, software | key A, key B, random digests | 106,918,357, 106,917,991 | 2.20 |
+| ECDSA P-521, software | key A, key B, random digests | 223,605,733, 223,603,756 | -1.20 |
+| RSA-3072 PKCS#1 v1.5, engine, blinded | key A, keys B and C, random messages | 29,255,771, 29,187,884 | 1.16 |
+| P-384 nonce times G, engine | fixed nonce A, fixed nonce B | 3,962,155, 3,957,273 | 87.65 |
+| P-384 nonce times G, engine | few bits set, many | 3,960,604, 3,960,703 | -0.98 |
+| P-384 nonce times G, engine | top byte zero, random | 3,959,944, 3,960,171 | -2.32 |
+| P-521 nonce times G, engine | fixed nonce A, fixed nonce B | 8,685,261, 8,691,106 | -121.59 |
+| P-521 nonce times G, engine | few bits set, many | 8,688,492, 8,688,230 | 2.10 |
+| P-521 nonce times G, engine | top byte zero, random | 8,688,525, 8,688,058 | 3.74 |
+
+The right PIN takes 18,000 cycles longer than a wrong one, since it unseals the
+token key; the answer says which it was anyway.
+
+Through the link, in microseconds:
+
+| Call | Classes | Means | t |
+| --- | --- | --- | --- |
+| `C_Login` | wrong in the first byte, in the last | 1,008.9, 1,013.3 | -1.65 |
+| `C_Login` | random wrong, right but for the last byte | 1,005.1, 1,013.3 | -3.51 |
+| `C_Decrypt`, AES-GCM | tag wrong in the first byte, in the last | 1,724.9, 1,725.8 | -1.09 |
+| `C_Sign`, ECDSA P-384 | key A, key B, random digests | 48,667.8, 48,663.4 | 1.16 |
+| `C_Sign`, ECDSA P-521 | key A, key B, random digests | 95,383.8, 95,403.8 | -3.46 |
+| `C_Sign`, RSA-3072 | key A, key B, random messages | 86,356.8, 86,309.0 | 4.59 |
+
+A right login takes 3.4 ms against 1.0 ms for a wrong one, as it also writes the
+token state. One `C_Sign` with ECDSA P-384 varies by about 85 µs from call to call.
+
+Comparing a fixed key and message with random ones through the link also gave
+differences, for ECDSA (49 µs, t -17.9 on P-384) and for RSA (1 ms, t -11.2). Those
+classes differ in public inputs too: the engine path verifies each signature, and
+the token keeps blinding pairs and the engine's modulus from one call to the next.
+Compared key against key with random digests and messages, as above, ECDSA showed
+no difference, and RSA on the chip showed none. RSA through the link came out at
+t 4.59, just over the threshold, for 48 µs in 86 ms; on the chip, with the modulus
+reloaded and blinding kept for each key, it did not.
+
+Known limit: the public-key engine's multiplication of the base point takes a time
+that depends on the nonce. Two fixed nonces differ by about 4,900 cycles (14 µs) on
+P-384 and 5,800 (17 µs) on P-521, about 0.1% of the multiplication. The difference
+follows neither how many bits are set nor whether the nonce is short, which is the
+property published lattice attacks on ECDSA nonces (Minerva, TPM-Fail) use, and
+which sending k + n or k + 2n, one bit longer than n, is there to hide. What it does
+follow is not known: the engine is not in the published RTL. Through the link it is
+about a sixth of the call-to-call variation of one signature, and was not seen in
+`C_Sign` with random digests. Splitting the nonce into two random shares, each
+multiplied on the engine and the points added in software, would remove the
+dependence at the cost of a second multiplication; it is not done. The software
+path, used when the engine is absent or fails, showed no difference.
+
 ## SEE ALSO
 
 [README.md](../README.md), [token.md](token.md),

@@ -14,6 +14,8 @@
 #                                 and ML-DSA in software in place of the token
 #   nix build .#uf2-oem-test-engine-check  the same, comparing the
 #                                 engines with software in place of the token
+#   nix build .#uf2-oem-test-timing  the same, timing the PIN check,
+#                                 signing and decryption in place of the token
 #
 # Each image set is loader.uf2, xous.uf2 and apps.uf2; see docs/development.md for
 # flashing them. The keys that sign them are the test and developer keys in
@@ -139,6 +141,8 @@
         mkImages "baohsm-uf2-oem-test-pke-bench" (mkFirmware ["pke-bench"]) oemTest;
       uf2-oem-test-engine-check =
         mkImages "baohsm-uf2-oem-test-engine-check" (mkFirmware ["engine-check"]) oemTest;
+      uf2-oem-test-timing =
+        mkImages "baohsm-uf2-oem-test-timing" (mkFirmware ["timing"]) oemTest;
       uf2-oem-test-soft-bench =
         mkImages "baohsm-uf2-oem-test-soft-bench" (mkFirmware ["soft-bench"]) oemTest;
     };

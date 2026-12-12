@@ -82,6 +82,9 @@ soft-bench = ["self-test", "dep:aes-gcm", "dep:ml-dsa", "dep:shake"]
 # A check: in place of the self-test, compare the chip's engines with
 # software on random inputs, as baohsm-core's engine_check describes.
 engine-check = ["self-test", "baohsm-core/engine-check"]
+# Measurement only: in place of the self-test, time the PIN check, ECDSA and
+# RSA signing and AES-GCM decryption on two classes of input each, with the cycle counter.
+timing = ["self-test", "baohsm-core/timing"]
 pke-bench = [
   "self-test",
   "dep:crypto-bigint",

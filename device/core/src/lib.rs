@@ -16,7 +16,7 @@ mod backup;
 mod crash;
 mod crypto;
 mod ecdsa_engine;
-#[cfg(any(test, feature = "engine-check"))]
+#[cfg(any(test, feature = "engine-check", feature = "timing"))]
 pub mod engine_check;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
@@ -28,6 +28,8 @@ mod rsa_engine;
 #[cfg(feature = "std")]
 pub mod serve;
 mod store;
+#[cfg(any(test, feature = "timing"))]
+pub mod timing;
 mod token;
 mod tries;
 
