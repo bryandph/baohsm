@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from Crossbar's daric-sdk (drivers/Src/sce/pke_rsa.c and
+// pke_curve.c), Copyright 2024-2026 CrossBar, Inc., licensed under the Apache
+// License, Version 2.0. Changed for baohsm: rewritten in Rust and adapted to
+// the chip; LICENSE.md says more.
+
 //! Modular exponentiation on the public-key engine (PKE) in the chip's
 //! security engine (SCE), for RSA, and a benchmark that times it against
 //! crypto-bigint.

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+//
+// Derived from Crossbar's daric-sdk (drivers/Src/sce/aes.c), Copyright 2024-2026
+// CrossBar, Inc., licensed under the Apache License, Version 2.0. Changed for
+// baohsm: rewritten in Rust and adapted to the chip; LICENSE.md says more.
+
 //! The SCE's AES engine, after `aes.c` in Crossbar's SDK: AES-256 in GCM's
 //! counter mode for the token, and a bench that checks it against the aes
 //! crate and times it.
