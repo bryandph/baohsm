@@ -12,6 +12,8 @@ extern crate alloc;
 extern crate std;
 
 mod backup;
+#[cfg(test)]
+mod crash;
 mod crypto;
 mod ecdsa_engine;
 mod objects;
@@ -483,7 +485,15 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.platform
             .fill_random(&mut salt)
             .map_err(|_| ErrorCode::Device)?;
-        let tally = tries::fresh(&mut self.keystore, role)?;
+        // Unreadable storage has no record to replace. Initialising
+        // retires both roles first in that case.
+        let current = self
+            .state
+            .as_ref()
+            .ok()
+            .and_then(|state| state.pin(role))
+            .map(|pin| pin.tally);
+        let tally = tries::fresh(&mut self.keystore, role, current)?;
         let record = PinRecord::new(device_secret, role, pin, salt, token_key, tally)?;
         Ok((record, tally))
     }
@@ -507,13 +517,36 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             // the keys are already beyond reach and there is no PIN left to
             // ask for. Starting again is the only way out, and it gives
             // nothing away: the wipe below destroys what remains.
-            Err(ErrorCode::StorageCorrupt) => check_pin_length(so_pin)?,
+            Err(ErrorCode::StorageCorrupt) => {
+                check_pin_length(so_pin)?;
+                // The records that cannot be read may include one stored
+                // just before power failed, with a baseline above its
+                // counter. Retiring each role once raises its counter past
+                // any such baseline, so that the new records below lock
+                // whatever an older copy of storage holds.
+                tries::retire(&mut self.keystore, Role::SecurityOfficer, None)?;
+                tries::retire(&mut self.keystore, Role::User, None)?;
+            }
             Err(code) => return Err(*code),
         }
         // The keys go first. If power fails part-way the token still has its
         // old PINs and fewer keys, and initialising again finishes the job.
         self.end_login();
         self.objects.wipe(&mut self.keystore)?;
+
+        // The user record about to be dropped is settled while it is still
+        // the stored one. Were power to fail once the new state is written
+        // and before the role is retired below, nothing would be left to
+        // say where its counter has to reach.
+        let old_user = self
+            .state
+            .as_ref()
+            .ok()
+            .and_then(|state| state.user.as_ref())
+            .map(|pin| pin.tally);
+        if let Some(tally) = old_user {
+            self.settle(Role::User, tally)?;
+        }
 
         // A new token key and device secret. Even a copy of the old storage
         // is of no use with the PINs of the new token.
@@ -533,7 +566,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         self.settle(Role::SecurityOfficer, tally)?;
         // The old user PIN is gone from storage. Retire its counter too, so
         // that putting the old storage back does not bring it back.
-        tries::retire(&mut self.keystore, Role::User)?;
+        tries::retire(&mut self.keystore, Role::User, old_user)?;
         Ok(Response::Ok)
     }
 
@@ -996,7 +1029,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
 mod tests {
     use super::*;
 
-    struct TestPlatform {
+    pub(crate) struct TestPlatform {
         rng_ok: bool,
         next: u64,
     }
@@ -1032,7 +1065,7 @@ mod tests {
     const SO_PIN: &[u8] = b"so-secret";
     const USER_PIN: &[u8] = b"123456";
 
-    fn platform() -> TestPlatform {
+    pub(crate) fn platform() -> TestPlatform {
         TestPlatform {
             rng_ok: true,
             next: 0,

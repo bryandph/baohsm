@@ -108,3 +108,62 @@ mod tests {
         assert_eq!(decode(&[0x03, 0x01, 0x00]), Err(DecodeError));
     }
 }
+
+/// Proofs for Kani (`cargo kani -Z stubbing -p baohsm-proto`), for every
+/// input of each length up to four bytes: encoding gives no zero byte and
+/// adds exactly one, and decoding any bytes neither panics nor grows them.
+///
+/// The round trip is left to the tests and to fuzzing. Each length is its own
+/// proof, since a length left open makes every buffer's size symbolic; even
+/// so, decoding what the encoder made took Kani over 16 GB for one byte,
+/// more than a CI runner holds.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// `zeroize`'s barrier is an empty assembly block that keeps the
+    /// compiler from dropping the zeroing. It changes no value, and Kani
+    /// cannot read assembly, so the proofs run with it removed.
+    fn no_barrier<T: ?Sized>(_: &T) {}
+
+    fn encode_any<const N: usize>() {
+        let input: [u8; N] = kani::any();
+        let encoded = encode(&input);
+        assert!(encoded.len() == N + 1);
+        assert!(encoded.iter().all(|&byte| byte != 0));
+    }
+
+    fn decode_any<const N: usize>() {
+        let input: [u8; N] = kani::any();
+        if let Ok(decoded) = decode(&input) {
+            assert!(decoded.len() <= N);
+        }
+    }
+
+    macro_rules! proofs {
+        ($($len:literal: $encode:ident, $decode:ident;)*) => {
+            $(
+                #[kani::proof]
+                #[kani::unwind(6)]
+                fn $encode() {
+                    encode_any::<$len>();
+                }
+
+                #[kani::proof]
+                #[kani::unwind(6)]
+                #[kani::stub(zeroize::optimization_barrier, no_barrier)]
+                fn $decode() {
+                    decode_any::<$len>();
+                }
+            )*
+        };
+    }
+
+    proofs! {
+        0: encode_0, decode_0;
+        1: encode_1, decode_1;
+        2: encode_2, decode_2;
+        3: encode_3, decode_3;
+        4: encode_4, decode_4;
+    }
+}

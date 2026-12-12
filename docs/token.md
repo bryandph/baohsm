@@ -36,10 +36,14 @@ refused every key operation. One login exists per link; it lasts until
   counter less the baseline.
 - An attempt raises the counter before the PIN is tried. A PIN that works sets the
   baseline to the counter and writes the token state once.
-- Setting a PIN sets its baseline 5 (user) or 10 (officer) past the counter, writes
-  the token state, then raises the counter to meet it. Every older record of the role,
-  including those holding the PINs replaced, then reads as locked. If power fails
-  before the counter is raised, the next attempt raises it first.
+- Setting a PIN first raises the counter to meet the record being replaced, in case
+  power failed before that record's counter was raised. It then sets the new
+  baseline 5 (user) or 10 (officer) past the counter, writes the token state, and
+  raises the counter to meet it. Every older record of the role, including those
+  holding the PINs replaced, then reads as locked. If power fails before the counter
+  is raised, the next attempt, or the next PIN set for the role, raises it first.
+  Initialising a token whose storage cannot be read raises both roles' counters once
+  more first, since the records it cannot read may include such a one.
 - A counter wears out at 10,000. When a PIN works and its counter is at 9,000 or more,
   the role moves to the next counter in its bank, set up as for a new PIN. A record
   whose counter's successor has moved reads as locked, so the move retires the old
@@ -167,7 +171,7 @@ standard input, and finds the device as the PKCS#11 module does.
 - Putting back an older copy of storage never gives back attempts, but it can bring
   back destroyed keys for anyone who knows the PIN. If power fails between storing a
   new PIN and raising its counter, the record it replaced keeps its remaining
-  attempts until the new PIN is next tried.
+  attempts until the new PIN is next tried or another PIN is set for the role.
 - A backup is only as strong as its passphrase. Argon2id at 256 KiB is a modest cost
   for a determined attacker with a copy of the file; use a long random passphrase.
 - The backup passphrase crosses the link in the clear, as PINs do. Someone with the

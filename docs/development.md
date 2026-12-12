@@ -289,6 +289,7 @@ request:
 
 - `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
   Linux and macOS;
+- the Kani proofs in `proto` and `device/core` (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
 - `nix run .#interop` and one round of `nix run .#bench`, both against the emulator;
 - `nix build .#uf2 .#uf2-oem-test`, kept as an artifact for 14 days;
@@ -300,6 +301,35 @@ both lock files when either changes, and weekly. Nix jobs only read from the `bp
 Cachix cache, with the read-only repository secret `CACHIX_READ_TOKEN`.
 Nothing in CI touches a board: the interoperability test, the benchmark and
 `oem-check` on a Dabao are still run by hand.
+
+## VERIFICATION
+
+`device/core/src/crash.rs` cuts the power at every storage effect of a set of
+scripted request sequences: each slot write, lost or half written, and each counter
+increment, lost or made as the power goes. After each cut it starts the token again
+on what storage holds and checks that the record loaded is the last committed or the
+one being written, that no wrong PIN goes uncounted, that the PIN that should open
+each role does, that the keys are those from before or after, and that putting back
+any storage image seen during the run does not bring back a replaced PIN. It runs
+with `cargo test`.
+
+Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
+`#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for
+every counter value, and in `proto/src/cobs.rs` that encoding gives no zero byte and
+decoding never panics, for every input of up to four bytes. The COBS round trip is
+left to the tests: decoding what the encoder made needs more than 16 GB in Kani even
+for one byte. The proofs in `proto` replace `zeroize`'s assembly barrier, which Kani
+cannot read, and so need `-Z stubbing`. Kani is not in nixpkgs. Outside the Nix shell, with rustup:
+
+```sh
+cargo install --locked kani-verifier --version 0.68.0
+cargo kani setup
+cargo kani -Z stubbing -p baohsm-proto
+cargo kani -p baohsm-core [--harness tries::proofs]
+```
+
+On macOS Kani's CBMC preprocesses with `gcc`; a `gcc` on `PATH` that is a real
+clang, such as nixpkgs' `clang`, works where the `xcrun` shims hang.
 
 ## RELEASES
 

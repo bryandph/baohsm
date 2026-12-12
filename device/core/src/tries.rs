@@ -114,7 +114,7 @@ pub fn forgive<K: KeyStore>(
 ) -> Result<Tally, ErrorCode> {
     let next = counter(role, tally)? + 1;
     if value >= ROTATE_AT && bank(role).contains(&next) {
-        fresh(keystore, role)
+        fresh(keystore, role, Some(tally))
     } else {
         Ok(Tally {
             counter: tally.counter,
@@ -125,7 +125,20 @@ pub fn forgive<K: KeyStore>(
 
 /// The tally for a PIN being set. The caller stores it, then calls
 /// [`settle`] to raise the counter to the baseline.
-pub fn fresh<K: KeyStore>(keystore: &mut K, role: Role) -> Result<Tally, ErrorCode> {
+///
+/// `current` is the tally of the record being replaced, if there is one. It
+/// is settled first: a record stored just before power failed has a
+/// baseline above its counter, and a new baseline worked out from that
+/// counter would be the same one, which would leave the old record unlocked
+/// once the new one settled.
+pub fn fresh<K: KeyStore>(
+    keystore: &mut K,
+    role: Role,
+    current: Option<Tally>,
+) -> Result<Tally, ErrorCode> {
+    if let Some(current) = current {
+        settle(keystore, role, current)?;
+    }
     let bank = bank(role);
     // The newest counter is the last one that has moved.
     let mut counter = bank.start;
@@ -151,9 +164,14 @@ pub fn fresh<K: KeyStore>(keystore: &mut K, role: Role) -> Result<Tally, ErrorCo
     })
 }
 
-/// Locks every record of the role, for when its PIN is removed.
-pub fn retire<K: KeyStore>(keystore: &mut K, role: Role) -> Result<(), ErrorCode> {
-    let tally = fresh(keystore, role)?;
+/// Locks every record of the role, for when its PIN is removed. `current`
+/// is the tally of the record being removed, as for [`fresh`].
+pub fn retire<K: KeyStore>(
+    keystore: &mut K,
+    role: Role,
+    current: Option<Tally>,
+) -> Result<(), ErrorCode> {
+    let tally = fresh(keystore, role, current)?;
     settle(keystore, role, tally)
 }
 
@@ -185,7 +203,7 @@ mod tests {
             counter: 0,
             baseline: 0,
         };
-        let new = fresh(&mut keystore, Role::User).unwrap();
+        let new = fresh(&mut keystore, Role::User, None).unwrap();
         assert_eq!(
             new,
             Tally {
@@ -203,7 +221,7 @@ mod tests {
     #[test]
     fn settling_twice_raises_nothing_more() {
         let mut keystore = MemoryKeyStore::new();
-        let tally = fresh(&mut keystore, Role::User).unwrap();
+        let tally = fresh(&mut keystore, Role::User, None).unwrap();
         settle(&mut keystore, Role::User, tally).unwrap();
         settle(&mut keystore, Role::User, tally).unwrap();
         assert_eq!(keystore.counter(0).unwrap(), MAX);
@@ -230,7 +248,7 @@ mod tests {
         assert_eq!(used(&mut keystore, Role::User, new).unwrap(), 0);
         assert_eq!(used(&mut keystore, Role::User, old).unwrap(), MAX);
         // A PIN set later starts on the newest counter.
-        assert_eq!(fresh(&mut keystore, Role::User).unwrap().counter, 1);
+        assert_eq!(fresh(&mut keystore, Role::User, None).unwrap().counter, 1);
     }
 
     #[test]
@@ -238,7 +256,26 @@ mod tests {
         let mut keystore = MemoryKeyStore::new();
         let last = bank(Role::User).end - 1;
         wear(&mut keystore, last, LIMIT - MAX);
-        assert_eq!(fresh(&mut keystore, Role::User), Err(ErrorCode::Device));
+        assert_eq!(
+            fresh(&mut keystore, Role::User, None),
+            Err(ErrorCode::Device)
+        );
+    }
+
+    #[test]
+    fn a_record_cut_off_before_settling_is_locked_by_the_next() {
+        let mut keystore = MemoryKeyStore::new();
+        let first = fresh(&mut keystore, Role::User, None).unwrap();
+        settle(&mut keystore, Role::User, first).unwrap();
+        // A second PIN is stored, and power fails before its counter is
+        // raised to meet it.
+        let cut = fresh(&mut keystore, Role::User, Some(first)).unwrap();
+        // Then a third replaces it.
+        let next = fresh(&mut keystore, Role::User, Some(cut)).unwrap();
+        settle(&mut keystore, Role::User, next).unwrap();
+        assert_eq!(used(&mut keystore, Role::User, next).unwrap(), 0);
+        assert!(used(&mut keystore, Role::User, cut).unwrap() >= MAX);
+        assert!(used(&mut keystore, Role::User, first).unwrap() >= MAX);
     }
 
     #[test]
@@ -250,6 +287,210 @@ mod tests {
         };
         assert_eq!(
             used(&mut keystore, Role::User, so),
+            Err(ErrorCode::StorageCorrupt)
+        );
+    }
+}
+
+/// Proofs for Kani (`cargo kani -p baohsm-core`). Each holds for every value
+/// of every counter in the bank, not for chosen examples.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+    use crate::platform::PlatformError;
+    use alloc::vec::Vec;
+
+    /// The counters of both banks. These functions touch nothing else.
+    struct Counters([u32; 2 * BANK]);
+
+    impl KeyStore for Counters {
+        fn wrap(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PlatformError> {
+            unreachable!()
+        }
+        fn unwrap(&mut self, _: &str, _: &[u8]) -> Result<Vec<u8>, PlatformError> {
+            unreachable!()
+        }
+        fn read_slot(&mut self, _: usize) -> Result<[u8; 32], PlatformError> {
+            unreachable!()
+        }
+        fn write_slot(&mut self, _: usize, _: &[u8; 32]) -> Result<(), PlatformError> {
+            unreachable!()
+        }
+        fn slot_count(&self) -> usize {
+            0
+        }
+        fn counter(&mut self, index: usize) -> Result<u32, PlatformError> {
+            self.0.get(index).copied().ok_or(PlatformError)
+        }
+        fn increment_counter(&mut self, index: usize) -> Result<(), PlatformError> {
+            let counter = self.0.get_mut(index).ok_or(PlatformError)?;
+            if *counter >= LIMIT {
+                return Err(PlatformError);
+            }
+            *counter += 1;
+            Ok(())
+        }
+    }
+
+    fn any_role() -> Role {
+        if kani::any() {
+            Role::User
+        } else {
+            Role::SecurityOfficer
+        }
+    }
+
+    /// Any counters the chip could hold.
+    fn any_counters() -> Counters {
+        let counters: [u32; 2 * BANK] = kani::any();
+        for value in counters {
+            kani::assume(value <= LIMIT);
+        }
+        Counters(counters)
+    }
+
+    /// Any tally a record could hold: a counter of the role's bank, and a
+    /// baseline of at least one, as every baseline made is.
+    fn any_tally(role: Role) -> Tally {
+        let tally = Tally {
+            counter: kani::any(),
+            baseline: kani::any(),
+        };
+        kani::assume(bank(role).contains(&usize::from(tally.counter)));
+        kani::assume(tally.baseline >= 1 && tally.baseline <= LIMIT);
+        tally
+    }
+
+    /// Attempts left, as the token reports them. A locked record's `used`
+    /// may be anything from the limit up, so this, not `used`, is what has
+    /// to be compared.
+    fn left<K: KeyStore>(keystore: &mut K, role: Role, tally: Tally) -> u32 {
+        u32::from(max_tries(role)).saturating_sub(used(keystore, role, tally).unwrap())
+    }
+
+    /// Counters move in order: none has moved unless the one before it has.
+    fn moved_in_order(counters: &Counters, role: Role) -> bool {
+        bank(role)
+            .skip(1)
+            .all(|index| counters.0[index] == 0 || counters.0[index - 1] > 0)
+    }
+
+    /// The last counter of the bank that has moved, or the first if none.
+    fn newest(counters: &Counters, role: Role) -> usize {
+        bank(role)
+            .rev()
+            .find(|&index| counters.0[index] > 0)
+            .unwrap_or(bank(role).start)
+    }
+
+    /// Putting back older storage cannot help: storage holds records, and
+    /// the attempts a record has left only fall as the counters rise.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::solver(cadical)]
+    fn tries_left_never_rise_as_counters_do() {
+        let role = any_role();
+        let tally = any_tally(role);
+        let mut low = any_counters();
+        let mut high = any_counters();
+        for index in 0..2 * BANK {
+            kani::assume(high.0[index] >= low.0[index]);
+        }
+        assert!(left(&mut high, role, tally) <= left(&mut low, role, tally));
+    }
+
+    /// An attempt counts against every live record on its counter, so
+    /// switching to another copy of the record gains nothing.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::solver(cadical)]
+    fn an_attempt_counts_against_every_live_record() {
+        let role = any_role();
+        let counted = any_tally(role);
+        let other = any_tally(role);
+        let mut counters = any_counters();
+        let index = usize::from(other.counter);
+        let settled = counters.0[index] >= other.baseline;
+        let retired = bank(role).contains(&(index + 1)) && counters.0[index + 1] > 0;
+        let before = used(&mut counters, role, other).unwrap();
+        let left_before = left(&mut counters, role, other);
+        if count(&mut counters, role, counted).is_err() {
+            // The counter is at its limit; nothing was tried.
+            return;
+        }
+        let after = used(&mut counters, role, other).unwrap();
+        assert!(left(&mut counters, role, other) <= left_before);
+        if other.counter == counted.counter && settled && !retired {
+            assert_eq!(after, before + 1);
+        }
+    }
+
+    /// Once a new record is made and settled, every older record of the
+    /// role reads as locked, including the one it replaces even if power
+    /// failed before that one was settled; and the new one has every try.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::solver(cadical)]
+    fn a_new_record_locks_every_older_one() {
+        let role = any_role();
+        let max = u32::from(max_tries(role));
+        let mut counters = any_counters();
+        kani::assume(moved_in_order(&counters, role));
+        let newest = newest(&counters, role);
+
+        // The record being replaced, if any. It may have been stored just
+        // before power failed, so that its counter is still below it: it
+        // was made at most `max` past its counter, on the newest counter or
+        // the one after it.
+        let current = if kani::any() {
+            None
+        } else {
+            let tally = any_tally(role);
+            let index = usize::from(tally.counter);
+            kani::assume(index <= newest + 1);
+            kani::assume(tally.baseline <= counters.0[index] + max);
+            Some(tally)
+        };
+        // Any older record. Every record but the current one has been
+        // settled: its counter was raised to meet it.
+        let old = any_tally(role);
+        kani::assume(counters.0[usize::from(old.counter)] >= old.baseline);
+
+        let Ok(new) = fresh(&mut counters, role, current) else {
+            return;
+        };
+        if settle(&mut counters, role, new).is_err() {
+            return;
+        }
+        assert_eq!(used(&mut counters, role, new), Ok(0));
+        assert!(used(&mut counters, role, old).unwrap() >= max);
+        if let Some(current) = current {
+            assert!(used(&mut counters, role, current).unwrap() >= max);
+        }
+    }
+
+    /// A record that names another role's counter, or none, is refused.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    #[kani::solver(cadical)]
+    fn a_tally_outside_the_bank_is_refused() {
+        let role = any_role();
+        let tally = Tally {
+            counter: kani::any(),
+            baseline: kani::any(),
+        };
+        kani::assume(!bank(role).contains(&usize::from(tally.counter)));
+        let mut counters = any_counters();
+        assert_eq!(
+            used(&mut counters, role, tally),
+            Err(ErrorCode::StorageCorrupt)
+        );
+        assert_eq!(
+            settle(&mut counters, role, tally),
+            Err(ErrorCode::StorageCorrupt)
+        );
+        assert_eq!(
+            count(&mut counters, role, tally),
             Err(ErrorCode::StorageCorrupt)
         );
     }
