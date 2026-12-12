@@ -43,7 +43,10 @@ pub use store::SLOTS_USED;
 pub use token::{SO_MAX_TRIES, USER_MAX_TRIES};
 
 use objects::ObjectStore;
-use token::{KEY_LEN, PinRecord, SALT_LEN, TokenKey, TokenState, check_pin_length, max_tries};
+use token::{
+    KEY_LEN, PinRecord, SALT_LEN, StoredBackupKey, TokenKey, TokenState, check_pin_length,
+    max_tries,
+};
 use tries::Tally;
 
 const fn parse_u8(text: &str) -> u8 {
@@ -518,7 +521,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             user: None,
             last_handle: 0,
             device_secret: *device_secret,
-            backup: None,
+            backup: StoredBackupKey::None,
         });
         self.persist()?;
         self.settle(Role::SecurityOfficer, tally)?;
@@ -563,6 +566,17 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
             None => {}
         }
         let token_key = self.verify_pin(role, pin)?;
+        // A backup key that older firmware left in the clear is sealed now
+        // that there is a token key to seal it under.
+        if let StoredBackupKey::Plain(key) = &self.state()?.backup {
+            let key = key.clone();
+            let sealed = self.seal_backup_key(&key, &token_key)?;
+            self.state_mut()?.backup = sealed;
+            // Twice, to overwrite both stored copies of the state: the
+            // older one still holds the key in the clear.
+            self.persist()?;
+            self.persist()?;
+        }
         if role == Role::User {
             self.objects.unlock(
                 &mut self.keystore,
@@ -793,33 +807,55 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         )
     }
 
-    fn set_backup_passphrase(&mut self, old: &[u8], new: &[u8]) -> Result<Response, ErrorCode> {
-        self.require_officer()?;
-        backup::check_passphrase_length(new)?;
-        if let Some(current) = &self.state()?.backup {
-            if !current.matches(old)? {
-                return Err(ErrorCode::PassphraseIncorrect);
-            }
-        }
+    /// Seals a backup key under the token key, for the token state.
+    fn seal_backup_key(
+        &mut self,
+        key: &backup::BackupKey,
+        token_key: &TokenKey,
+    ) -> Result<StoredBackupKey, ErrorCode> {
+        let mut nonce = [0u8; token::BACKUP_KEY_NONCE_LEN];
+        self.platform
+            .fill_random(&mut nonce)
+            .map_err(|_| ErrorCode::Device)?;
+        StoredBackupKey::seal(key, token_key, nonce)
+    }
+
+    /// Derives the backup key for `passphrase` at this firmware's cost, with
+    /// a fresh salt, and stores it sealed under the token key.
+    fn store_backup_passphrase(&mut self, passphrase: &[u8]) -> Result<(), ErrorCode> {
+        let token_key = self.require_officer()?.clone();
         let mut salt = [0u8; backup::SALT_LEN];
         self.platform
             .fill_random(&mut salt)
             .map_err(|_| ErrorCode::Device)?;
-        let key = backup::BackupKey::derive(new, backup::MEMORY_KIB, backup::PASSES, salt)?;
-        self.state_mut()?.backup = Some(key);
+        let key = backup::BackupKey::derive(passphrase, backup::MEMORY_KIB, backup::PASSES, salt)?;
+        let sealed = self.seal_backup_key(&key, &token_key)?;
+        self.state_mut()?.backup = sealed;
+        Ok(())
+    }
+
+    fn set_backup_passphrase(&mut self, old: &[u8], new: &[u8]) -> Result<Response, ErrorCode> {
+        let token_key = self.require_officer()?.clone();
+        backup::check_passphrase_length(new)?;
+        if let Some(current) = self.state()?.backup.open(&token_key)? {
+            if !current.matches(old)? {
+                return Err(ErrorCode::PassphraseIncorrect);
+            }
+        }
+        self.store_backup_passphrase(new)?;
         self.persist()?;
         Ok(Response::Ok)
     }
 
     /// Seals every key into a new backup.
     fn seal_backup(&mut self) -> Result<Vec<u8>, ErrorCode> {
+        let token_key = self.require_officer()?.clone();
         let key = self
             .state()?
             .backup
-            .clone()
+            .open(&token_key)?
             .ok_or(ErrorCode::NoBackupPassphrase)?;
         self.index_keys()?;
-        let token_key = self.require_officer()?.clone();
         let mut keys = Vec::new();
         for handle in self.objects.handles() {
             let info = self.objects.get(handle)?.clone();
@@ -895,7 +931,7 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         if self.state()?.last_handle != 0 {
             return Err(ErrorCode::TokenNotEmpty);
         }
-        let (key, contents) = backup::open(passphrase, &blob)?;
+        let contents = backup::open(passphrase, &blob)?;
         let publics = contents.check()?;
         self.index_keys()?;
 
@@ -934,12 +970,13 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         // Handles go on from the highest the backup's token gave out, or
         // from a key a restore cut short left behind, if that is higher.
         let highest = self.objects.handles().into_iter().max().unwrap_or(0);
-        let state = self.state_mut()?;
-        state.last_handle = contents.last_handle.max(highest);
+        self.state_mut()?.last_handle = contents.last_handle.max(highest);
         // The passphrase that opened the backup protects the next one too,
-        // unless the officer has set another.
-        if state.backup.is_none() {
-            state.backup = Some(key);
+        // unless the officer has set another. The key is derived again at
+        // this firmware's cost and with a new salt: the cost a backup names
+        // is whatever its writer chose, and must not become the token's.
+        if !self.state()?.backup.is_set() {
+            self.store_backup_passphrase(passphrase)?;
         }
         self.persist()?;
         Ok(Response::Ok)
@@ -2693,6 +2730,78 @@ mod tests {
         let again = take_backup(&mut spare).unwrap();
         let mut third = other_token();
         assert_eq!(restore(&mut third, &again, PASSPHRASE), Response::Ok);
+    }
+
+    /// Every byte of the stored token state, both copies.
+    fn stored_state(hsm: &mut TestHsm) -> Vec<u8> {
+        (0..SLOTS_USED)
+            .flat_map(|slot| hsm.keystore.read_slot(slot).unwrap())
+            .collect()
+    }
+
+    /// The backup key opens every backup, so it is stored under the token
+    /// key. The emulated key store does not encrypt, so the stored state
+    /// shows what a chip whose root key is known would give away.
+    #[test]
+    fn the_backup_key_is_stored_under_the_token_key() {
+        let mut hsm = other_token();
+        assert_eq!(set_passphrase(&mut hsm, b"", PASSPHRASE), Response::Ok);
+        let token_key = hsm.token_key.clone().unwrap();
+        let state = hsm.state.as_ref().unwrap();
+        assert!(matches!(state.backup, StoredBackupKey::Sealed { .. }));
+        let key = state.backup.open(&token_key).unwrap().unwrap();
+        // The key itself is the last 32 bytes of its encoding.
+        let encoded = postcard::to_allocvec(&key).unwrap();
+        let secret = encoded[encoded.len() - 32..].to_vec();
+        let holds = |hsm: &mut TestHsm| stored_state(hsm).windows(32).any(|w| w == secret);
+        assert!(!holds(&mut hsm));
+
+        // A state from older firmware holds it in the clear, in both
+        // copies. The next login seals it and overwrites both.
+        hsm.state.as_mut().unwrap().backup = StoredBackupKey::Plain(key);
+        hsm.persist().unwrap();
+        hsm.persist().unwrap();
+        assert!(holds(&mut hsm));
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        let mut hsm = power_cycle(hsm);
+        assert!(holds(&mut hsm));
+        assert_eq!(
+            login(&mut hsm, Role::SecurityOfficer, b"other-officer"),
+            Response::Ok
+        );
+        assert!(!holds(&mut hsm));
+        assert!(matches!(
+            hsm.state.as_ref().unwrap().backup,
+            StoredBackupKey::Sealed { .. }
+        ));
+        // The passphrase is still the one that was set.
+        assert_eq!(
+            set_passphrase(&mut hsm, b"not the passphrase at all", PASSPHRASE),
+            Response::Error(ErrorCode::PassphraseIncorrect)
+        );
+        assert!(take_backup(&mut hsm).is_ok());
+    }
+
+    /// A token that takes its passphrase from a backup derives its own key
+    /// for it: the cost the backup names does not become the token's.
+    #[test]
+    fn a_restored_token_sets_its_own_cost() {
+        let passes_of = |blob: &[u8]| u32::from_le_bytes(blob[13..17].try_into().unwrap());
+        let cheap =
+            backup::BackupKey::derive(PASSPHRASE, backup::MEMORY_KIB, backup::PASSES + 1, [7; 16])
+                .unwrap();
+        let contents = backup::Contents {
+            last_handle: 0,
+            keys: Vec::new(),
+        };
+        let blob = backup::seal(&cheap, [3; backup::NONCE_LEN], &contents).unwrap();
+        assert_eq!(passes_of(&blob), backup::PASSES + 1);
+        let mut hsm = other_token();
+        assert_eq!(restore(&mut hsm, &blob, PASSPHRASE), Response::Ok);
+        let again = take_backup(&mut hsm).unwrap();
+        assert_eq!(passes_of(&again), backup::PASSES);
+        // With a salt of its own.
+        assert_ne!(again[17..33], blob[17..33]);
     }
 
     #[test]

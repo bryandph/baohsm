@@ -68,6 +68,10 @@ pub const PASSES: u32 = 1;
 /// the host's 10 s wait for an answer.
 const MAX_MEMORY_KIB: u32 = 512;
 const MAX_PASSES: u32 = 256;
+/// The most work a backup may ask for, in KiB times passes: twice what this
+/// firmware asks of a new passphrase, about 4 s on a Dabao. Restoring also
+/// derives the token's own key, about 2 s, and stores the keys.
+const MAX_WORK: u64 = 2 * 256 * 64;
 
 /// The key backups are sealed under, as the token keeps it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,9 +238,8 @@ fn u32_at(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(word)
 }
 
-/// Opens a backup with `passphrase`. Returns the key it was sealed under as
-/// well as what it holds, so the token can take the passphrase on.
-pub fn open(passphrase: &[u8], blob: &[u8]) -> Result<(BackupKey, Contents), ErrorCode> {
+/// Opens a backup with `passphrase` and returns what it holds.
+pub fn open(passphrase: &[u8], blob: &[u8]) -> Result<Contents, ErrorCode> {
     check_passphrase_length(passphrase)?;
     if blob.len() < HEADER_LEN || &blob[..MAGIC.len()] != MAGIC || blob[MAGIC.len()] != FORMAT {
         return Err(ErrorCode::InvalidArgument);
@@ -244,7 +247,10 @@ pub fn open(passphrase: &[u8], blob: &[u8]) -> Result<(BackupKey, Contents), Err
     let at = MAGIC.len() + 1;
     let memory = u32_at(blob, at);
     let passes = u32_at(blob, at + 4);
-    if memory > MAX_MEMORY_KIB || passes > MAX_PASSES {
+    if memory > MAX_MEMORY_KIB
+        || passes > MAX_PASSES
+        || u64::from(memory) * u64::from(passes) > MAX_WORK
+    {
         return Err(ErrorCode::InvalidArgument);
     }
     let at = at + 8;
@@ -269,8 +275,7 @@ pub fn open(passphrase: &[u8], blob: &[u8]) -> Result<(BackupKey, Contents), Err
     );
     // It decrypted, so the device that sealed it wrote this. A record that
     // does not parse is from a firmware that writes another layout.
-    let contents = postcard::from_bytes(&plain).map_err(|_| ErrorCode::InvalidArgument)?;
-    Ok((key, contents))
+    postcard::from_bytes(&plain).map_err(|_| ErrorCode::InvalidArgument)
 }
 
 #[cfg(test)]
@@ -305,8 +310,7 @@ mod tests {
     #[test]
     fn a_backup_opens_with_its_passphrase() {
         let blob = seal(&key(), [1; NONCE_LEN], &contents()).unwrap();
-        let (opened_key, opened) = open(PASSPHRASE, &blob).unwrap();
-        assert_eq!(opened_key.key, key().key);
+        let opened = open(PASSPHRASE, &blob).unwrap();
         assert_eq!(opened.last_handle, 3);
         assert_eq!(opened.keys[0].secret, vec![0x5a; 32]);
         assert_eq!(opened.check().unwrap(), vec![Vec::<u8>::new()]);
@@ -345,6 +349,13 @@ mod tests {
     fn a_backup_cannot_ask_for_unbounded_work() {
         let mut blob = seal(&key(), [1; NONCE_LEN], &contents()).unwrap();
         blob[9..13].copy_from_slice(&(MAX_MEMORY_KIB + 1).to_le_bytes());
+        assert_eq!(
+            open(PASSPHRASE, &blob).err(),
+            Some(ErrorCode::InvalidArgument)
+        );
+        // Each within its own limit, but too much together.
+        blob[9..13].copy_from_slice(&MAX_MEMORY_KIB.to_le_bytes());
+        blob[13..17].copy_from_slice(&MAX_PASSES.to_le_bytes());
         assert_eq!(
             open(PASSPHRASE, &blob).err(),
             Some(ErrorCode::InvalidArgument)

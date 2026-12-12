@@ -133,7 +133,82 @@ pub struct TokenState {
     /// initialised.
     pub device_secret: [u8; KEY_LEN],
     /// What backups are sealed under, once the officer has set a passphrase.
-    pub backup: Option<BackupKey>,
+    pub backup: StoredBackupKey,
+}
+
+const BACKUP_KEY_AAD: &[u8] = b"baohsm.backup-key.v1";
+pub const BACKUP_KEY_NONCE_LEN: usize = 12;
+
+/// The backup key as the token state holds it. It opens every backup the
+/// token has made, and a backup holds every key, so it is kept under the
+/// token key as the keys are: reading it takes a PIN, not just the state.
+///
+/// The first two variants are encoded as `Option<BackupKey>` was, which is
+/// what states written before the key was sealed hold.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub enum StoredBackupKey {
+    /// The officer has set no passphrase.
+    #[default]
+    None,
+    /// In the clear, as older firmware stored it. It is sealed at the next
+    /// login.
+    Plain(BackupKey),
+    /// Encrypted under the token key.
+    Sealed {
+        nonce: [u8; BACKUP_KEY_NONCE_LEN],
+        sealed: Vec<u8>,
+    },
+}
+
+impl StoredBackupKey {
+    pub fn is_set(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Seals `key` under the token key. `nonce` must be fresh random bytes.
+    pub fn seal(
+        key: &BackupKey,
+        token_key: &TokenKey,
+        nonce: [u8; BACKUP_KEY_NONCE_LEN],
+    ) -> Result<Self, ErrorCode> {
+        let plain = Zeroizing::new(postcard::to_allocvec(key).map_err(|_| ErrorCode::Device)?);
+        let sealed = Aes256Gcm::new_from_slice(&token_key[..])
+            .map_err(|_| ErrorCode::Device)?
+            .encrypt(
+                &Nonce::from(nonce),
+                Payload {
+                    msg: &plain,
+                    aad: BACKUP_KEY_AAD,
+                },
+            )
+            .map_err(|_| ErrorCode::Device)?;
+        Ok(Self::Sealed { nonce, sealed })
+    }
+
+    /// The backup key, if one is set. A sealed key that the token key does
+    /// not open means the state was altered.
+    pub fn open(&self, token_key: &TokenKey) -> Result<Option<BackupKey>, ErrorCode> {
+        match self {
+            Self::None => Ok(None),
+            Self::Plain(key) => Ok(Some(key.clone())),
+            Self::Sealed { nonce, sealed } => {
+                let plain = Aes256Gcm::new_from_slice(&token_key[..])
+                    .map_err(|_| ErrorCode::Device)?
+                    .decrypt(
+                        &Nonce::from(*nonce),
+                        Payload {
+                            msg: sealed,
+                            aad: BACKUP_KEY_AAD,
+                        },
+                    )
+                    .map(Zeroizing::new)
+                    .map_err(|_| ErrorCode::StorageCorrupt)?;
+                postcard::from_bytes(&plain)
+                    .map(Some)
+                    .map_err(|_| ErrorCode::StorageCorrupt)
+            }
+        }
+    }
 }
 
 /// The state as written before backups existed. Read so that a token keeps
@@ -194,7 +269,7 @@ impl TokenState {
             user: old.user.take(),
             last_handle: old.last_handle,
             device_secret: old.device_secret,
-            backup: None,
+            backup: StoredBackupKey::None,
         })
     }
 }
@@ -279,9 +354,56 @@ mod tests {
             (state.label.as_str(), state.last_handle, state.device_secret),
             ("old", 9, SECRET)
         );
-        assert!(state.so.is_some() && state.user.is_none() && state.backup.is_none());
+        assert!(state.so.is_some() && state.user.is_none() && !state.backup.is_set());
         let again = TokenState::decode(&state.encode().unwrap()).unwrap();
         assert_eq!(again.last_handle, 9);
+    }
+
+    /// A state written while the backup key was an `Option<BackupKey>` in
+    /// the clear is read as it was, and the key can then be sealed.
+    #[test]
+    fn a_backup_key_stored_in_the_clear_is_read_and_sealed() {
+        #[derive(Serialize)]
+        struct Old {
+            label: String,
+            so: Option<PinRecord>,
+            user: Option<PinRecord>,
+            last_handle: u32,
+            device_secret: [u8; KEY_LEN],
+            backup: Option<BackupKey>,
+        }
+        let passphrase = b"correct horse battery staple";
+        let derive = || BackupKey::derive(passphrase, 8, 1, [4; 16]).unwrap();
+        for backup in [None, Some(derive())] {
+            let set = backup.is_some();
+            let bytes = postcard::to_allocvec(&Old {
+                label: "old".into(),
+                so: None,
+                user: None,
+                last_handle: 2,
+                device_secret: SECRET,
+                backup,
+            })
+            .unwrap();
+            let state = TokenState::decode(&bytes).unwrap();
+            assert_eq!(state.last_handle, 2);
+            assert_eq!(state.backup.is_set(), set);
+            assert_eq!(matches!(state.backup, StoredBackupKey::Plain(_)), set);
+        }
+
+        let token_key = Zeroizing::new([9u8; KEY_LEN]);
+        let sealed = StoredBackupKey::seal(&derive(), &token_key, [1; 12]).unwrap();
+        let StoredBackupKey::Sealed { sealed: bytes, .. } = &sealed else {
+            panic!("not sealed");
+        };
+        // The sealed form does not hold the key in the clear.
+        let plain = postcard::to_allocvec(&derive()).unwrap();
+        assert!(!bytes.windows(32).any(|w| w == &plain[plain.len() - 32..]));
+        let opened = sealed.open(&token_key).unwrap().unwrap();
+        assert_eq!(opened.matches(passphrase), Ok(true));
+        // Another token key does not open it.
+        let other = Zeroizing::new([8u8; KEY_LEN]);
+        assert_eq!(sealed.open(&other).err(), Some(ErrorCode::StorageCorrupt));
     }
 
     #[test]
