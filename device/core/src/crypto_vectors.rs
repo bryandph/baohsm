@@ -313,17 +313,13 @@ fn wycheproof_rsa_oaep_decryption() {
                         assert_eq!(plain.as_deref(), Ok(&msg[..]), "{at}");
                     } else if text(&test["comment"]) == "First byte is 1" {
                         // The first octet of the encoded message must be
-                        // zero (RFC 8017, 7.1.2). The engine path checks
-                        // it, with everything else, in constant time. The
-                        // rsa crate's software path ignores it, as the
-                        // CFRG's RSA guidance (draft-irtf-cfrg-rsa-guidance,
-                        // section 7) asks; it changed to do so in RustCrypto
-                        // RSA #770. Either way a ciphertext needs the private
-                        // key to make, and the answer gives nothing away.
-                        match engine {
-                            Engine::Absent => assert_eq!(plain.as_deref(), Ok(&msg[..]), "{at}"),
-                            _ => assert!(plain.is_err(), "{at}: the engine path took it"),
-                        }
+                        // zero (RFC 8017, 7.1.2), but neither path looks at
+                        // it, as the CFRG's RSA guidance asks
+                        // (draft-irtf-cfrg-rsa-guidance, section 7); the rsa
+                        // crate changed to do so in RustCrypto RSA #770. A
+                        // ciphertext needs the private key to make, and the
+                        // answer gives nothing away.
+                        assert_eq!(plain.as_deref(), Ok(&msg[..]), "{at}");
                     } else {
                         assert!(plain.is_err(), "{at}: an invalid ciphertext decrypted");
                     }

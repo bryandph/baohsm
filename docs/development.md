@@ -356,9 +356,10 @@ into `target/vectors` and checks them, and `BAOHSM_VECTORS` names another direct
 Without the files the tests say so and pass; with `BAOHSM_VECTORS_REQUIRED` set, as in
 CI, they fail.
 
-One Wycheproof vector in each OAEP file has a first byte of 1 in the encoded message.
-The engine path refuses it. The rsa crate's software path decrypts it: it ignores that
-byte, as `draft-irtf-cfrg-rsa-guidance` section 7 asks. The test expects exactly that.
+One Wycheproof vector in each OAEP file has a first byte of 1 in the encoded message,
+which RFC 8017 says must be zero. Both paths decrypt it: the rsa crate's software
+path and the engine path ignore that byte, as `draft-irtf-cfrg-rsa-guidance`
+section 7 asks. The test expects exactly that.
 
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for
