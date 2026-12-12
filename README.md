@@ -117,6 +117,12 @@ This work is built on the shoulders of giants. With all respect to the authors o
 * [xous-core](https://github.com/betrusted-io/xous-core): the operating system the
   device runs on, and a first Rust driver for the public-key engine.
 
+## CONTRIBUTING
+
+Pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what CI checks and
+how a change is merged. Report vulnerabilities privately, as
+[.github/SECURITY.md](.github/SECURITY.md) describes.
+
 ## SEE ALSO
 
 - [docs/development.md](docs/development.md): building, the emulator and flashing a board.
@@ -127,6 +133,8 @@ This work is built on the shoulders of giants. With all respect to the authors o
 - [docs/benchmark.md](docs/benchmark.md): times measured on a Dabao.
 - [docs/oem-signing.md](docs/oem-signing.md): Baochip's six tests for a signed third-party
   boot1, and how to show each one.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how pull requests are checked and merged.
+- [.github/SECURITY.md](.github/SECURITY.md): reporting a vulnerability.
 
 ## LICENSE
 

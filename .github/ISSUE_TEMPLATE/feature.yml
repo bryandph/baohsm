@@ -1,0 +1,15 @@
+name: Feature
+description: A mechanism, a tool to support, or a change to how the token works.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need, and what you would use it for
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it might work
+      description: Optional. PKCS#11 mechanisms or attributes, protocol changes, prior art.
