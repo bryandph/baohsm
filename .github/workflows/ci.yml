@@ -4,8 +4,9 @@
 # one status main's ruleset requires. See docs/development.md.
 #
 # Actions are pinned to commits; Dependabot moves the pins. The Nix jobs only
-# read the bph Cachix cache: its token is a secret of the release environment,
-# which only release.yml's publish job can use.
+# read the bph Cachix cache, with a read-only token. The token that writes to
+# it is a secret of the release environment, which only release.yml's publish
+# job can use.
 name: ci
 
 on:
@@ -74,6 +75,8 @@ jobs:
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: bph
+          authToken: ${{ secrets.CACHIX_READ_TOKEN }}
+          skipPush: true
       - name: treefmt
         run: nix build -L .#checks.x86_64-linux.treefmt
       - name: statix
@@ -93,6 +96,8 @@ jobs:
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: bph
+          authToken: ${{ secrets.CACHIX_READ_TOKEN }}
+          skipPush: true
       - name: interop
         run: nix run -L .#interop
       - name: bench
@@ -108,6 +113,8 @@ jobs:
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: bph
+          authToken: ${{ secrets.CACHIX_READ_TOKEN }}
+          skipPush: true
       - name: images
         run: |
           nix build -L .#uf2 -o uf2

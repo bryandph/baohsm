@@ -72,6 +72,8 @@ jobs:
       - uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
         with:
           name: bph
+          authToken: ${{ secrets.CACHIX_READ_TOKEN }}
+          skipPush: true
       # Each set is renamed so that the two can share a release. Both are
       # signed with xous-core's public test and developer keys.
       - name: images

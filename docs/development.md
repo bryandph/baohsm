@@ -297,7 +297,7 @@ request:
 Its last job, `ci`, passes when every other job passed or was skipped, and is the
 check main's ruleset requires. `.github/workflows/audit.yml` runs `cargo audit` on
 both lock files when either changes, and weekly. Nix jobs only read from the `bph`
-Cachix cache.
+Cachix cache, with the read-only repository secret `CACHIX_READ_TOKEN`.
 Nothing in CI touches a board: the interoperability test, the benchmark and
 `oem-check` on a Dabao are still run by hand.
 
