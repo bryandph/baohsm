@@ -71,7 +71,7 @@ const MAX_PASSES: u32 = 256;
 /// The most work a backup may ask for, in KiB times passes: twice what this
 /// firmware asks of a new passphrase, about 4 s on a Dabao. Restoring also
 /// derives the token's own key, about 2 s, and stores the keys.
-const MAX_WORK: u64 = 2 * 256 * 64;
+pub(crate) const MAX_WORK: u64 = 2 * 256 * 64;
 
 /// The key backups are sealed under, as the token keeps it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -106,6 +106,8 @@ impl BackupKey {
     ) -> Result<Self, ErrorCode> {
         let params = Params::new(memory, passes, 1, Some(KEY_LEN))
             .map_err(|_| ErrorCode::InvalidArgument)?;
+        #[cfg(feature = "fuzzing")]
+        crate::fuzzing::spend(memory, passes);
         let mut key = Zeroizing::new([0u8; KEY_LEN]);
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
             .hash_password_into(passphrase, &salt, &mut key[..])
@@ -215,19 +217,27 @@ pub fn seal(
     nonce: [u8; NONCE_LEN],
     contents: &Contents,
 ) -> Result<Vec<u8>, ErrorCode> {
+    let plain = Zeroizing::new(postcard::to_allocvec(contents).map_err(|_| ErrorCode::Device)?);
+    seal_bytes(key, nonce, &plain)
+}
+
+/// Seals what [`seal`] would make of some contents.
+pub(crate) fn seal_bytes(
+    key: &BackupKey,
+    nonce: [u8; NONCE_LEN],
+    plain: &[u8],
+) -> Result<Vec<u8>, ErrorCode> {
     let mut blob = key.header(&nonce);
-    let mut plain = Zeroizing::new(postcard::to_allocvec(contents).map_err(|_| ErrorCode::Device)?);
     let sealed = key
         .cipher()?
         .encrypt(
             &Nonce::from(nonce),
             Payload {
-                msg: &plain,
+                msg: plain,
                 aad: &blob,
             },
         )
         .map_err(|_| ErrorCode::Device)?;
-    plain.zeroize();
     blob.extend_from_slice(&sealed);
     Ok(blob)
 }

@@ -7,7 +7,9 @@
 use std::fs;
 use std::path::Path;
 
-use baohsm_fuzz::{PASSPHRASE, SO_PIN, USER_PIN};
+use baohsm_core::fuzzing::{KEY_SLOTS_FROM, backup_contents, token_record};
+use baohsm_core::{Hsm, KeyStore};
+use baohsm_fuzz::{PASSPHRASE, Repeatable, SO_PIN, USER_PIN, send, storage};
 use baohsm_proto::frame::{Direction, fragment};
 use baohsm_proto::message::{self, HashAlg, KeyKind, Request, Role, Usage};
 
@@ -203,5 +205,74 @@ fn main() {
         // Then close the link and restart, and see the token still answer.
         bytes.extend_from_slice(&[1, 0]);
         write(&seeds.join("handle"), name, &bytes);
+    }
+
+    // The token record of the fuzz token, as contents and as slots.
+    let mut keystore = storage();
+    let (sequence, record) = token_record(&mut keystore).expect("a token record");
+    let mut bytes = vec![1];
+    bytes.extend_from_slice(&sequence.to_le_bytes());
+    bytes.extend_from_slice(&record);
+    write(&seeds.join("token_record"), "contents", &bytes);
+    let mut bytes = vec![0];
+    for slot in 0..KEY_SLOTS_FROM {
+        bytes.extend_from_slice(&keystore.read_slot(slot).unwrap());
+    }
+    write(&seeds.join("token_record"), "slots", &bytes);
+
+    // Structured input: a few sizes of bytes to start from.
+    for (name, len) in [("short", 64), ("long", 2048)] {
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 37 % 251) as u8).collect();
+        write(&seeds.join("objects"), name, &bytes);
+    }
+
+    // A backup of the fuzz token, as the device writes it.
+    let mut hsm = Hsm::new(Repeatable(9), storage());
+    send(
+        &mut hsm,
+        Request::Login {
+            role: Role::SecurityOfficer,
+            pin: SO_PIN.to_vec(),
+        },
+    );
+    let baohsm_proto::message::Response::Data(blob) =
+        send(&mut hsm, Request::BackupRead { offset: 0 })
+    else {
+        panic!("no backup");
+    };
+    let mut bytes = vec![0];
+    bytes.extend_from_slice(&blob);
+    write(&seeds.join("restore"), "real", &bytes);
+    // Contents sealed at a low cost: keys that fit, a handle twice, and a
+    // handle past the last one given out.
+    let sign = Usage {
+        sign: true,
+        ..Usage::default()
+    };
+    let ed = [5u8; 32];
+    for (name, last, keys) in [
+        (
+            "keys",
+            3,
+            vec![
+                (1, KeyKind::Ed25519, sign, &ed[..]),
+                (3, KeyKind::Ed25519, sign, &ed[..]),
+            ],
+        ),
+        (
+            "twice",
+            3,
+            vec![
+                (2, KeyKind::Ed25519, sign, &ed[..]),
+                (2, KeyKind::Ed25519, sign, &ed[..]),
+            ],
+        ),
+        ("past", 1, vec![(2, KeyKind::Ed25519, sign, &ed[..])]),
+    ] {
+        for (mode, suffix) in [(1u8, ""), (3, "-wrong")] {
+            let mut bytes = vec![mode, 0, 0];
+            bytes.extend_from_slice(&backup_contents(last, &keys));
+            write(&seeds.join("restore"), &format!("{name}{suffix}"), &bytes);
+        }
     }
 }

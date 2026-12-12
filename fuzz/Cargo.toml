@@ -17,7 +17,7 @@ members = ["."]
 libfuzzer-sys = "0.4.13"
 arbitrary = { version = "1.5", features = ["derive"] }
 baohsm-proto = { path = "../proto" }
-baohsm-core = { path = "../device/core", features = ["emulation"] }
+baohsm-core = { path = "../device/core", features = ["fuzzing"] }
 
 [profile.release]
 debug = 1
@@ -53,6 +53,27 @@ bench = false
 [[bin]]
 name = "handle"
 path = "fuzz_targets/handle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_record"
+path = "fuzz_targets/token_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "objects"
+path = "fuzz_targets/objects.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "restore"
+path = "fuzz_targets/restore.rs"
 test = false
 doc = false
 bench = false

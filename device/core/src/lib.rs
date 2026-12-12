@@ -16,6 +16,8 @@ mod backup;
 mod crash;
 mod crypto;
 mod ecdsa_engine;
+#[cfg(feature = "fuzzing")]
+pub mod fuzzing;
 #[cfg(test)]
 mod model;
 mod objects;
@@ -1761,6 +1763,40 @@ mod tests {
         assert_eq!(
             object(generate(&mut hsm, KeyKind::Aes256, "k")).handle,
             room as u32 + 1
+        );
+    }
+
+    /// A key record copied to a second place, as someone with the chip
+    /// could, is listed once, and destroying the key destroys the copy.
+    #[test]
+    fn a_copied_key_record_is_listed_once_and_destroyed_with_the_key() {
+        let mut hsm = ready();
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        let key = object(generate(&mut hsm, KeyKind::Ed25519, "one"));
+        // The record is in the first block; the second is free.
+        for slot in 0..objects::OBJECT_SLOTS {
+            let data = hsm.keystore.read_slot(SLOTS_USED + slot).unwrap();
+            hsm.keystore
+                .write_slot(SLOTS_USED + objects::OBJECT_SLOTS + slot, &data)
+                .unwrap();
+        }
+
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![key.handle])
+        );
+        assert_eq!(
+            hsm.handle(Request::DestroyObject { handle: key.handle }),
+            Response::Ok
+        );
+
+        let mut hsm = power_cycle(hsm);
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(
+            hsm.handle(Request::ListObjects),
+            Response::ObjectHandles(vec![])
         );
     }
 

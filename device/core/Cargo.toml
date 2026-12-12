@@ -11,6 +11,8 @@ publish.workspace = true
 emulation = []
 # The loop that answers requests on a byte stream.
 std = ["baohsm-proto/std"]
+# Hooks for the fuzz targets in fuzz/: never for a device build.
+fuzzing = ["emulation"]
 
 [dependencies]
 baohsm-proto.workspace = true

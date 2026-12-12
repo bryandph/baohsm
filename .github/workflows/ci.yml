@@ -94,7 +94,8 @@ jobs:
       - name: core
         run: cargo kani -p baohsm-core --output-format terse
 
-  # Each fuzz target for half a minute from the seeds in fuzz/seeds. The
+  # Each fuzz target for half a minute from the seeds in fuzz/seeds: what the
+  # device reads from the host, from storage and from a backup. The
   # targets build on stable without a sanitizer. A longer run is in
   # docs/development.md.
   fuzz:
@@ -123,6 +124,7 @@ jobs:
         run: |
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path ../Cargo.toml -p baohsm-core --features fuzzing --locked -- -D warnings
       - name: seeds are current
         run: |
           cargo run --locked --example seeds

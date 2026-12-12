@@ -39,7 +39,7 @@ const LEN_PREFIX: usize = 2;
 pub const NONCE_LEN: usize = 12;
 /// Bound into every record, so that nothing else encrypted under the token
 /// key can be passed off as a key.
-const RECORD_AAD: &[u8] = b"baohsm.object.v2";
+pub(crate) const RECORD_AAD: &[u8] = b"baohsm.object.v2";
 
 /// A key as stored.
 #[derive(Serialize, Deserialize)]
@@ -139,6 +139,27 @@ pub fn usage_fits(kind: KeyKind, usage: &Usage) -> bool {
         KeyFamily::Rsa => !(usage.wrap || usage.unwrap),
         KeyFamily::Retired => false,
     }
+}
+
+/// A key record as it is sealed, for the fuzz targets.
+#[cfg(feature = "fuzzing")]
+pub(crate) fn encode_record(
+    handle: u32,
+    kind: KeyKind,
+    label: &str,
+    key_id: &[u8],
+    usage: Usage,
+    secret: &[u8],
+) -> Vec<u8> {
+    let record = KeyRecord {
+        handle,
+        kind,
+        label: label.into(),
+        key_id: key_id.to_vec(),
+        usage,
+        secret: secret.to_vec(),
+    };
+    postcard::to_allocvec(&record).expect("encodes")
 }
 
 /// Blocks a sealed record of `len` bytes, length prefix included, covers.
@@ -255,6 +276,7 @@ impl ObjectStore {
             return Ok(());
         }
         let mut entries = Vec::new();
+        let mut copies = Vec::new();
         let mut extent = 0;
         while extent < self.extents {
             let first = read_blocks(keystore, self.slot_of(extent), 1)?;
@@ -278,6 +300,19 @@ impl ObjectStore {
             let Some(public) = public_part_on(record.kind, &record.secret, engine) else {
                 continue;
             };
+            // The device never writes two records with one handle. Storage
+            // that holds them anyway, such as a record copied elsewhere,
+            // gives the first, and the others are cleared: listed, a key
+            // would show twice, and left, a copy would bring a destroyed key
+            // back. A handle is never given out twice, so they are copies of
+            // one key.
+            if entries
+                .iter()
+                .any(|entry: &Entry| entry.info.handle == record.handle)
+            {
+                copies.push((here, blocks));
+                continue;
+            }
             entries.push(Entry {
                 extent: here,
                 blocks,
@@ -290,6 +325,9 @@ impl ObjectStore {
                     public,
                 },
             });
+        }
+        for (extent, blocks) in copies {
+            self.write_extent(keystore, extent, &alloc::vec![0; blocks * EXTENT_LEN])?;
         }
         self.entries = entries;
         self.indexed = true;

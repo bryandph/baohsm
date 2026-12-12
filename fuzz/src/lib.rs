@@ -120,6 +120,82 @@ pub fn storage() -> MemoryKeyStore {
     .clone()
 }
 
+/// Storage of a token initialised again after [`storage`]'s keys were
+/// backed up: both PINs and the backup passphrase set, no keys, ready to
+/// take a restore.
+pub fn emptied() -> MemoryKeyStore {
+    use std::sync::OnceLock;
+    static MADE: OnceLock<MemoryKeyStore> = OnceLock::new();
+    MADE.get_or_init(|| {
+        let mut hsm = Hsm::new(Repeatable(3), MemoryKeyStore::new());
+        ok(
+            &mut hsm,
+            Request::InitToken {
+                so_pin: SO_PIN.to_vec(),
+                label: "emptied".into(),
+            },
+        );
+        ok(
+            &mut hsm,
+            Request::Login {
+                role: Role::SecurityOfficer,
+                pin: SO_PIN.to_vec(),
+            },
+        );
+        ok(
+            &mut hsm,
+            Request::InitPin {
+                pin: USER_PIN.to_vec(),
+            },
+        );
+        ok(
+            &mut hsm,
+            Request::SetBackupPassphrase {
+                old: Vec::new(),
+                new: PASSPHRASE.to_vec(),
+            },
+        );
+        ok(&mut hsm, Request::Logout);
+        hsm.into_keystore()
+    })
+    .clone()
+}
+
+/// The answer to a request, which must be a response.
+pub fn send(hsm: &mut Token, request: Request) -> Response {
+    let body = message::encode(&request).expect("encodes");
+    let reply = hsm.handle_bytes(&body);
+    message::decode::<Response>(&reply).expect("every answer is a response")
+}
+
+/// The user's keys, which must each be listed once and readable.
+pub fn user_keys(hsm: &mut Token) -> Option<Vec<u32>> {
+    let login = Request::Login {
+        role: Role::User,
+        pin: USER_PIN.to_vec(),
+    };
+    if send(hsm, login) != Response::Ok {
+        return None;
+    }
+    let Response::ObjectHandles(handles) = send(hsm, Request::ListObjects) else {
+        panic!("no list of keys");
+    };
+    let mut seen = handles.clone();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        handles.len(),
+        "a key is listed twice: {handles:?}"
+    );
+    for &handle in &handles {
+        let got = send(hsm, Request::GetObject { handle });
+        assert!(matches!(got, Response::Object(_)), "key {handle}: {got:?}");
+    }
+    send(hsm, Request::Logout);
+    Some(handles)
+}
+
 /// A token on a copy of [`storage`], nobody logged in.
 pub fn token() -> Token {
     Hsm::new(Repeatable(1), storage())

@@ -356,11 +356,25 @@ the device reads from the host: `frame` decodes a frame off the wire, `reassembl
 joins frames in any order, `request` decodes a request body, `round_trip` sends a
 message of up to 16 KiB through COBS and frames and back, and `handle` sends request
 bodies, restarts and closed links to a token with PINs, keys and a backup passphrase.
-Each checks that nothing panics and that what is read writes back the same. They build
-on stable Rust without a sanitizer; the crate is outside the workspace. `handle` does not
-make RSA keys, which take most of a second each. `fuzz/seeds` is written by
-`cargo run --example seeds`; what a run adds goes to `fuzz/corpus`, which is not kept.
-In the shell, in `fuzz/`:
+Each checks that nothing panics and that what is read writes back the same.
+
+Three more fuzz what the device reads back from storage or takes in a backup.
+`token_record` puts any bytes in the token record's slots, or stores any contents as
+the record, then starts the token and logs in; once initialised again the token must
+answer its status. `objects` fills the key blocks with any bytes or with key records
+sealed under a known token key, of any handle, kind and secret; the index built from
+them lists no handle twice, every key listed can be read, and a key made in the room
+left displaces none. `restore` sends a backup of any bytes, or any contents sealed as a
+backup, to a token ready to take one; the Argon2id work it causes stays within what a
+backup may ask for, and after a restore every key is listed once and a new key takes a
+new handle. Encryption keeps random bytes from reaching what a record or backup holds,
+so these targets use hooks in `baohsm-core` behind its `fuzzing` feature, which no
+device build turns on.
+
+They build on stable Rust without a sanitizer; the crate is outside the workspace.
+`handle` does not make RSA keys, which take most of a second each. `fuzz/seeds` is
+written by `cargo run --example seeds`; what a run adds goes to `fuzz/corpus`, which is
+not kept. In the shell, in `fuzz/`:
 
 ```sh
 cargo fuzz run --sanitizer none -O handle corpus/handle seeds/handle -- -max_total_time=3600 -max_len=20000
