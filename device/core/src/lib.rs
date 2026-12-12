@@ -16,6 +16,8 @@ mod backup;
 mod crash;
 mod crypto;
 mod ecdsa_engine;
+#[cfg(any(test, feature = "engine-check"))]
+pub mod engine_check;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
 #[cfg(test)]

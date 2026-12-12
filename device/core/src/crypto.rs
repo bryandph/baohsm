@@ -1805,4 +1805,114 @@ mod tests {
             Err(ErrorCode::InvalidArgument)
         );
     }
+
+    /// The board's engine check, against the software model of the engine
+    /// interface: a faithful engine agrees everywhere, and one that fails
+    /// or answers wrongly is caught in each place it is used.
+    mod engine_check {
+        use super::{Engine, TestRng};
+        use crate::engine_check::{Report, Rounds, run_with_seed};
+
+        const ROUNDS: Rounds = Rounds {
+            mod_exp: 3,
+            rsa: 1,
+            curves: 3,
+            aes: 1,
+        };
+
+        fn check(engine: Engine) -> Report {
+            let mut rng = TestRng::new(b"engine check");
+            rng.1 = engine;
+            run_with_seed(&mut rng, [7; 32], ROUNDS, &mut |_| {})
+        }
+
+        fn disagreed(report: &Report, what: &str) -> bool {
+            report
+                .disagreements
+                .iter()
+                .any(|line| line.starts_with(what))
+        }
+
+        #[test]
+        fn a_faithful_engine_agrees_with_software() {
+            let report = check(Engine::Working);
+            assert!(report.passed(), "{:?}", report.disagreements);
+            assert!(report.skipped.is_empty());
+            // 6 exponentiations, 6 RSA, 18 curve, and two passes of 92
+            // lengths, GCM's with the empty message too.
+            assert_eq!(report.compared, 6 + 6 + 18 + 91 + 92);
+            assert!(report.limits.is_empty());
+        }
+
+        #[test]
+        fn without_engines_nothing_is_compared() {
+            let report = check(Engine::Absent);
+            assert_eq!(report.compared, 0);
+            assert_eq!(report.skipped.len(), 4);
+        }
+
+        #[test]
+        fn an_engine_that_fails_is_caught_everywhere() {
+            let report = check(Engine::Failing);
+            for what in [
+                "modular exponentiation, 3072",
+                "modular exponentiation, 4096",
+                "RSA PKCS#1 v1.5, 3072",
+                "RSA-PSS, 4096",
+                "RSA OAEP, 4096",
+                "P-384 base point",
+                "P-521 point",
+                "P-521 ECDSA",
+                "AES counter mode",
+                "AES-GCM, 1 bytes",
+            ] {
+                assert!(
+                    disagreed(&report, what),
+                    "{what}: {:?}",
+                    report.disagreements
+                );
+            }
+            // The empty GCM message never reaches the engine.
+            assert!(!disagreed(&report, "AES-GCM, 0 bytes"));
+        }
+
+        #[test]
+        fn an_engine_that_answers_wrongly_is_caught() {
+            let report = check(Engine::Wrong);
+            for what in [
+                "modular exponentiation, 3072",
+                "RSA PKCS#1 v1.5, 4096",
+                "RSA-PSS, 3072",
+                "RSA OAEP, 3072",
+                "P-384 base point",
+                "P-521 ECDSA",
+            ] {
+                assert!(
+                    disagreed(&report, what),
+                    "{what}: {:?}",
+                    report.disagreements
+                );
+            }
+        }
+
+        #[test]
+        fn the_seed_decides_the_inputs() {
+            let mut rng = TestRng::new(b"seed");
+            rng.1 = Engine::Working;
+            let mut lines = alloc::vec::Vec::new();
+            let report = crate::engine_check::run(&mut rng, ROUNDS, &mut |line| {
+                lines.push(alloc::format!("{line}"))
+            });
+            assert!(report.passed());
+            let seed: alloc::string::String = report
+                .seed
+                .iter()
+                .map(|byte| alloc::format!("{byte:02x}"))
+                .collect();
+            assert_eq!(lines[0], alloc::format!("seed {seed}"));
+            // The same seed gives the same inputs, so the same answers.
+            let again = run_with_seed(&mut rng, report.seed, ROUNDS, &mut |_| {});
+            assert_eq!(again.compared, report.compared);
+        }
+    }
 }

@@ -55,6 +55,33 @@ do stay in software; an engine that fails an operation is not used for it. Secre
 pass through the engines, whose power behaviour and what they keep inside between
 operations are not known. Their RAM is zeroed after each operation.
 
+Each engine is also checked against software on random inputs
+(`device/core/src/engine_check.rs`). The check compares the engine's own answers
+and the glue built on them, called so that its fallback to software cannot hide a
+wrong answer:
+
+- modular exponentiation at 3072 and 4096 bits, with exponents of 17 bits, of the
+  modulus's length and 128 bits longer as in a blinded private operation, then RSA
+  signing (PKCS#1 v1.5 and PSS) and OAEP decryption with fixed test keys, blinding
+  included;
+- multiplication of the base point by scalars in the form the signing glue sends
+  them, and of other points, on P-384 and P-521, then ECDSA signing;
+- the AES counter mode at every length from 1 to 80 bytes and on each side of
+  longer block boundaries up to the longest request, at odd offsets in memory and
+  with counters about to wrap, then whole AES-256-GCM messages, which must also open
+  and refuse a changed tag.
+
+CI runs the check against a software model of the engine interface, faithful and
+faulty.
+
+On the development board everything agreed except the base point times 1 and times
+n - 1, sent as n + 1 and 2n - 1: their ladders pass through n·G, the point at
+infinity, which the engine's formulas do not handle, and it returns a wrong point.
+The check reports these as a known limit. A scalar from a random k meets this with
+a chance near 2^-380, and a signature made with a wrong point does not verify and is
+made again in software. The `engine-check` board image runs it on the chip; its result for the
+development board is kept with the project's plan.
+
 The driver resets the security engine's cores before each new modulus and each
 point multiplication. In the published RTL that reset reaches the public-key,
 AES, hash and ALU cores, but not the random number generator, which only the

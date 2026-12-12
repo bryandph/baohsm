@@ -178,6 +178,10 @@ Build variants:
   the software steps around an RSA private operation, then multiplies points on
   P-256, P-384 and P-521 against the p256, p384 and p521 crates.
   [benchmark.md](benchmark.md) has its results.
+- `build-xous --features engine-check`, or `nix build .#uf2-oem-test-engine-check`:
+  compares the chip's engines with software on random inputs, as
+  `device/core/src/engine_check.rs` describes, logs each disagreement and the seed
+  that replays it, and ends with a line saying whether everything agreed.
 - `build-xous --features soft-bench`, or `nix build .#uf2-oem-test-soft-bench`:
   checks the SCE's AES engine against the aes crate and times it, then times
   AES-GCM, SHAKE and ML-DSA in software on the chip, split into AES and GHASH, and
@@ -360,6 +364,12 @@ One Wycheproof vector in each OAEP file has a first byte of 1 in the encoded mes
 which RFC 8017 says must be zero. Both paths decrypt it: the rsa crate's software
 path and the engine path ignore that byte, as `draft-irtf-cfrg-rsa-guidance`
 section 7 asks. The test expects exactly that.
+
+`device/core/src/engine_check.rs` compares the chip's engines with software on random
+inputs. The crypto tests run it against the software model of the engine interface:
+a faithful model must agree everywhere, and models that fail or answer wrongly must
+be caught in each place the engines are used. The `engine-check` board image runs it
+on the chip (see XOUS APPLICATION).
 
 Proofs for the [Kani](https://model-checking.github.io/kani/) model checker sit in
 `#[cfg(kani)]` modules: the PIN counter rules in `device/core/src/tries.rs`, for

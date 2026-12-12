@@ -79,6 +79,9 @@ self-test = ["usb-log", "baohsm-core/emulation"]
 # engine, then time AES-GCM, SHAKE and ML-DSA in software on the chip, split
 # into the parts an engine could take over.
 soft-bench = ["self-test", "dep:aes-gcm", "dep:ml-dsa", "dep:shake"]
+# A check: in place of the self-test, compare the chip's engines with
+# software on random inputs, as baohsm-core's engine_check describes.
+engine-check = ["self-test", "baohsm-core/engine-check"]
 pke-bench = [
   "self-test",
   "dep:crypto-bigint",
