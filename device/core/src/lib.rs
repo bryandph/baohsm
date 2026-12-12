@@ -224,7 +224,14 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                     |usage| usage.sign,
                 )
                 .and_then(|(kind, key)| {
-                    crypto::ecdsa_sign(kind, &key, &digest, &mut PlatformRng(&mut self.platform))
+                    let public = &self.objects.get(handle)?.public;
+                    crypto::ecdsa_sign(
+                        kind,
+                        &key,
+                        public,
+                        &digest,
+                        &mut PlatformRng(&mut self.platform),
+                    )
                 })
                 .map(Response::Data),
             Request::MlDsaSign {

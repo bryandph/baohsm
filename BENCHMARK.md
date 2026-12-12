@@ -24,9 +24,9 @@ its AES engine; everything else is software.
 | AES-GCM encrypt, 1 KiB | 5 | 4.2 ms | 4.2 ms | 4.2 ms | 240.4 KiB/s |
 | AES-GCM encrypt, 12 KiB | 5 | 28.4 ms | 28.4 ms | 28.5 ms | 422.7 KiB/s |
 | P-384 key generation | 2 | 16.8 ms | 16.9 ms | 17.0 ms |  |
-| P-384 ECDSA sign, 1 KiB | 5 | 21.2 ms | 21.3 ms | 21.3 ms |  |
+| P-384 ECDSA sign, 1 KiB | 10 | 49.2 ms | 49.2 ms | 49.3 ms |  |
 | P-521 key generation | 2 | 30.6 ms | 30.7 ms | 30.8 ms |  |
-| P-521 ECDSA sign, 1 KiB | 5 | 37.3 ms | 37.3 ms | 37.3 ms |  |
+| P-521 ECDSA sign, 1 KiB | 10 | 96.0 ms | 96.1 ms | 96.2 ms |  |
 | RSA-3072 key generation | 2 | 4.20 s | 5.89 s | 7.58 s |  |
 | RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 5 | 83.1 ms | 83.2 ms | 83.2 ms |  |
 | RSA-3072 PSS sign, SHA-256 | 5 | 83.5 ms | 83.6 ms | 88.0 ms |  |
@@ -60,7 +60,10 @@ Times before an operation moved to the chip's public-key engine, all in software
 
 - RSA key generation, at commit `1501486`: 28 s to 73 s at 3072 bits, 20 s to 4
   minutes at 4096.
-- ECDSA signing, at commit `664aa29`: 306 ms on P-384 and 637 ms on P-521.
+- ECDSA signing, at commit `664aa29`: 306 ms on P-384 and 637 ms on P-521. On the
+  engine without verifying each signature, at commit `8a0257b`: 21.3 ms and 37.3 ms.
+  The ECDSA rows in the table are from a later run of 10 rounds
+  (`--only ecdsa`), with the verification.
 - EC key generation, at commit `7e74d97`: 154 ms and 320 ms.
 - ML-DSA signing, expanding the key for every signature, at commit `9d47d79`:
   medians of 80 ms, 187 ms and 216 ms.

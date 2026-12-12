@@ -176,9 +176,14 @@ const MAX_DIGEST_LEN: usize = 64;
 ///
 /// The base point is multiplied on the platform's engine when it has one,
 /// and in software otherwise or when that fails; the signature is the same.
+/// A signature made on the engine is verified, on the engine too, against
+/// `public`, the key's stored public key, before it is returned. If it does
+/// not verify, the engine is not used for the curve again and the signature
+/// is made in software.
 pub fn ecdsa_sign<E: ModExp + ?Sized>(
     kind: KeyKind,
     key: &[u8],
+    public: &[u8],
     digest: &[u8],
     engine: &mut E,
 ) -> Result<Vec<u8>, ErrorCode> {
@@ -196,12 +201,18 @@ pub fn ecdsa_sign<E: ModExp + ?Sized>(
                 ecdsa_engine::sign::<p384::NistP384>(
                     &key.to_nonzero_scalar(),
                     digest,
-                    |k| engine.base_mul(kind, k),
+                    public,
+                    |point, k| match point {
+                        None => engine.base_mul(kind, k),
+                        Some(point) => engine.point_mul(kind, point, k),
+                    },
                     |point| p384::PublicKey::from_sec1_bytes(point).is_ok(),
                 )
             });
-            if let Some(Some(signature)) = signed {
-                return Ok(signature.to_bytes().to_vec());
+            match signed {
+                Some(Ok(signature)) => return Ok(signature.to_bytes().to_vec()),
+                Some(Err(ecdsa_engine::Failure::Wrong)) => engine.curve_fault(kind),
+                _ => {}
             }
             let signature: p384::ecdsa::Signature = p384::ecdsa::SigningKey::from(&key)
                 .sign_prehash(digest)
@@ -217,12 +228,18 @@ pub fn ecdsa_sign<E: ModExp + ?Sized>(
                 ecdsa_engine::sign::<p521::NistP521>(
                     &key.to_nonzero_scalar(),
                     digest,
-                    |k| engine.base_mul(kind, k),
+                    public,
+                    |point, k| match point {
+                        None => engine.base_mul(kind, k),
+                        Some(point) => engine.point_mul(kind, point, k),
+                    },
                     |point| p521::PublicKey::from_sec1_bytes(point).is_ok(),
                 )
             });
-            if let Some(Some(signature)) = signed {
-                return Ok(signature.to_bytes().to_vec());
+            match signed {
+                Some(Ok(signature)) => return Ok(signature.to_bytes().to_vec()),
+                Some(Err(ecdsa_engine::Failure::Wrong)) => engine.curve_fault(kind),
+                _ => {}
             }
             let signature: p521::ecdsa::Signature = p521::ecdsa::SigningKey::from(&key)
                 .sign_prehash(digest)
@@ -847,12 +864,12 @@ mod tests {
             let public = crate::objects::public_part(kind, &secret).unwrap();
             let digest = vec![0x17; len.min(MAX_DIGEST_LEN)];
             let signature =
-                ecdsa_sign(kind, &secret, &digest, &mut TestRng::new(b"ecdsa")).unwrap();
+                ecdsa_sign(kind, &secret, &[], &digest, &mut TestRng::new(b"ecdsa")).unwrap();
             assert_eq!(signature.len(), 2 * len);
             assert!(verifies(kind, &public, &digest, &signature));
             // Deterministic: the same input signs the same way.
             assert_eq!(
-                ecdsa_sign(kind, &secret, &digest, &mut TestRng::new(b"ecdsa")).unwrap(),
+                ecdsa_sign(kind, &secret, &[], &digest, &mut TestRng::new(b"ecdsa")).unwrap(),
                 signature
             );
 
@@ -913,8 +930,11 @@ mod tests {
         }
     }
 
-    /// The engine path makes the very signature software makes, and a wrong
-    /// or failing engine falls back to software.
+    /// The engine path makes the very signature software makes, verified on
+    /// the engine with k·G, u1·G and u2·Q. A failing engine, or one that
+    /// gives a point off the curve, falls back to software; one that gives
+    /// the wrong point on the curve is caught by the verification, falls
+    /// back and is not used again.
     #[test]
     fn ecdsa_on_an_engine_signs_as_software_does() {
         for (kind, len) in [(KeyKind::EcP384, 48), (KeyKind::EcP521, 66)] {
@@ -926,15 +946,25 @@ mod tests {
             for digest_len in [20, 32, 48, 64] {
                 let digest = vec![digest_len as u8; digest_len];
                 let mut rng = TestRng::new(b"ecdsa");
-                let software = ecdsa_sign(kind, &secret, &digest, &mut rng).unwrap();
+                let software = ecdsa_sign(kind, &secret, &public, &digest, &mut rng).unwrap();
                 assert_eq!(rng.2, 0);
-                for engine in [Engine::Working, Engine::Wrong, Engine::Failing] {
+                for engine in [
+                    Engine::Working,
+                    Engine::Wrong,
+                    Engine::Failing,
+                    Engine::Misplaced,
+                ] {
                     rng.1 = engine;
                     rng.2 = 0;
-                    let signed = ecdsa_sign(kind, &secret, &digest, &mut rng).unwrap();
+                    let signed = ecdsa_sign(kind, &secret, &public, &digest, &mut rng).unwrap();
                     assert_eq!(signed, software);
                     assert!(verifies(kind, &public, &digest, &signed));
-                    assert_eq!(rng.2, 1);
+                    let calls = match engine {
+                        Engine::Working | Engine::Misplaced => 3,
+                        _ => 1,
+                    };
+                    assert_eq!(rng.2, calls);
+                    assert_eq!(rng.1 == Engine::Absent, engine == Engine::Misplaced);
                 }
             }
         }
@@ -973,7 +1003,14 @@ mod tests {
         ));
         let digest = Sha384::digest(b"sample");
         assert_eq!(
-            ecdsa_sign(KeyKind::EcP384, &key, &digest, &mut TestRng::new(b"ecdsa")).unwrap(),
+            ecdsa_sign(
+                KeyKind::EcP384,
+                &key,
+                &[],
+                &digest,
+                &mut TestRng::new(b"ecdsa")
+            )
+            .unwrap(),
             hex(concat!(
                 "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c",
                 "81a648152e44acf96e36dd1e80fabe46",
@@ -991,6 +1028,7 @@ mod tests {
             ecdsa_sign(
                 KeyKind::EcP384,
                 &secret,
+                &[],
                 &[0; 19],
                 &mut TestRng::new(b"ecdsa")
             ),
@@ -1000,6 +1038,7 @@ mod tests {
             ecdsa_sign(
                 KeyKind::EcP384,
                 &secret,
+                &[],
                 &[0; 65],
                 &mut TestRng::new(b"ecdsa")
             ),
@@ -1007,7 +1046,13 @@ mod tests {
         );
         for kind in [KeyKind::Aes256, KeyKind::RetiredEcP256, KeyKind::Ed25519] {
             assert_eq!(
-                ecdsa_sign(kind, &[0x42; 32], &[0; 32], &mut TestRng::new(b"ecdsa")),
+                ecdsa_sign(
+                    kind,
+                    &[0x42; 32],
+                    &[],
+                    &[0; 32],
+                    &mut TestRng::new(b"ecdsa")
+                ),
                 Err(ErrorCode::KeyTypeMismatch)
             );
         }
@@ -1016,6 +1061,7 @@ mod tests {
             ecdsa_sign(
                 KeyKind::EcP384,
                 &secret,
+                &[],
                 &[1; 64],
                 &mut TestRng::new(b"ecdsa")
             )
@@ -1034,6 +1080,7 @@ mod tests {
             ecdsa_sign(
                 KeyKind::EcP521,
                 &secret,
+                &[],
                 &[1; 64],
                 &mut TestRng::new(b"ecdsa")
             )
@@ -1044,6 +1091,7 @@ mod tests {
                 ecdsa_sign(
                     KeyKind::EcP521,
                     &secret,
+                    &[],
                     &vec![1; len],
                     &mut TestRng::new(b"ecdsa")
                 ),
@@ -1208,6 +1256,9 @@ mod tests {
         Wrong,
         /// One that fails every time.
         Failing,
+        /// One whose first point multiplication gives a point on the curve
+        /// that is not the right one.
+        Misplaced,
     }
 
     /// A deterministic generator, so that a failing test can be rerun, and an
@@ -1290,12 +1341,20 @@ mod tests {
 
         fn base_mul(&mut self, kind: KeyKind, k: &[u8]) -> Option<Vec<u8>> {
             self.2 += 1;
-            // The scalar comes one bit longer than the group order.
+            // The scalar is at most one bit longer than the group order.
             let order_bits = if kind == KeyKind::EcP384 { 384 } else { 521 };
-            assert_eq!(k.len(), (order_bits + 1usize).div_ceil(8));
-            assert!(k[0] >> ((order_bits + 1) % 8).max(1) == 0 || (order_bits + 1) % 8 == 0);
+            assert!(k.len() <= (order_bits + 1usize).div_ceil(8));
             match self.1 {
                 Engine::Failing => None,
+                Engine::Misplaced if self.2 == 1 => {
+                    // k + 1 times the base point: on the curve, but wrong.
+                    let mut k = k.to_vec();
+                    let mut carry = true;
+                    for byte in k.iter_mut().rev() {
+                        (*byte, carry) = byte.overflowing_add(carry as u8);
+                    }
+                    Some(Self::base_point_times(kind, &k))
+                }
                 Engine::Wrong => {
                     // A point off the curve.
                     let mut point = Self::base_point_times(kind, k);
@@ -1304,6 +1363,42 @@ mod tests {
                 }
                 _ => Some(Self::base_point_times(kind, k)),
             }
+        }
+
+        fn point_mul(&mut self, kind: KeyKind, point: &[u8], k: &[u8]) -> Option<Vec<u8>> {
+            use elliptic_curve::sec1::{FromSec1Point, ToSec1Point};
+            self.2 += 1;
+            if self.1 == Engine::Failing {
+                return None;
+            }
+            let mut sec1 = vec![4];
+            sec1.extend_from_slice(point);
+            let product = match kind {
+                KeyKind::EcP384 => {
+                    use elliptic_curve::ff::PrimeField;
+                    let point = p384::AffinePoint::from_sec1_bytes(&sec1).unwrap();
+                    let k =
+                        p384::Scalar::from_repr(p384::FieldBytes::try_from(k).unwrap()).unwrap();
+                    let product: p384::AffinePoint =
+                        (p384::ProjectivePoint::from(point) * k).into();
+                    product.to_sec1_point(false).as_bytes().to_vec()
+                }
+                KeyKind::EcP521 => {
+                    use elliptic_curve::ff::PrimeField;
+                    let point = p521::AffinePoint::from_sec1_bytes(&sec1).unwrap();
+                    let k =
+                        p521::Scalar::from_repr(p521::FieldBytes::try_from(k).unwrap()).unwrap();
+                    let product: p521::AffinePoint =
+                        (p521::ProjectivePoint::from(point) * k).into();
+                    product.to_sec1_point(false).as_bytes().to_vec()
+                }
+                _ => unreachable!(),
+            };
+            Some(product[1..].to_vec())
+        }
+
+        fn curve_fault(&mut self, _kind: KeyKind) {
+            self.1 = Engine::Absent;
         }
     }
 
@@ -1489,6 +1584,7 @@ mod tests {
                     // and the pair is not kept.
                     Engine::Wrong => assert_eq!(rng.2, 30),
                     Engine::Failing => assert_eq!(rng.2, 10),
+                    Engine::Misplaced => unreachable!(),
                 }
             }
         }

@@ -459,14 +459,35 @@ impl Pke {
     /// big-endian, each as long as the curve's field elements. The SCE's
     /// RAM is zeroed before this returns.
     pub fn base_mul(&mut self, bits: u32, k: &[u8]) -> Option<Vec<u8>> {
+        let check = CURVE_CHECKS.iter().find(|check| check.curve.bits == bits)?;
+        self.mul(bits, check.gx, check.gy, k)
+    }
+
+    /// The point x‖y (big-endian, as `base_mul` gives them) on P-384 or
+    /// P-521 times `k`, in the form `base_mul` gives. The engine does not
+    /// check that the point is on the curve; the caller does.
+    pub fn point_mul(&mut self, bits: u32, point: &[u8], k: &[u8]) -> Option<Vec<u8>> {
+        let len = (bits as usize).div_ceil(8);
+        if point.len() != 2 * len {
+            return None;
+        }
+        let (x, y) = point.split_at(len);
+        self.mul(bits, &words(x), &words(y), k)
+    }
+
+    fn mul(&mut self, bits: u32, x: &[u32], y: &[u32], k: &[u8]) -> Option<Vec<u8>> {
         use zeroize::Zeroizing;
         let check = CURVE_CHECKS.iter().find(|check| check.curve.bits == bits)?;
         let curve = check.curve;
         let k = Zeroizing::new(words(k));
-        if k.is_empty() || k.len() > 2 * curve.words {
+        if k.is_empty()
+            || k.len() > 2 * curve.words
+            || x.len() > curve.coord
+            || y.len() > curve.coord
+        {
             return None;
         }
-        let result = self.ec_mul(curve, &k, check.gx, check.gy);
+        let result = self.ec_mul(curve, &k, x, y);
         self.clear();
         let (x, y) = match result {
             Ok(point) => point,

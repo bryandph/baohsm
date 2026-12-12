@@ -68,6 +68,14 @@ impl<P: Platform + ?Sized> crate::rsa_engine::ModExp for PlatformRng<'_, P> {
         self.0.base_mul(kind, k)
     }
 
+    fn point_mul(&mut self, kind: crate::KeyKind, point: &[u8], k: &[u8]) -> Option<Vec<u8>> {
+        self.0.point_mul(kind, point, k)
+    }
+
+    fn curve_fault(&mut self, kind: crate::KeyKind) {
+        self.0.curve_fault(kind)
+    }
+
     fn has_aes_ctr(&self) -> bool {
         self.0.has_aes_ctr()
     }
@@ -128,6 +136,14 @@ pub trait Platform {
     fn base_mul(&mut self, _kind: crate::KeyKind, _k: &[u8]) -> Option<Vec<u8>> {
         None
     }
+
+    /// [`ModExp::point_mul`](crate::rsa_engine::ModExp::point_mul) describes.
+    fn point_mul(&mut self, _kind: crate::KeyKind, _point: &[u8], _k: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// [`ModExp::curve_fault`](crate::rsa_engine::ModExp::curve_fault) describes.
+    fn curve_fault(&mut self, _kind: crate::KeyKind) {}
 
     /// Whether `aes_ctr` can work at all.
     fn has_aes_ctr(&self) -> bool {

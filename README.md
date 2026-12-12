@@ -166,7 +166,14 @@ the signature is the one software makes. The engine is given k + n or k + 2n,
 whichever is one bit longer than the group order n, so its time is the same for
 every nonce. The point it returns must lie on the curve, and the engine must get a
 known answer on each curve at start-up; otherwise the signature is made in
-software. The nonce, which is secret, passes through the engine. An EC key's
+software. A point on the curve can still be the wrong one, and two signatures of
+one digest with the same nonce but different r give away the key, so every
+signature is verified against the key's stored public key before it is returned:
+u1·G and u2·Q are worked out on the engine too, with scalars unrelated to the
+nonce, and added in software. A signature that does not verify is made again in
+software, and the engine is not used for curves until the device restarts. This
+makes signing on the engine take two more multiplications. The nonce, which is
+secret, passes through the engine. An EC key's
 public key, when the key is made and when the stored keys are read after power
 comes up, is worked out the same way, with the secret key on the engine.
 

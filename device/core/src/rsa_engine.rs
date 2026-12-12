@@ -72,6 +72,18 @@ pub trait ModExp {
         None
     }
 
+    /// The scalar `k`, big-endian and less than the group order, times the
+    /// point `point` (x then y, as `base_mul` gives them) on the curve of
+    /// `kind`, in the form `base_mul` gives. `None` if it could not be
+    /// computed. Used to check signatures, so `k` need not stay secret.
+    fn point_mul(&mut self, _kind: crate::KeyKind, _point: &[u8], _k: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The engine got a point multiplication on the curve of `kind` wrong.
+    /// It should not be used for that curve again.
+    fn curve_fault(&mut self, _kind: crate::KeyKind) {}
+
     /// Whether `aes_ctr` can work at all.
     fn has_aes_ctr(&self) -> bool {
         false

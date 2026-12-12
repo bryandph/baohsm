@@ -138,6 +138,32 @@ impl Platform for Chip {
         point
     }
 
+    fn point_mul(
+        &mut self,
+        kind: baohsm_proto::message::KeyKind,
+        point: &[u8],
+        k: &[u8],
+    ) -> Option<Vec<u8>> {
+        let product = engine()
+            .lock()
+            .ok()?
+            .as_mut()?
+            .point_mul(curve_bits(kind)?, point, k);
+        if product.is_none() {
+            log::warn!("public-key engine: no product for {kind:?}");
+        }
+        product
+    }
+
+    fn curve_fault(&mut self, kind: baohsm_proto::message::KeyKind) {
+        log::error!("public-key engine: a {kind:?} signature did not verify; curves in software");
+        if let Ok(mut engine) = engine().lock() {
+            if let Some(pke) = engine.as_mut() {
+                pke.curves = false;
+            }
+        }
+    }
+
     fn forget_modulus(&mut self) {
         if let Ok(mut engine) = engine().lock() {
             if engine.as_mut().is_some_and(|pke| !pke.forget()) {

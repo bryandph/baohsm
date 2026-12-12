@@ -7,16 +7,28 @@
 //! whichever is one bit longer than n, so that the engine's time, which
 //! follows the scalar's length, is the same for every k. The point that
 //! comes back must be on the curve, or the signature is made in software.
+//!
+//! A point on the curve need not be k times the base point, and two
+//! signatures of one digest with the same k but different r give away the
+//! key. So every signature is verified against the stored public key before
+//! it is returned, with u1·G and u2·Q also worked out on the engine: their
+//! scalars are unrelated to k, so a fault that gives a wrong k·G does not
+//! also give a sum that matches it.
 
 use alloc::vec::Vec;
 
 use crypto_bigint::{BitOps, BoxedUint, CtSelect};
 use ecdsa::{EcdsaCurve, Signature};
 use elliptic_curve::bigint::Encoding;
-use elliptic_curve::ff::PrimeField;
+use elliptic_curve::ff::{Field, PrimeField};
+use elliptic_curve::group::Curve as _;
 use elliptic_curve::ops::{Invert, Reduce};
+use elliptic_curve::sec1::{FromSec1Point, ModulusSize, ToSec1Point};
 use elliptic_curve::subtle::CtOption;
-use elliptic_curve::{CurveArithmetic, FieldBytes, NonZeroScalar, Scalar};
+use elliptic_curve::{
+    AffinePoint, CurveArithmetic, FieldBytes, FieldBytesSize, NonZeroScalar, ProjectivePoint,
+    Scalar,
+};
 use zeroize::Zeroizing;
 
 /// The leftmost bits of a digest as a scalar, as the `ecdsa` crate takes
@@ -84,40 +96,106 @@ pub fn public_key<C: EcdsaCurve + CurveArithmetic>(
     base_point_times(d, &mut base_mul, &on_curve)
 }
 
+/// Why the engine gave no signature.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The engine did not answer, or answered with something that is not a
+    /// point on the curve.
+    NoAnswer,
+    /// The signature did not verify: the engine got a multiplication wrong.
+    Wrong,
+}
+
+/// x‖y from the engine as an affine point, if it is one on the curve.
+fn affine<C>(xy: &[u8]) -> Option<AffinePoint<C>>
+where
+    C: CurveArithmetic,
+    AffinePoint<C>: FromSec1Point<C>,
+    FieldBytesSize<C>: ModulusSize,
+{
+    let mut sec1 = Vec::with_capacity(1 + xy.len());
+    sec1.push(4);
+    sec1.extend_from_slice(xy);
+    AffinePoint::<C>::from_sec1_bytes(&sec1).ok()
+}
+
+/// Whether (r, s) is a signature of the digest scalar `z` under `public`
+/// (uncompressed SEC1), with u1·G and u2·Q worked out by the engine and
+/// added in software. `None` if the engine gave no point.
+fn verify<C>(
+    r: &Scalar<C>,
+    s: &NonZeroScalar<C>,
+    z: &Scalar<C>,
+    public: &[u8],
+    mul: &mut impl FnMut(Option<&[u8]>, &[u8]) -> Option<Vec<u8>>,
+) -> Option<bool>
+where
+    C: EcdsaCurve + CurveArithmetic,
+    AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
+    FieldBytesSize<C>: ModulusSize,
+{
+    let q = public
+        .strip_prefix(&[4])
+        .filter(|q| affine::<C>(q).is_some())?;
+    let w = *s.invert();
+    let u1 = *z * w;
+    let u2 = *r * w;
+    // u1 is zero only when the digest is; zero times G adds nothing.
+    let mut sum = ProjectivePoint::<C>::from(AffinePoint::<C>::default());
+    if !bool::from(u1.is_zero()) {
+        sum += ProjectivePoint::<C>::from(affine::<C>(&mul(None, &u1.to_repr())?)?);
+    }
+    sum += ProjectivePoint::<C>::from(affine::<C>(&mul(Some(q), &u2.to_repr())?)?);
+    let sum = sum.to_affine().to_sec1_point(false);
+    Some(sum.x().is_some_and(|x| x_scalar::<C>(x) == *r))
+}
+
 /// Signs `digest` with `d`, as `ecdsa::hazmat::sign_prehashed_rfc6979` does
-/// with no added data, with `base_mul` multiplying the base point.
-/// `on_curve` checks an uncompressed SEC1 point. `None` if `base_mul` fails
-/// or returns a point not on the curve.
+/// with no added data. `mul(None, k)` multiplies the base point by `k` and
+/// `mul(Some(point), k)` another point, x‖y; the signature is verified
+/// against `public`, uncompressed SEC1. `on_curve` checks an uncompressed
+/// SEC1 point.
 pub fn sign<C>(
     d: &NonZeroScalar<C>,
     digest: &[u8],
-    mut base_mul: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    public: &[u8],
+    mut mul: impl FnMut(Option<&[u8]>, &[u8]) -> Option<Vec<u8>>,
     on_curve: impl Fn(&[u8]) -> bool,
-) -> Option<Signature<C>>
+) -> Result<Signature<C>, Failure>
 where
     C: EcdsaCurve + CurveArithmetic + ecdsa::DigestAlgorithm,
     Scalar<C>: Invert<Output = CtOption<Scalar<C>>>,
+    AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
+    FieldBytesSize<C>: ModulusSize,
 {
     let field = FieldBytes::<C>::default().len();
     let order = C::ORDER;
     let mut kgen =
         rfc6979::KGenerator::<C::Digest, C::Uint>::new(&d.to_repr(), digest, &[], &order);
+    let z = digest_scalar::<C>(digest);
     loop {
         let mut k = FieldBytes::<C>::default();
         kgen.fill_next_k(&mut k);
         let Some(k) = NonZeroScalar::<C>::from_repr(k).into_option() else {
             continue;
         };
-        let point = base_point_times(&k, &mut base_mul, &on_curve)?;
+        let point = base_point_times(&k, &mut |k: &[u8]| mul(None, k), &on_curve)
+            .ok_or(Failure::NoAnswer)?;
         let r = x_scalar::<C>(&point[1..1 + field]);
-        let z = digest_scalar::<C>(digest);
         let s = *k.invert() * (z + r * d.as_ref());
-        if let Ok(signature) = Signature::from_scalars(r, s) {
-            return Some(if C::NORMALIZE_S {
-                signature.normalize_s()
-            } else {
-                signature
-            });
+        let Ok(signature) = Signature::<C>::from_scalars(r, s) else {
+            continue;
+        };
+        let (r, s) = signature.split_scalars();
+        match verify::<C>(&r, &s, &z, public, &mut mul) {
+            None => return Err(Failure::NoAnswer),
+            Some(false) => return Err(Failure::Wrong),
+            Some(true) => {}
         }
+        return Ok(if C::NORMALIZE_S {
+            signature.normalize_s()
+        } else {
+            signature
+        });
     }
 }
