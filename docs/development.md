@@ -341,9 +341,14 @@ Standard test vectors go through the device's own entry points in
 - NIST's ACVP vectors for ML-DSA key generation from a seed, and for signing from a
   context and message or from mu, with and without randomness.
 
+- RFC 6979's ECDSA examples on P-384 and P-521, and RFC 8032's Ed25519 test vectors,
+  read from the RFCs' text.
+
 Each runs in software and through a stand-in engine. RSA-PSS signatures are checked
-with the rsa crate's verifier. Wycheproof's ECDSA and Ed25519 files hold only public
-keys, which the token has no use for.
+with the rsa crate's verifier. RFC 6979 draws k with the message's hash, and the token,
+like the ecdsa crate, with the curve's, so only the examples hashed with SHA-384 on
+P-384 and SHA-512 on P-521 must match; the others must verify. Wycheproof's ECDSA and
+Ed25519 files hold only public keys, which the token has no use for.
 
 The files are not kept in the repository. `device/core/vectors.txt` lists each with
 the commit it comes from and its SHA-256. `scripts/fetch-vectors.sh` downloads them

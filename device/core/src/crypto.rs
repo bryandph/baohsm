@@ -844,7 +844,7 @@ mod tests {
     }
 
     /// Checks a signature with the public key, as a relying party would.
-    fn verifies(kind: KeyKind, public: &[u8], digest: &[u8], signature: &[u8]) -> bool {
+    pub(super) fn verifies(kind: KeyKind, public: &[u8], digest: &[u8], signature: &[u8]) -> bool {
         match kind {
             KeyKind::EcP384 => {
                 use p384::ecdsa::signature::hazmat::PrehashVerifier;

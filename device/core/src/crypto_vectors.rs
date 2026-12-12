@@ -10,8 +10,10 @@
 //! What the token cannot do is left out, and each test says what:
 //!
 //! - Wycheproof's ECDSA, RSA-PSS and Ed25519 files hold public keys only,
-//!   for checking signatures, which the token does not do. PSS signatures
-//!   the token makes are checked with the rsa crate's verifier instead.
+//!   for checking signatures, which the token does not do. ECDSA and Ed25519
+//!   signing are checked against the examples in RFC 6979 (P-384 and P-521)
+//!   and RFC 8032 (Ed25519), read from the RFCs' text. PSS signatures the
+//!   token makes are checked with the rsa crate's verifier instead.
 //! - RSA keys other than 3072 and 4096 bits, or with a public exponent other
 //!   than 65537, are not keys the token holds, and are skipped.
 //! - AES-GCM vectors with a key other than 256 bits are skipped; those with
@@ -25,6 +27,7 @@
 extern crate std;
 
 use std::path::PathBuf;
+use std::string::String;
 use std::vec::Vec;
 
 use baohsm_proto::message::{ErrorCode, HashAlg, KeyKind};
@@ -37,12 +40,15 @@ use super::*;
 const ENGINES: [Engine; 2] = [Engine::Absent, Engine::Working];
 
 /// A vector file, or `None` if it has not been fetched.
-fn load(name: &str) -> Option<Value> {
-    let dir = std::env::var_os("BAOHSM_VECTORS").map_or_else(
+fn vectors_dir() -> PathBuf {
+    std::env::var_os("BAOHSM_VECTORS").map_or_else(
         || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/vectors"),
         PathBuf::from,
-    );
-    let path = dir.join(name);
+    )
+}
+
+fn load(name: &str) -> Option<Value> {
+    let path = vectors_dir().join(name);
     match std::fs::read(&path) {
         Ok(bytes) => Some(serde_json::from_slice(&bytes).expect("a vector file is JSON")),
         Err(_) if std::env::var_os("BAOHSM_VECTORS_REQUIRED").is_none() => {
@@ -515,4 +521,226 @@ fn rsa_pss_signatures_verify() {
         }
     }
     ran.check("RSA-PSS signatures");
+}
+
+/// An RFC's text without its page breaks: the lines that end and start a
+/// page are dropped.
+fn rfc_lines(name: &str) -> Option<Vec<String>> {
+    let path = vectors_dir().join(name);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) if std::env::var_os("BAOHSM_VECTORS_REQUIRED").is_none() => {
+            std::eprintln!(
+                "{} is missing: run scripts/fetch-vectors.sh",
+                path.display()
+            );
+            return None;
+        }
+        Err(error) => panic!("{}: {error}", path.display()),
+    };
+    Some(
+        text.lines()
+            .map(|line| line.trim_start_matches('\u{c}'))
+            .filter(|line| !line.contains("[Page ") && !line.starts_with("RFC "))
+            .map(String::from)
+            .collect(),
+    )
+}
+
+fn is_hex_line(line: &str) -> bool {
+    let line = line.trim();
+    !line.is_empty() && line.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The hex that starts after `prefix` on `lines[at]` and goes on over the
+/// lines of hex after it, blank lines skipped. Returns it and the index of
+/// the first line that is not part of it.
+fn rfc_hex(lines: &[String], at: usize, prefix: &str) -> (Vec<u8>, usize) {
+    let mut text: String = lines[at]
+        .trim()
+        .strip_prefix(prefix)
+        .unwrap_or("")
+        .trim()
+        .into();
+    let mut next = at + 1;
+    while next < lines.len() && (lines[next].trim().is_empty() || is_hex_line(&lines[next])) {
+        text.push_str(lines[next].trim());
+        next += 1;
+    }
+    // RFC 6979 writes P-521 numbers without their leading zero digit.
+    if text.len() % 2 == 1 {
+        text.insert(0, '0');
+    }
+    (hex(&Value::String(text)), next)
+}
+
+/// RFC 6979's ECDSA examples on P-384 and P-521 (A.2.6 and A.2.7): the
+/// public key the token works out from the private key, and each signature,
+/// deterministic by RFC 6979, made in software and through the engine glue.
+#[test]
+fn rfc6979_ecdsa() {
+    use sha2::{Sha224, Sha256, Sha384, Sha512};
+    let Some(lines) = rfc_lines("rfc6979.txt") else {
+        return;
+    };
+    let mut ran = Ran::default();
+    let mut verified = 0;
+    for (heading, kind, field, own_hash) in [
+        ("A.2.6.  ECDSA, 384 Bits", KeyKind::EcP384, 48, "SHA-384"),
+        ("A.2.7.  ECDSA, 521 Bits", KeyKind::EcP521, 66, "SHA-512"),
+    ] {
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with(heading))
+            .expect(heading);
+        let end = start
+            + 1
+            + lines[start + 1..]
+                .iter()
+                .position(|line| line.starts_with("A."))
+                .expect("a next section");
+        let section = &lines[start..end];
+        let find = |prefix: &str, from: usize| {
+            from + section[from..]
+                .iter()
+                .position(|line| line.trim().starts_with(prefix))
+                .unwrap_or_else(|| panic!("{heading}: {prefix}"))
+        };
+        let pad = |mut bytes: Vec<u8>| {
+            while bytes.len() > field && bytes[0] == 0 {
+                bytes.remove(0);
+            }
+            let mut padded = std::vec![0; field - bytes.len()];
+            padded.extend(bytes);
+            padded
+        };
+        let (x, _) = rfc_hex(section, find("x = ", 0), "x = ");
+        let (ux, _) = rfc_hex(section, find("Ux = ", 0), "Ux = ");
+        let (uy, _) = rfc_hex(section, find("Uy = ", 0), "Uy = ");
+        let key = pad(x);
+        let mut public = std::vec![4];
+        public.extend(pad(ux));
+        public.extend(pad(uy));
+        assert_eq!(
+            crate::objects::public_part(kind, &key).as_deref(),
+            Some(&public[..]),
+            "{heading}: public key"
+        );
+        for engine in ENGINES {
+            let mut rng = TestRng::with_engine(b"rfc6979 public", engine);
+            assert_eq!(
+                crate::objects::public_part_on(kind, &key, &mut rng).as_deref(),
+                Some(&public[..]),
+                "{heading}: public key ({engine:?})"
+            );
+        }
+        let mut at = find("Signatures:", 0);
+        while let Some(found) = section[at..]
+            .iter()
+            .position(|line| line.trim().starts_with("With SHA-"))
+        {
+            let header = section[at + found].trim();
+            let (hash, message) = header
+                .strip_prefix("With ")
+                .and_then(|rest| rest.split_once(", message = \""))
+                .expect("a signature header");
+            let message = message.trim_end_matches("\":").as_bytes();
+            let digest = match hash {
+                "SHA-1" => sha1::Sha1::digest(message).to_vec(),
+                "SHA-224" => Sha224::digest(message).to_vec(),
+                "SHA-256" => Sha256::digest(message).to_vec(),
+                "SHA-384" => Sha384::digest(message).to_vec(),
+                "SHA-512" => Sha512::digest(message).to_vec(),
+                other => panic!("hash {other}"),
+            };
+            let (r, next) = rfc_hex(section, find("r = ", at + found), "r = ");
+            let (s, next) = rfc_hex(section, next, "s = ");
+            let expected = [pad(r), pad(s)].concat();
+            for engine in ENGINES {
+                let mut rng = TestRng::with_engine(b"rfc6979", engine);
+                let signature = ecdsa_sign(kind, &key, &public, &digest, &mut rng);
+                if hash == own_hash {
+                    assert_eq!(
+                        signature.as_deref(),
+                        Ok(&expected[..]),
+                        "{heading}: {header} ({engine:?})"
+                    );
+                } else {
+                    // RFC 6979 draws k with the message's hash; the token,
+                    // as the ecdsa crate does, with the curve's. So k
+                    // differs, and the signature must only verify.
+                    let signature = signature.expect("a signature");
+                    assert!(
+                        super::tests::verifies(kind, &public, &digest, &signature),
+                        "{heading}: {header} ({engine:?})"
+                    );
+                }
+            }
+            if hash == own_hash {
+                ran.valid += 1;
+            } else {
+                verified += 1;
+            }
+            at = next;
+        }
+    }
+    std::eprintln!("RFC 6979 ECDSA: {verified} with another hash, verified");
+    ran.check("RFC 6979 ECDSA");
+}
+
+/// RFC 8032's Ed25519 test vectors (7.1): public keys and signatures.
+#[test]
+fn rfc8032_ed25519() {
+    let Some(lines) = rfc_lines("rfc8032.txt") else {
+        return;
+    };
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("7.1.  Test Vectors for Ed25519"))
+        .expect("section 7.1");
+    let end = lines
+        .iter()
+        .position(|line| line.starts_with("7.2.  "))
+        .expect("section 7.2");
+    let section = &lines[start..end];
+    let mut ran = Ran::default();
+    let tests = section
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.trim().starts_with("-----TEST"))
+        .map(|(at, _)| at);
+    for at in tests {
+        let name = section[at].trim();
+        let field = |label: &str| {
+            let found = at
+                + section[at..]
+                    .iter()
+                    .position(|line| line.trim().starts_with(label))
+                    .unwrap_or_else(|| panic!("{name}: {label}"));
+            rfc_hex(section, found, section[found].trim()).0
+        };
+        let secret = field("SECRET KEY:");
+        let public = field("PUBLIC KEY:");
+        let message = field("MESSAGE (length");
+        let signature = field("SIGNATURE:");
+        let stated: usize = section[at..]
+            .iter()
+            .find_map(|line| line.trim().strip_prefix("MESSAGE (length "))
+            .and_then(|rest| rest.split_once(' '))
+            .and_then(|(len, _)| len.parse().ok())
+            .expect("a message length");
+        assert_eq!(message.len(), stated, "{name}: message length");
+        assert_eq!(
+            ed25519_public(&secret).as_deref(),
+            Some(&public[..]),
+            "{name}"
+        );
+        assert_eq!(
+            ed25519_sign(&secret, &message).as_deref(),
+            Ok(&signature[..]),
+            "{name}"
+        );
+        ran.valid += 1;
+    }
+    ran.check("RFC 8032 Ed25519");
 }
