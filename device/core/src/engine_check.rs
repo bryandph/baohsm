@@ -484,10 +484,12 @@ macro_rules! curve_rounds {
                 let key = scalar(inputs);
                 let public = key.public_key().to_sec1_point(false);
                 let digest = inputs.bytes(48);
+                let mask = scalar(inputs);
                 let signed = ecdsa_engine::sign::<$curve::$Curve>(
                     &key.to_nonzero_scalar(),
                     &digest,
                     public.as_bytes(),
+                    &mask.to_nonzero_scalar(),
                     |point, k| match point {
                         None => engine.base_mul(kind, k),
                         Some(point) => engine.point_mul(kind, point, k),

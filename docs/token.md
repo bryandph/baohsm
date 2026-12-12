@@ -167,10 +167,9 @@ standard input, and finds the device as the PKCS#11 module does.
 
 ## SECURITY CONSIDERATIONS
 
-- ECDSA's multiplication of the base point by the nonce on the chip's engine takes
-  a time that depends on the nonce, by up to about 17 µs in 9 ms. It follows
-  neither the nonce's length nor its weight; see TIMING in
-  [security.md](security.md).
+- The chip's engine multiplies by a scalar in a time that depends on the scalar.
+  ECDSA signing therefore never gives it the nonce, only two random shares of it;
+  see ECDSA and TIMING in [security.md](security.md).
 - The PIN key is one HKDF step with no work factor. A short PIN falls quickly to
   anyone who has the device secret.
 - Each login attempt raises a one-way counter and each successful one writes the
@@ -193,9 +192,9 @@ standard input, and finds the device as the PKCS#11 module does.
 - The cryptography is from RustCrypto; [security.md](security.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.
-- RSA private operations, and the nonce times the base point in ECDSA signing, run
-  on the chip's public-key engine, with padding, blinding and checks written for
-  this project and reviewed by no one else. The engine's power
+- RSA private operations, and the base point times shares of the nonce in ECDSA
+  signing, run on the chip's public-key engine, with padding, blinding and checks
+  written for this project and reviewed by no one else. The engine's power
   behaviour is not known, nor what it keeps inside between operations; the operands
   it is given are zeroed after each one.
 - AES-GCM's counter mode runs on the chip's AES engine, whose keystream is not

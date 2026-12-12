@@ -14,6 +14,11 @@ primality screening in RSA key generation and the point multiplication in ECDSA
 signing use the chip's public-key engine, and the counter mode of AES-GCM its AES
 engine; everything else is software, the public key of a new EC key included.
 
+ECDSA signing was measured again on 2026-12-12, 20 rounds, once the nonce was split
+into two random shares, each multiplied on the engine (see ECDSA in
+[security.md](security.md)). The split adds one multiplication: before it, signing
+took 49.3 ms on P-384 and 95.9 ms on P-521.
+
 | operation | n | min | median | max | throughput |
 |---|---|---|---|---|---|
 | random, 32 bytes | 10 | 412 µs | 433 µs | 503 µs | 72.2 KiB/s |
@@ -25,9 +30,9 @@ engine; everything else is software, the public key of a new EC key included.
 | AES-GCM encrypt, 1 KiB | 10 | 3.9 ms | 4.0 ms | 4.0 ms | 252.9 KiB/s |
 | AES-GCM encrypt, 12 KiB | 10 | 24.6 ms | 24.6 ms | 24.7 ms | 487.8 KiB/s |
 | P-384 key generation | 3 | 153.7 ms | 153.8 ms | 153.8 ms |  |
-| P-384 ECDSA sign, 1 KiB | 10 | 49.2 ms | 49.3 ms | 49.4 ms |  |
+| P-384 ECDSA sign, 1 KiB | 20 | 63.3 ms | 63.4 ms | 67.8 ms |  |
 | P-521 key generation | 3 | 319.1 ms | 319.2 ms | 323.4 ms |  |
-| P-521 ECDSA sign, 1 KiB | 10 | 95.9 ms | 95.9 ms | 96.0 ms |  |
+| P-521 ECDSA sign, 1 KiB | 20 | 125.5 ms | 125.6 ms | 130.1 ms |  |
 | RSA-3072 key generation | 3 | 4.70 s | 5.72 s | 5.82 s |  |
 | RSA-3072 PKCS#1 v1.5 sign, SHA-256 | 10 | 83.0 ms | 83.1 ms | 83.2 ms |  |
 | RSA-3072 PSS sign, SHA-256 | 10 | 83.5 ms | 83.5 ms | 83.6 ms |  |

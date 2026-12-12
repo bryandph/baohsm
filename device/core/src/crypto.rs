@@ -193,7 +193,7 @@ const MAX_DIGEST_LEN: usize = 64;
 /// `public`, the key's stored public key, before it is returned. If it does
 /// not verify, the engine is not used for the curve again and the signature
 /// is made in software.
-pub fn ecdsa_sign<E: ModExp + ?Sized>(
+pub fn ecdsa_sign<E: TryCryptoRng + ModExp + ?Sized>(
     kind: KeyKind,
     key: &[u8],
     public: &[u8],
@@ -210,11 +210,17 @@ pub fn ecdsa_sign<E: ModExp + ?Sized>(
             // A SecretKey, unlike a SigningKey, does not work out its
             // public key, a multiplication as slow as signing in software.
             let key = p384::SecretKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
-            let signed = use_engine.then(|| {
+            // The random share the nonce is split by. Without one the
+            // signature is made in software, which needs none.
+            let mask = use_engine
+                .then(|| ecdsa_engine::random_share::<p384::NistP384>(engine))
+                .flatten();
+            let signed = mask.map(|mask| {
                 ecdsa_engine::sign::<p384::NistP384>(
                     &key.to_nonzero_scalar(),
                     digest,
                     public,
+                    &mask,
                     |point, k| match point {
                         None => engine.base_mul(kind, k),
                         Some(point) => engine.point_mul(kind, point, k),
@@ -237,11 +243,17 @@ pub fn ecdsa_sign<E: ModExp + ?Sized>(
             // A SecretKey, unlike a SigningKey, does not work out its
             // public key, a multiplication as slow as signing in software.
             let key = p521::SecretKey::from_slice(key).map_err(|_| ErrorCode::Device)?;
-            let signed = use_engine.then(|| {
+            // The random share the nonce is split by. Without one the
+            // signature is made in software, which needs none.
+            let mask = use_engine
+                .then(|| ecdsa_engine::random_share::<p521::NistP521>(engine))
+                .flatten();
+            let signed = mask.map(|mask| {
                 ecdsa_engine::sign::<p521::NistP521>(
                     &key.to_nonzero_scalar(),
                     digest,
                     public,
+                    &mask,
                     |point, k| match point {
                         None => engine.base_mul(kind, k),
                         Some(point) => engine.point_mul(kind, point, k),
@@ -995,8 +1007,8 @@ mod tests {
         );
     }
 
-    /// The engine path makes the very signature software makes, verified on
-    /// the engine with k·G, u1·G and u2·Q. A failing engine, or one that
+    /// The engine path makes the very signature software makes, with k·G
+    /// split into two shares, and verified on the engine with u1·G and u2·Q. A failing engine, or one that
     /// gives a point off the curve, falls back to software; one that gives
     /// the wrong point on the curve is caught by the verification, falls
     /// back and is not used again.
@@ -1025,7 +1037,7 @@ mod tests {
                     assert_eq!(signed, software);
                     assert!(verifies(kind, &public, &digest, &signed));
                     let calls = match engine {
-                        Engine::Working | Engine::Misplaced => 3,
+                        Engine::Working | Engine::Misplaced => 4,
                         _ => 1,
                     };
                     assert_eq!(rng.2, calls);
@@ -1843,11 +1855,11 @@ mod tests {
                 &mut |_| lines += 1,
             );
             let names: Vec<_> = found.iter().map(|m| m.name.as_str()).collect();
-            // Three PIN checks, then AES-GCM and two curves on each path, four
+            // Three PIN checks, then AES-GCM and two curves on each path, five
             // nonce tests for each curve on the engine, then RSA.
-            assert_eq!(found.len(), 18, "{names:?}");
-            assert_eq!(lines, 18);
-            assert!(names[17].starts_with("RSA-3072"), "{names:?}");
+            assert_eq!(found.len(), 20, "{names:?}");
+            assert_eq!(lines, 20);
+            assert!(names[19].starts_with("RSA-3072"), "{names:?}");
             for m in &found {
                 assert_eq!(
                     m.counts[0] + m.counts[1],
