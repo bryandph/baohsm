@@ -9,6 +9,8 @@ publish.workspace = true
 [features]
 # An in-memory key store that keeps nothing secret, for the emulator and tests.
 emulation = []
+# A check of the platform's engines against software, for a board image.
+engine-check = []
 # The loop that answers requests on a byte stream.
 std = ["baohsm-proto/std"]
 # Hooks for the fuzz targets in fuzz/: never for a device build.

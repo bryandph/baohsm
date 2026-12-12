@@ -53,7 +53,9 @@ fn x_scalar<C: EcdsaCurve + CurveArithmetic>(x: &[u8]) -> Scalar<C> {
 }
 
 /// k + n or k + 2n, whichever is one bit longer than n, big-endian.
-fn fixed_length<C: EcdsaCurve + CurveArithmetic>(k: &NonZeroScalar<C>) -> Zeroizing<Vec<u8>> {
+pub(crate) fn fixed_length<C: EcdsaCurve + CurveArithmetic>(
+    k: &NonZeroScalar<C>,
+) -> Zeroizing<Vec<u8>> {
     let bits = C::ORDER.as_ref().bit_width_vartime();
     let width = (bits + 2).next_multiple_of(64);
     let n = C::ORDER.as_ref().to_be_bytes();

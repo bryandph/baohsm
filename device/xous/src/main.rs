@@ -167,10 +167,13 @@ fn bring_up() {
     pke::bench::run();
     #[cfg(feature = "soft-bench")]
     soft_bench::run();
+    #[cfg(feature = "engine-check")]
+    engine_check(&names);
     #[cfg(all(
         feature = "self-test",
         not(feature = "pke-bench"),
-        not(feature = "soft-bench")
+        not(feature = "soft-bench"),
+        not(feature = "engine-check")
     ))]
     self_test(&names);
     let trace = TRACE.lock().map(|trace| trace.clone()).unwrap_or_default();
@@ -187,6 +190,31 @@ fn bring_up() {
         .unwrap()
         .reboot(true)
         .unwrap();
+}
+
+/// Compares the chip's engines with software on random inputs and logs what
+/// disagreed. The last line says whether everything agreed.
+#[cfg(feature = "engine-check")]
+fn engine_check(names: &xous_names::XousNames) {
+    use baohsm_core::engine_check::{Rounds, run_on};
+    use std::time::Instant;
+
+    let rounds = Rounds {
+        mod_exp: 6,
+        rsa: 4,
+        curves: 16,
+        aes: 4,
+    };
+    let mut chip = platform::Chip::new(names);
+    let start = Instant::now();
+    let report = run_on(&mut chip, rounds, &mut |line| log::info!("{line}"));
+    log::info!(
+        "engine check {}: {} compared, {} disagreed, {:?}",
+        if report.passed() { "passed" } else { "FAILED" },
+        report.compared,
+        report.disagreed,
+        start.elapsed()
+    );
 }
 
 /// Sends a fixed list of requests to the device logic, with keys held in

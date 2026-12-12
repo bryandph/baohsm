@@ -18,6 +18,8 @@ mod crypto;
 mod ecdsa_engine;
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing;
+#[cfg(any(test, feature = "engine-check"))]
+pub mod engine_check;
 #[cfg(test)]
 mod model;
 mod objects;
