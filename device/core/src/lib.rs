@@ -136,6 +136,12 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
         }
     }
 
+    /// Gives back the key store, as power-off would leave it. Whoever was
+    /// logged in and anything under way are gone.
+    pub fn into_keystore(self) -> K {
+        self.keystore
+    }
+
     /// The link to the host closed. Whoever was logged in no longer is.
     pub fn link_closed(&mut self) {
         self.end_login();

@@ -290,6 +290,7 @@ request:
 - `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
   Linux and macOS;
 - the Kani proofs in `proto` and `device/core` (see VERIFICATION);
+- each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
 - `nix run .#interop` and one round of `nix run .#bench`, both against the emulator;
 - `nix build .#uf2 .#uf2-oem-test`, kept as an artifact for 14 days;
@@ -330,6 +331,24 @@ cargo kani -p baohsm-core [--harness tries::proofs]
 
 On macOS Kani's CBMC preprocesses with `gcc`; a `gcc` on `PATH` that is a real
 clang, such as nixpkgs' `clang`, works where the `xcrun` shims hang.
+
+`fuzz/` holds [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for what
+the device reads from the host: `frame` decodes a frame off the wire, `reassembler`
+joins frames in any order, `request` decodes a request body, `round_trip` sends a
+message of up to 16 KiB through COBS and frames and back, and `handle` sends request
+bodies, restarts and closed links to a token with PINs, keys and a backup passphrase.
+Each checks that nothing panics and that what is read writes back the same. They build
+on stable Rust without a sanitizer; the crate is outside the workspace. `handle` does not
+make RSA keys, which take most of a second each. `fuzz/seeds` is written by
+`cargo run --example seeds`; what a run adds goes to `fuzz/corpus`, which is not kept.
+In the shell, in `fuzz/`:
+
+```sh
+cargo fuzz run --sanitizer none -O handle corpus/handle seeds/handle -- -max_total_time=3600 -max_len=20000
+```
+
+An input that fails is saved in `fuzz/artifacts/TARGET/`; run the target on that file
+alone to see it again.
 
 ## RELEASES
 

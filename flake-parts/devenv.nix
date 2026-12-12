@@ -49,6 +49,7 @@
         pkg-config
         cargo-nextest
         cargo-audit
+        cargo-fuzz
         nixd
         config.treefmt.build.wrapper
       ];
@@ -109,8 +110,15 @@
         statix.enable = true;
         deadnix.enable = true;
         detect-private-keys.enable = true;
-        end-of-file-fixer.enable = true;
-        trim-trailing-whitespace.enable = true;
+        # The fuzz seeds are binary, however much some look like text.
+        end-of-file-fixer = {
+          enable = true;
+          excludes = ["^fuzz/seeds/"];
+        };
+        trim-trailing-whitespace = {
+          enable = true;
+          excludes = ["^fuzz/seeds/"];
+        };
         check-merge-conflicts.enable = true;
         treefmt = {
           enable = true;
