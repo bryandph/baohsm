@@ -27,8 +27,39 @@ use rsa::rand_core::TryCryptoRng;
 use sha2::Digest;
 use zeroize::Zeroizing;
 
-/// No engine: everything is done in software.
+/// No engine: everything is done in software. It has no randomness either:
+/// every draw fails, which the ECDSA glue answers by signing in software.
 pub struct NoEngine;
+
+/// A draw from [`NoEngine`], which has no randomness.
+#[derive(Debug)]
+pub struct NoRandomness;
+
+impl core::fmt::Display for NoRandomness {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("no randomness")
+    }
+}
+
+impl core::error::Error for NoRandomness {}
+
+impl rsa::rand_core::TryRng for NoEngine {
+    type Error = NoRandomness;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Err(NoRandomness)
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Err(NoRandomness)
+    }
+
+    fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
+        Err(NoRandomness)
+    }
+}
+
+impl TryCryptoRng for NoEngine {}
 
 impl ModExp for NoEngine {
     fn has_mod_exp(&self) -> bool {

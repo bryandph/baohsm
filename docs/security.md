@@ -113,17 +113,22 @@ Signing on P-384 and P-521 multiplies the base point by the nonce on the engine
 signature are worked out in software with the ecdsa crate's own arithmetic, so the
 signature is the one software makes.
 
-- The engine is given k + n or k + 2n, whichever is one bit longer than the group
-  order n, so its time is the same for every nonce. The nonce, which is secret,
-  passes through the engine.
-- The point it returns must lie on the curve, or the signature is made in software.
+- The engine never sees the nonce k. For each signature a random k1 is drawn from
+  the chip's generator, and k·G is worked out as k1·G + (k − k1)·G: each share is
+  multiplied on the engine and the two points are added in software. Each share
+  alone is uniform and unrelated to k, so the engine's time, which depends on its
+  scalar (see TIMING), says nothing of the nonce. If no random share can be drawn,
+  the signature is made in software.
+- Each share is given as s + n or s + 2n, whichever is one bit longer than the
+  group order n, so its length does not show either.
+- The points it returns must lie on the curve, or the signature is made in software.
 - A point on the curve can still be the wrong one, and two signatures of one digest
   with the same nonce but different r give away the key. So every signature is
   verified against the key's stored public key before it is returned: u1·G and u2·Q
   are worked out on the engine too, with scalars unrelated to the nonce, and added
   in software. A signature that does not verify is made again in software, and the
-  engine is not used for curves until the device restarts. This costs two more
-  multiplications per signature.
+  engine is not used for curves until the device restarts. With the second share,
+  this makes four multiplications per signature on the engine.
 
 A new EC key's public key is worked out in software. That is the public key
 the world is told, and the engine's answer could only be checked to lie on the
@@ -186,6 +191,12 @@ On the chip, in cycles (means of each class, then t):
 | P-521 nonce times G, engine | fixed nonce A, fixed nonce B | 8,685,261, 8,691,106 | -121.59 |
 | P-521 nonce times G, engine | few bits set, many | 8,688,492, 8,688,230 | 2.10 |
 | P-521 nonce times G, engine | top byte zero, random | 8,688,525, 8,688,058 | 3.74 |
+| P-384 nonce, split into random shares | fixed nonce A, fixed nonce B | 9,003,870, 9,004,025 | -2.16 |
+| P-521 nonce, split into random shares | fixed nonce A, fixed nonce B | 19,200,951, 19,201,189 | -0.86 |
+
+The last two rows are what signing does since the nonce is split (see ECDSA), from
+a second run of the whole set on the same board, in which nothing else differed
+either. The rows above them time the engine's own multiplication by the nonce.
 
 The right PIN takes 18,000 cycles longer than a wrong one, since it unseals the
 token key; the answer says which it was anyway.
@@ -213,18 +224,19 @@ no difference, and RSA on the chip showed none. RSA through the link came out at
 t 4.59, just over the threshold, for 48 µs in 86 ms; on the chip, with the modulus
 reloaded and blinding kept for each key, it did not.
 
-Known limit: the public-key engine's multiplication of the base point takes a time
-that depends on the nonce. Two fixed nonces differ by about 4,900 cycles (14 µs) on
-P-384 and 5,800 (17 µs) on P-521, about 0.1% of the multiplication. The difference
-follows neither how many bits are set nor whether the nonce is short, which is the
-property published lattice attacks on ECDSA nonces (Minerva, TPM-Fail) use, and
-which sending k + n or k + 2n, one bit longer than n, is there to hide. What it does
-follow is not known: the engine is not in the published RTL. Through the link it is
-about a sixth of the call-to-call variation of one signature, and was not seen in
-`C_Sign` with random digests. Splitting the nonce into two random shares, each
-multiplied on the engine and the points added in software, would remove the
-dependence at the cost of a second multiplication; it is not done. The software
-path, used when the engine is absent or fails, showed no difference.
+The engine's own multiplication of the base point takes a time that depends on
+its scalar. Two fixed nonces differ by about 4,900 cycles (14 µs) on P-384 and
+5,800 (17 µs) on P-521, about 0.1% of the multiplication. The difference follows
+neither how many bits are set nor whether the nonce is short, which is the property
+published lattice attacks on ECDSA nonces (Minerva, TPM-Fail) use, and which
+sending s + n or s + 2n, one bit longer than n, is there to hide. What it does
+follow is not known: the engine is not in the published RTL. So signing no longer
+gives the engine the nonce: it multiplies two random shares of it and adds the
+points in software, and with the nonce split, two fixed nonces take the same time.
+The split costs one more multiplication: `C_Sign` takes 63.4 ms on P-384 and
+125.6 ms on P-521, against 49.3 ms and 95.9 ms before (see
+[benchmark.md](benchmark.md)). The software path, used when the engine is absent or
+fails, showed no difference.
 
 ## SEE ALSO
 

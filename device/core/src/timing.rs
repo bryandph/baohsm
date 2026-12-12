@@ -425,7 +425,7 @@ fn ec_key(kind: KeyKind, inputs: &mut Inputs) -> (Zeroizing<Vec<u8>>, Vec<u8>) {
 /// ECDSA signing with key A (class 0) against key B (class 1), each with
 /// random digests, so that the classes differ only in the private key; the
 /// signature the engine path verifies is random in both.
-fn ecdsa<E: ModExp + ?Sized>(
+fn ecdsa<E: rsa::rand_core::TryCryptoRng + ModExp + ?Sized>(
     engine: &mut E,
     kind: KeyKind,
     path: &str,
@@ -516,7 +516,7 @@ fn nonce<E: ModExp + ?Sized>(
         rounds,
         inputs,
         clock,
-        None,
+        Some(ENGINE_OWN),
         &mut |class, inputs, clock| {
             let k = if class == 0 {
                 fixed[0].clone()
@@ -533,7 +533,7 @@ fn nonce<E: ModExp + ?Sized>(
         rounds,
         inputs,
         clock,
-        None,
+        Some(ENGINE_OWN),
         &mut |class, _, clock| base_mul(&fixed[class], clock),
     ));
     found.push(measure(
@@ -566,7 +566,77 @@ fn nonce<E: ModExp + ?Sized>(
             base_mul(&k, clock)
         },
     ));
+    // What signing does: the nonce split by a new random share each time.
+    let fixed = [scalar_bytes(kind, inputs), scalar_bytes(kind, inputs)];
+    found.push(measure(
+        format!("{curve} nonce split into random shares on the engine, fixed nonce A against fixed nonce B"),
+        rounds,
+        inputs,
+        clock,
+        None,
+        &mut |class, inputs, clock| {
+            let mask = scalar_bytes(kind, inputs);
+            split_times(engine, kind, &fixed[class], &mask, clock)
+        },
+    ));
     found
+}
+
+/// Why the engine's own multiplication may differ by nonce.
+const ENGINE_OWN: &str = "the engine's own time; signing splits the nonce";
+
+/// A random nonzero scalar on `kind`'s curve, big-endian.
+fn scalar_bytes(kind: KeyKind, inputs: &mut Inputs) -> Zeroizing<Vec<u8>> {
+    loop {
+        let mut bytes = Zeroizing::new(inputs.bytes(objects::secret_len(kind)));
+        let valid = match kind {
+            KeyKind::EcP384 => p384::NonZeroScalar::try_from(&bytes[..]).is_ok(),
+            _ => {
+                bytes[0] &= 1;
+                p521::NonZeroScalar::try_from(&bytes[..]).is_ok()
+            }
+        };
+        if valid {
+            return bytes;
+        }
+    }
+}
+
+/// The time to work out `k`·G as signing does, split by `mask`.
+fn split_times<E: ModExp + ?Sized>(
+    engine: &mut E,
+    kind: KeyKind,
+    k: &[u8],
+    mask: &[u8],
+    clock: &mut dyn Clock,
+) -> u64 {
+    let mut base_mul = |k: &[u8]| engine.base_mul(kind, k);
+    match kind {
+        KeyKind::EcP384 => {
+            let k = p384::NonZeroScalar::try_from(k).expect("a scalar");
+            let mask = p384::NonZeroScalar::try_from(mask).expect("a scalar");
+            time(clock, || {
+                ecdsa_engine::split_base_point_times::<p384::NistP384>(
+                    &k,
+                    &mask,
+                    &mut base_mul,
+                    &|point| p384::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            })
+        }
+        _ => {
+            let k = p521::NonZeroScalar::try_from(k).expect("a scalar");
+            let mask = p521::NonZeroScalar::try_from(mask).expect("a scalar");
+            time(clock, || {
+                ecdsa_engine::split_base_point_times::<p521::NistP521>(
+                    &k,
+                    &mask,
+                    &mut base_mul,
+                    &|point| p521::PublicKey::from_sec1_bytes(point).is_ok(),
+                )
+            })
+        }
+    }
 }
 
 /// Blinded RSA-3072 PKCS#1 v1.5 signing on the engine, with key A (class 0)
