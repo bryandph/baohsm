@@ -231,6 +231,10 @@ This work is built on the shoulders of giants. With all respect to the authors o
 * [trussed](https://github.com/trussed-dev/trussed): separation of key handles from key
   material.
 * [tkey-libs](https://github.com/tillitis/tkey-libs): framing over USB serial.
+* [daric-sdk](https://github.com/crossbar-inc/daric-sdk), Crossbar's C SDK for the
+  Baochip-1x: how to drive the chip's public-key and AES engines.
+* [xous-core](https://github.com/betrusted-io/xous-core): the operating system the
+  device runs on, and a first Rust driver for the public-key engine.
 
 ## SEE ALSO
 
@@ -241,4 +245,5 @@ This work is built on the shoulders of giants. With all respect to the authors o
 
 ## LICENSE
 
-Apache-2.0.
+Apache-2.0. [LICENSE.md](LICENSE.md) lists the code here that is derived from other
+projects, and their licenses.
