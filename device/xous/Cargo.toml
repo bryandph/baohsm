@@ -12,7 +12,8 @@ publish = false
 # That revision is on the `baohsm-dabao` branch of our fork: upstream `dev`
 # plus three fixes to the USB serial service, open upstream as pull requests
 # 1031, 1032 and 1034, a fix to getrandom's TRNG buffer, the OEM collateral
-# keystore change, and clock operations for the public-key engine. Go back to
+# keystore change, clock operations for the public-key engine, and zeroing of
+# serial data in the USB service. Go back to
 # upstream once the fixes are merged; the keystore change stays ours.
 [workspace]
 
@@ -52,15 +53,15 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
-bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8" }
-bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
+bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16" }
+bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16", features = [
   "board-dabao",
 ] }
-keystore = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
+keystore = { git = "https://github.com/bryandph/xous-core", rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16", features = [
   "board-dabao",
   "bao1x",
 ] }
-usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8", features = [
+usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16", features = [
   "board-dabao",
   "bao1x",
 ] }
@@ -90,11 +91,11 @@ pke-bench = [
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]
 git = "https://github.com/bryandph/xous-core"
-rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
+rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16"
 
 [patch.crates-io.xous]
 git = "https://github.com/bryandph/xous-core"
-rev = "93b7f1d18b4d4a0ad1f9352dff82d60cbb4de6f8"
+rev = "f4bcfcaa7929f43457ec1c72d9e8159b9458aa16"
 
 [profile.release]
 opt-level = "s"

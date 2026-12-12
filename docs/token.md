@@ -167,8 +167,9 @@ standard input, and finds the device as the PKCS#11 module does.
   the speed of one Argon2id run each, no faster than offline.
 - Damaged key records are reused silently. PINs, passphrases and the token state
   are zeroed once used, and so is every buffer of this firmware that a request
-  passes through on its way in. The USB service in Xous keeps its own copy of what
-  arrived until it is overwritten.
+  passes through on its way in, including the USB service's in Xous (on the fork's
+  `baohsm-dabao` branch). The usbd-serial crate's own packet buffer and the USB
+  controller keep the last bytes received until they are overwritten.
 - The cryptography is from RustCrypto; [README.md](../README.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.
