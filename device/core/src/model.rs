@@ -100,6 +100,9 @@ enum Step {
     Send(Request),
     /// Power off and on. Storage stays; nothing else does.
     Restart,
+    /// The host goes away: the login ends, and with it whatever was under
+    /// way.
+    LinkClosed,
     /// Raise the user's newest counter far enough to lock the user's PIN,
     /// as wear towards the counter's limit would.
     WearUser,
@@ -699,6 +702,10 @@ impl Sut {
                     core::mem::replace(&mut self.hsm, Hsm::new(platform(), MemoryKeyStore::new()));
                 self.hsm = Hsm::new(platform(), old.keystore);
             }
+            Step::LinkClosed => {
+                self.model.end_login();
+                self.hsm.link_closed();
+            }
             Step::WearUser => {
                 self.model.wear_user();
                 let keystore = &mut self.hsm.keystore;
@@ -837,7 +844,7 @@ impl Model {
             Step::Send(request) => {
                 self.step(request);
             }
-            Step::Restart => self.end_login(),
+            Step::Restart | Step::LinkClosed => self.end_login(),
             Step::WearUser => self.wear_user(),
             Step::Export => {
                 self.export();
@@ -1065,6 +1072,7 @@ fn step(model: &Model) -> BoxedStrategy<Step> {
         keys => key_request(&handles).prop_map(Step::Send),
         other => other_request(model, &handles).prop_map(Step::Send),
         1 => Just(Step::Restart),
+        2 => Just(Step::LinkClosed),
         1 => Just(Step::WearUser),
         backup => Just(Step::Export),
         backup => prop_oneof![3 => Just(choice), 1 => 0usize..3].prop_map(Step::Import),
