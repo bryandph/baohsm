@@ -205,6 +205,7 @@ pub trait KeyStore {
 /// checksum is there so that altered or misplaced blobs are rejected, as a
 /// real key store would reject them.
 #[cfg(any(test, feature = "emulation"))]
+#[derive(Clone)]
 pub struct MemoryKeyStore {
     slots: Vec<[u8; 32]>,
     counters: Vec<u32>,

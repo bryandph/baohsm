@@ -21,7 +21,7 @@ const SLOT_LEN: usize = 32;
 const COPY_LEN: usize = COPY_SLOTS * SLOT_LEN;
 const LEN_PREFIX: usize = 2;
 const SEQUENCE_LEN: usize = 4;
-const DOMAIN: &str = "baohsm.token-state.v3";
+pub(crate) const DOMAIN: &str = "baohsm.token-state.v3";
 
 /// Slots this module owns, starting at slot zero.
 pub const SLOTS_USED: usize = 2 * COPY_SLOTS;
