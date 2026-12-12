@@ -645,8 +645,11 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 if kind == KeyKind::EcP521 {
                     secret[0] &= 1;
                 }
-                public =
-                    objects::public_part_on(kind, &secret, &mut PlatformRng(&mut self.platform));
+                // In software, not on the engine: this is the public key
+                // the world is told, and the engine's answer could only be
+                // checked to lie on the curve. A wrong one would be a
+                // multiple of the base point by a number close to the key.
+                public = objects::public_part(kind, &secret);
                 if public.is_some() {
                     break;
                 }
