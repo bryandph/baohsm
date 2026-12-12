@@ -24,6 +24,8 @@
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
+use zeroize::Zeroize;
+
 use utra::pke as reg;
 use utralib::{CSR, utra};
 
@@ -430,6 +432,31 @@ impl Pke {
             && self
                 .aes_ctr(&key, &counter, &plaintext)
                 .is_some_and(|out| out[..] == ciphertext[..])
+            && self.aes_chunks_follow_on(&key, &counter)
+    }
+
+    /// Whether a message longer than the 256 bytes the engine takes at once
+    /// gets one unbroken keystream. The known answers above fit in one
+    /// piece. Were the counter to start again with each piece, the
+    /// keystream would repeat inside a message, which gives the plaintext
+    /// away. So three pieces' worth, the last one short, is compared block
+    /// by block with what the engine gives for each block's own counter,
+    /// asked for alone.
+    fn aes_chunks_follow_on(&mut self, key: &[u8; 32], counter: &[u8; 16]) -> bool {
+        const LEN: usize = 2 * crate::aes_engine::CHUNK + 40;
+        let Some(whole) = self.aes_ctr(key, counter, &[0; LEN]) else {
+            return false;
+        };
+        if whole.len() != LEN {
+            return false;
+        }
+        let start = u32::from_be_bytes([counter[12], counter[13], counter[14], counter[15]]);
+        whole.chunks(16).enumerate().all(|(i, block)| {
+            let mut own = *counter;
+            own[12..].copy_from_slice(&start.wrapping_add(i as u32).to_be_bytes());
+            self.aes_ctr(key, &own, &[0; 16])
+                .is_some_and(|alone| alone[..block.len()] == *block)
+        })
     }
 
     /// `data` XORed with the AES-256 keystream from `counter`, GCM's way,
@@ -537,14 +564,16 @@ impl Pke {
         exponent: &[u8],
     ) -> Option<zeroize::Zeroizing<Vec<u8>>> {
         use zeroize::Zeroizing;
-        let n = words(modulus);
+        // The modulus is secret while a key is being made: it is then a
+        // candidate prime.
+        let n = Zeroizing::new(words(modulus));
         let x = Zeroizing::new(words(base));
         let e = Zeroizing::new(words(exponent));
         if x.len() > n.len() || e.is_empty() || e.len() > PKB_WORDS {
             return None;
         }
         let mut out = Zeroizing::new(vec![0u32; n.len()]);
-        let result = if self.loaded == n {
+        let result = if self.loaded == *n {
             Ok(())
         } else {
             self.init(&n)
@@ -554,7 +583,7 @@ impl Pke {
         if let Err(e) = result {
             log::error!("public-key engine: {e:?}");
             self.recover();
-            self.loaded.clear();
+            self.loaded.zeroize();
             return None;
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(modulus.len()));
@@ -568,7 +597,7 @@ impl Pke {
     /// Replaces the modulus the engine holds with the known answer's, which
     /// is public, and checks that answer. False if the engine got it wrong.
     pub fn forget(&mut self) -> bool {
-        self.loaded.clear();
+        self.loaded.zeroize();
         let good = self.known_answer().unwrap_or(false);
         self.clear();
         if !good {
@@ -637,6 +666,13 @@ impl Pke {
     /// operation: resets the SCE's cores and clears its settings, which are
     /// then put back as they were, with the PKE enabled. The loader set the
     /// FIFO enables for the random number generator, so they matter.
+    ///
+    /// This runs before every modulus and every point multiplication, so
+    /// what it resets matters. In the published RTL (`sce.sv` in
+    /// `baochip/baochip-1x`) the write drives `sceresetn`, which the PKE,
+    /// AES, hash and ALU cores, the DMA and these registers take. The TRNG
+    /// takes the chip's reset, not this one, so the kernel's settings for
+    /// it and its state are left alone.
     pub fn reset_cores(&mut self) -> bool {
         use utra::sce_glbsfr as g;
         let suben = self.glb.r(g::SFR_SUBEN);
@@ -703,7 +739,7 @@ impl Pke {
         {
             return Err(Error::Modulus);
         }
-        self.loaded.clear();
+        self.loaded.zeroize();
         // Measured on a Dabao: without a reset, a modulus loaded after a
         // longer one, or after another of the same length, gives wrong
         // results. Going to a longer one works; with a reset every order does.
@@ -721,7 +757,8 @@ impl Pke {
         self.write(h + bits as usize / 32, &[1, 0]);
         self.run(RSA_INIT)?;
         self.words = n.len();
-        self.loaded = n.to_vec();
+        // Kept in the buffer just zeroed, when it is long enough.
+        self.loaded.extend_from_slice(n);
         Ok(())
     }
 
@@ -747,7 +784,7 @@ impl Pke {
     /// coefficient a, with H = 2^bits after them.
     pub fn ec_init(&mut self, curve: &Curve, mimmcr: u32) -> Result<(), Error> {
         let w = curve.words;
-        self.loaded.clear();
+        self.loaded.zeroize();
         if !self.reset_cores() {
             return Err(Error::Reset);
         }
