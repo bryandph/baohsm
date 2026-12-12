@@ -1,0 +1,96 @@
+# The tests that need no board: the workspace's own tests on Linux and macOS,
+# formatting and Nix lints, the interoperability test and a benchmark round
+# against the emulator, and the board images. See docs/development.md.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: cargo (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: rustfmt
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: test
+        run: cargo test --workspace --locked
+
+  nix-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v18
+        with:
+          name: bph
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: treefmt
+        run: nix build -L .#checks.x86_64-linux.treefmt
+      - name: statix
+        run: nix run --inputs-from . nixpkgs#statix -- check
+      - name: deadnix
+        run: nix run --inputs-from . nixpkgs#deadnix -- --fail
+
+  # The emulator stands in for the board. The OpenBao KMS plugin builds from
+  # source with Go, so the cache matters most here.
+  interop:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v18
+        with:
+          name: bph
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: interop
+        run: nix run -L .#interop
+      - name: bench
+        run: nix run -L .#bench -- --rounds 1 --keygen-rounds 1
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      - uses: cachix/cachix-action@v18
+        with:
+          name: bph
+          authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - name: images
+        run: |
+          nix build -L .#uf2 -o uf2
+          nix build -L .#uf2-oem-test -o uf2-oem-test
+      # Signed with xous-core's public test and developer keys: these images
+      # protect nothing, and are for flashing a development board.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: images-${{ github.sha }}
+          path: |
+            uf2/*.uf2
+            uf2-oem-test/*.uf2
+          retention-days: 14

@@ -282,6 +282,23 @@ told its path load it. `--test` installs each package on Debian 12, Ubuntu 24.04
 AlmaLinux 8 and Fedora and loads the module with `pkcs11-tool`. The maintainer
 field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage.
 
+## CONTINUOUS INTEGRATION
+
+GitHub Actions runs `.github/workflows/ci.yml` on every push to main and every pull
+request:
+
+- `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
+  Linux and macOS;
+- the treefmt flake check, statix and deadnix;
+- `nix run .#interop` and one round of `nix run .#bench`, both against the emulator;
+- `nix build .#uf2 .#uf2-oem-test`, kept as an artifact for 14 days.
+
+`.github/workflows/audit.yml` runs `cargo audit` on both lock files when either
+changes, and weekly. Nix jobs read from the `bph` Cachix cache, and write to it when
+the repository has a `CACHIX_AUTH_TOKEN` secret. Nothing in CI touches a board: the
+interoperability test, the benchmark and `oem-check` on a Dabao are still run by
+hand.
+
 ## SEE ALSO
 
 [README.md](../README.md), [protocol.md](protocol.md), [token.md](token.md),
