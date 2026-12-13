@@ -100,19 +100,21 @@ A Dabao shows two USB serial devices in turn: the boot loader's console, beside
 its update drive, and once `boot` is typed there, the application's port, which is
 the one to name. Windows' own USB serial driver serves both.
 
-`scripts/windows-check.sh`, run from Git Bash, drives the module with OpenSC's
+`scripts/windows-check.ps1`, in PowerShell 7, drives the module with OpenSC's
 `pkcs11-tool.exe` (`winget install OpenSC.OpenSC`) and checks every signature with
-OpenSSL, which must be 3.5 or later for ML-DSA, as Git for Windows' is:
+OpenSSL, which must be 3.5 or later for ML-DSA; Git for Windows' is found where it
+installs it:
 
-```sh
+```powershell
 cargo build -p baohsm-pkcs11 -p baohsm-emu
-bash scripts/windows-check.sh                   # the emulator, a new token
-BAOHSM_PIN=... bash scripts/windows-check.sh --device COM4
+.\scripts\windows-check.ps1                  # the emulator, a new token
+.\scripts\windows-check.ps1 -Device COM4     # the PIN from BAOHSM_PIN, or asked for
 ```
 
 On a board it needs an initialised token and the user PIN, makes its keys under
 labels of its own, and destroys them at the end. It does not try a wrong PIN there,
-which would spend one of the five attempts.
+which would spend one of the five attempts. `Get-Help .\scripts\windows-check.ps1`
+lists its options.
 
 ## INTEROPERABILITY
 
