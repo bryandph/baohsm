@@ -27,14 +27,32 @@ module="${BAOHSM_MODULE:-${BAOHSM_P11TEST_MODULE:-}}"
 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --module) module="$2"; shift 2 ;;
-    --keep) keep=1; shift ;;
-    -h | --help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
+    --module)
+      module="$2"
+      shift 2
+      ;;
+    --keep)
+      keep=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
   esac
 done
-[ -n "$module" ] || { echo "no module: pass --module" >&2; exit 2; }
-[ -f "$module" ] || { echo "no module at $module" >&2; exit 2; }
+[ -n "$module" ] || {
+  echo "no module: pass --module" >&2
+  exit 2
+}
+[ -f "$module" ] || {
+  echo "no module at $module" >&2
+  exit 2
+}
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/baohsm-p11test.XXXXXX")"
 run="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
@@ -53,8 +71,15 @@ unset BAOHSM_DEVICE
 export BAOHSM_SOCKET="$work/emu.sock"
 baohsm-emu "$BAOHSM_SOCKET" 2>"$work/emu.log" &
 emu=$!
-for _ in $(seq 50); do [ -S "$BAOHSM_SOCKET" ] && break; sleep 0.1; done
-[ -S "$BAOHSM_SOCKET" ] || { echo "the emulator did not start" >&2; cat "$work/emu.log" >&2; exit 1; }
+for _ in $(seq 50); do
+  [ -S "$BAOHSM_SOCKET" ] && break
+  sleep 0.1
+done
+[ -S "$BAOHSM_SOCKET" ] || {
+  echo "the emulator did not start" >&2
+  cat "$work/emu.log" >&2
+  exit 1
+}
 
 pin="user-$run"
 so_pin="officer-$run"
@@ -63,7 +88,11 @@ pkcs11-tool --module "$module" --login --login-type so --so-pin "$so_pin" --init
 
 key() {
   pkcs11-tool --module "$module" --login --pin "$pin" "$@" >"$work/key.out" 2>&1 ||
-    { echo "making a key failed: $*" >&2; cat "$work/key.out" >&2; exit 1; }
+    {
+      echo "making a key failed: $*" >&2
+      cat "$work/key.out" >&2
+      exit 1
+    }
 }
 key --keypairgen --key-type EC:secp384r1 --label ec-p384 --id 01
 key --keypairgen --key-type EC:secp521r1 --label ec-p521 --id 02
@@ -76,7 +105,11 @@ status=0
 p11test -m "$module" -p "$pin" -o "$work/report.json" >"$work/p11test.log" 2>&1 || status=$?
 grep -E '^\[ *(RUN|OK|SKIPPED|FAILED|ERROR|PASSED|=+) *\]' "$work/p11test.log" | sed 's/^/  /'
 
-[ -s "$work/report.json" ] || { echo "p11test wrote no report (exit $status)" >&2; tail -20 "$work/p11test.log" >&2; exit 1; }
+[ -s "$work/report.json" ] || {
+  echo "p11test wrote no report (exit $status)" >&2
+  tail -20 "$work/p11test.log" >&2
+  exit 1
+}
 failed="$(jq -r '.results[] | select(.result != "pass" and .result != "skip") | .test_id' "$work/report.json")"
 skipped="$(jq -r '.results[] | select(.result == "skip") | .test_id' "$work/report.json")"
 unexpected=""

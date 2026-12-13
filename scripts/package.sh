@@ -17,10 +17,22 @@ platforms="linux/amd64,linux/arm64"
 test=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --platform) platforms="$2"; shift 2 ;;
-    --test) test=1; shift ;;
-    -h | --help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) echo "unknown option $1" >&2; exit 2 ;;
+    --platform)
+      platforms="$2"
+      shift 2
+      ;;
+    --test)
+      test=1
+      shift
+      ;;
+    -h | --help)
+      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "unknown option $1" >&2
+      exit 2
+      ;;
   esac
 done
 
