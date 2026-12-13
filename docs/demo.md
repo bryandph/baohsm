@@ -1,54 +1,18 @@
 # DEMO
 
-A terminal session against a Dabao board, recorded on 2026-12-12 on `RAH94S` in OEM
-mode, running the 0.2.0 image built from the `v0.2.0` tag. The board holds nothing,
-so the session uses the demo PIN 123456 and shows it.
+baohsm on a Dabao (`RAH94S`, OEM mode, v0.2.0): flashing, the token, OpenSSL,
+step-ca and OpenBao. Captions marked `chip:` name the hardware each step uses.
 
-![baohsm on a Dabao: the token, OpenSSL, step-ca and OpenBao](demo.gif)
+![baohsm on a Dabao](demo.gif)
 
-[demo.cast](demo.cast) is the same session for `asciinema play`, where it can be
-paused and its commands copied.
-
-## WHAT IT SHOWS
-
-- The board: its serial port, and `baohsm collateral`, which reports OEM mode and
-  keyed collateral.
-- The token through the PKCS#11 module: `pkcs11-tool` lists it, reads 32 bytes from
-  the chip's TRNG, and is refused with a wrong PIN.
-- OpenSSL: a P-384 key and an ML-DSA-65 key are made on the board, and `openssl req`
-  signs a certificate with each through pkcs11-provider; `openssl verify` accepts
-  both.
-- step-ca: a P-384 root key and an RSA-3072 intermediate key are made on the board,
-  with their certificates. step-ca runs on the intermediate's key and issues a
-  certificate, which `step certificate verify` checks against the root.
-- OpenBao: an AES-256 key on the board seals it. It initialises with no unseal keys
-  to type, stores a secret, and after a restart comes back unsealed with the secret.
-- Timing: the rows of the table in [security.md](security.md) for the PIN check and
-  for the nonce multiplication, before and after signing split the nonce.
-
-Every key the session makes is destroyed when it ends.
+The same session for `asciinema play`: [demo.cast](demo.cast).
 
 ## RECORDING IT
 
-`nix run .#demo` runs the session against a board, with every tool it uses. It needs
-`BAOHSM_DEVICE` set to the board's serial port and a token whose user PIN is
-123456; use only a board that holds nothing. Each command is typed out and run when
-Enter is pressed, or after `DEMO_PAUSE` seconds when that is set.
-
-`scripts/record-demo.sh` records the session with asciinema and renders it:
-`target/demo/demo.cast`, `demo.gif` and a 3840x2160 `demo.mp4`, and the smaller
-copies here, `demo.cast` and `demo.gif`. With `--render-only` it renders an existing
-recording again without the board.
-
 ```sh
-BAOHSM_DEVICE=/dev/cu.usbmodemXXXX3 scripts/record-demo.sh
-scripts/record-demo.sh --render-only
+BAOHSM_DEVICE=/dev/cu.usbmodemXXXX3 scripts/record-demo.sh   # press RESET when asked
+scripts/record-demo.sh --render-only                         # render again, no board
 ```
 
-Run it from a clean checkout: the session shows the checkout's path, and Nix prints
-a warning into it when the tree has uncommitted changes.
-
-## SEE ALSO
-
-[development.md](development.md), [security.md](security.md),
-[benchmark.md](benchmark.md)
+The token's user PIN must be 123456, and it is shown: use a board that holds
+nothing. `DEMO_FLASH=0` skips flashing. Record from a clean checkout.
