@@ -5,6 +5,8 @@
 # See scripts/p11test.sh.
 # `nix run .#timing`: timing through the link, against a board or the
 # emulator. See scripts/timing.py.
+# `nix run .#demo`: the recorded demo against a board, with OpenSSL, step-ca
+# and OpenBao. See scripts/demo.sh.
 {
   perSystem = {
     config,
@@ -148,8 +150,34 @@
       };
       text = builtins.readFile ../scripts/interop.sh;
     };
+
+    demo = pkgs.writeShellApplication {
+      name = "baohsm-demo";
+      runtimeInputs = with pkgs; [
+        openssl
+        opensc
+        jq
+        step-cli
+        step-ca
+        step-kms-plugin
+        openbao
+        host
+        xxd
+        coreutils
+        gnugrep
+        gnused
+        findutils
+      ];
+      runtimeEnv = {
+        OPENSSL_MODULES = "${pkgs.pkcs11-provider}/lib/ossl-modules";
+        BAOHSM_KMS_PLUGIN = "${openbaoKmsPkcs11}/bin/openbao-plugin-kms-pkcs11";
+      };
+      text = ''
+        exec bash ${../scripts/demo.sh} "$@"
+      '';
+    };
   in {
-    packages = {inherit openbaoKmsPkcs11 p11test;};
+    packages = {inherit openbaoKmsPkcs11 p11test demo;};
     apps = {
       interop = {
         type = "app";
@@ -162,6 +190,10 @@
       timing = {
         type = "app";
         program = "${timing}/bin/baohsm-timing";
+      };
+      demo = {
+        type = "app";
+        program = "${demo}/bin/baohsm-demo";
       };
     };
   };
