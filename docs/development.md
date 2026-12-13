@@ -9,35 +9,44 @@ DEVELOPMENT - building baohsm, running the emulator and flashing a Dabao
 ```sh
 direnv allow                    # or: nix develop --no-pure-eval
 cargo test --workspace
-cargo run -p baohsm-emu [-- --pty]
-nix run .#interop [-- --device PATH] [--only openssl,openbao,step-ca]
-nix run .#p11test [-- --module PATH] [--keep]
-nix run .#timing [-- --device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]
-nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
+cargo run -p baohsm-emu [-- PATH | --pty]
+nix run .#interop [-- [--device PATH] [--module PATH] [--only openssl,openbao,step-ca] [--keep]]
+nix run .#p11test [-- [--module PATH] [--keep]]
+nix run .#timing [-- [--device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]]
+nix run .#bench [-- [--device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]]
 nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
 nix run .#demo                  # with BAOHSM_DEVICE set; see demo.md
-nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
-build-xous [--features usb-log | self-test]
+nix build .#pkcs11 | .#tool | .#emulator | .#host | .#firmware | .#uf2 | .#uf2-oem-test
+build-xous [--features usb-log | self-test | ...]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
 scripts/package.sh [--platform linux/amd64,linux/arm64] [--test]
+.\scripts\windows-check.ps1 [-Device COM4] [-Module PATH] [-Keep]   # PowerShell 7
 ```
 
 ## SHELL
 
-`direnv allow`, or `nix develop --no-pure-eval`, gives a shell with Rust, `pkcs11-tool`,
-SoftHSM and `build-xous`.
+`direnv allow`, or `nix develop --no-pure-eval`, gives a shell with stable Rust and
+the `riscv32imac-unknown-none-elf` target, OpenSC's `pkcs11-tool`, SoftHSM, OpenSSL,
+cargo-fuzz, cargo-audit, treefmt, and the `build-xous` and `xous-xtask` commands. Its
+Git hooks include treefmt, statix and deadnix.
 
 ## BUILDING WITHOUT NIX
 
 The host programs need a stable Rust toolchain and nothing else:
 
 ```sh
-cargo build --release -p baohsm-pkcs11     # target/release/libbaohsm_pkcs11.so or .dylib
+cargo build --release -p baohsm-pkcs11     # target/release/libbaohsm_pkcs11.so, .dylib,
+                                           # or baohsm_pkcs11.dll on Windows
 cargo build --release -p baohsm-tool -p baohsm-emu
 cargo test --workspace
 python3 scripts/bench.py --module target/release/libbaohsm_pkcs11.so \
   --emulator target/release/baohsm-emu
 ```
+
+On Windows, `cargo build --release -p baohsm-ksp` builds the CNG key storage
+provider, `baohsm_ksp.dll`; [ksp.md](ksp.md) says how to install it. Its test,
+`host/ksp/tests/provider.rs`, drives it as CNG does against an emulator, and runs in
+`cargo test --workspace`. On other systems the crate and its test build empty.
 
 The firmware needs Rust 1.98.0 exactly, with the `riscv32imac-unknown-none-elf`
 target, and the Xous standard library built for that release, unpacked into the
@@ -73,16 +82,21 @@ pkcs11-tool --module $M --login --pin 123456 --list-objects
 cargo run -p baohsm-tool -- backup-passphrase    # then: backup FILE, restore FILE
 ```
 
-The module uses `BAOHSM_DEVICE` if set, else the emulator socket `BAOHSM_SOCKET`
-names. The emulator listens on the path given as its argument, else on
-`BAOHSM_SOCKET`; neither has a default path, and with nothing set the module finds
-no token. `--pty` runs the emulator on a pseudo-terminal and prints its
-path, for testing the serial transport:
+The module uses the serial device `BAOHSM_DEVICE` names if it is set, else the
+emulator socket `BAOHSM_SOCKET` names. The emulator listens on the path given as its
+argument, else on `BAOHSM_SOCKET`. Neither has a default path: with nothing set the
+module finds no token. `BAOHSM_SERIAL`, if set, is the serial number the device must
+report before it is sent a PIN.
+
+On Unix, `--pty` runs the emulator on a pseudo-terminal and prints its path, for
+testing the serial transport:
 
 ```sh
 cargo run -p baohsm-emu -- --pty    # prints e.g. /dev/ttys014
 export BAOHSM_DEVICE=/dev/ttys014
 ```
+
+## WINDOWS
 
 On Windows the emulator serves a named pipe instead of a socket, and there is no
 `--pty`. From PowerShell:
@@ -94,16 +108,17 @@ $M = 'target\debug\baohsm_pkcs11.dll'
 pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
 ```
 
-The emulator refuses a pipe name that already exists, and keeps the name for as
-long as it runs. A board appears as a COM port: `$env:BAOHSM_DEVICE = 'COM5'`.
-A Dabao shows two USB serial devices in turn: the boot loader's console, beside
-its update drive, and once `boot` is typed there, the application's port, which is
-the one to name. Windows' own USB serial driver serves both.
+The emulator refuses a pipe name that already exists, and holds the name for as long
+as it runs. A board appears as a COM port: `$env:BAOHSM_DEVICE = 'COM5'`. A Dabao
+shows two USB serial devices in turn: the boot loader's console, beside its update
+drive, and, once `boot` is typed there, the application's port, which is the one to
+name. Windows' own USB serial driver serves both.
 
-`scripts/windows-check.ps1`, in PowerShell 7, drives the module with OpenSC's
-`pkcs11-tool.exe` (`winget install OpenSC.OpenSC`) and checks every signature with
-OpenSSL, which must be 3.5 or later for ML-DSA; Git for Windows' is found where it
-installs it:
+`scripts/windows-check.ps1`, in PowerShell 7.1 or later, drives the module with
+OpenSC's `pkcs11-tool.exe` (`winget install OpenSC.OpenSC`, or `PKCS11_TOOL`) and
+checks every signature with OpenSSL 3.5 or later, which ML-DSA needs. It takes
+`OPENSSL` if set, else the first new enough among those on `PATH`, Git for Windows'
+and Shining Light's:
 
 ```powershell
 cargo build -p baohsm-pkcs11 -p baohsm-emu
@@ -111,10 +126,11 @@ cargo build -p baohsm-pkcs11 -p baohsm-emu
 .\scripts\windows-check.ps1 -Device COM4     # the PIN from BAOHSM_PIN, or asked for
 ```
 
-On a board it needs an initialised token and the user PIN, makes its keys under
-labels of its own, and destroys them at the end. It does not try a wrong PIN there,
-which would spend one of the five attempts. `Get-Help .\scripts\windows-check.ps1`
-lists its options.
+On a board it needs an initialised token and the user PIN, labels its keys
+`windows-<run>`, and destroys them at the end. It does not try a wrong PIN there,
+which would spend one of the five attempts. `-Module` names another build of the
+module, `-Keep` keeps the work directory, and `Get-Help .\scripts\windows-check.ps1`
+describes the rest.
 
 ## INTEROPERABILITY
 
@@ -134,15 +150,15 @@ this checkout; `--module PATH` tests another build.
   certificates; a mount without a grant refused; transit signing on ML-DSA-44, and
   transit signing and encryption on an RSA-3072 external key.
 - step-ca: a P-384 root key and an RSA-3072 intermediate key made with
-  `step-kms-plugin`, root and intermediate certificates,
-  the CA running on the token's key, issuing, renewing and restarting.
+  `step-kms-plugin`, root and intermediate certificates, and the CA running on the
+  token's key, issuing, renewing and restarting.
 
-Without `--device` it starts an emulator with a new token. With `--device` it uses
-the board's token, which must be initialised, and takes the user PIN from
-`BAOHSM_PIN` or asks for it. Every key it makes is labelled `interop-<run>` and is
-destroyed when it ends. OpenBao listens on port 18299 and step-ca on 19443; set
-`BAOHSM_INTEROP_BAO_PORT` and `BAOHSM_INTEROP_CA_PORT` to change them. On a board
-the whole run takes a few minutes, since every OpenBao and step-ca operation goes
+Without `--device` it starts an emulator with a new token. With `--device`, or
+`BAOHSM_DEVICE` set, it uses the board's token, which must be initialised, and takes
+the user PIN from `BAOHSM_PIN` or asks for it. Every key it makes is labelled
+`interop-<run>` and destroyed at the end. OpenBao listens on port 18299 and step-ca
+on 19443; `BAOHSM_INTEROP_BAO_PORT` and `BAOHSM_INTEROP_CA_PORT` change them. On a
+board the run takes a few minutes, since every OpenBao and step-ca operation goes
 through the device.
 
 ## CONFORMANCE
@@ -155,8 +171,8 @@ mechanism list, the interfaces, every key's attributes and use, multi-part signi
 ECDSA signature lengths, and every PSS and OAEP hash and MGF1 pair.
 
 The script fails when a test fails, or when a test is skipped that is not listed in
-its `SKIPPED`. Today that list holds only `wait_test`, which runs only interactively
-and then needs `C_WaitForSlotEvent`. A combination of mechanism and parameters the
+its `SKIPPED`. That list holds only `wait_test`, which runs only interactively and
+then needs `C_WaitForSlotEvent`. A combination of mechanism and parameters the
 module refuses is shown as not working, but does not fail a test; what the module
 refuses and why is in [pkcs11.md](pkcs11.md). `--keep` keeps the log and the JSON
 report.
@@ -169,7 +185,8 @@ three sizes, and key generation and signing or decryption with every key type. I
 plain Python with ctypes and needs no packages. Each time is the wall-clock time of
 the PKCS#11 call, link included. The table gives the number of runs, the minimum,
 median, mean, maximum and standard deviation, and for random bytes and AES-GCM the
-throughput at the median. [benchmark.md](benchmark.md) has the times measured on a Dabao.
+throughput at the median. [benchmark.md](benchmark.md) has the times measured on a
+Dabao.
 
 - Without `--device` it starts an emulator with a new token; the emulator's times
   are the host's, not the chip's. With `--device`, or `BAOHSM_DEVICE` set, it uses
@@ -179,19 +196,19 @@ throughput at the median. [benchmark.md](benchmark.md) has the times measured on
   untimed run. `--keygen-rounds` (default 3) is the number of keys of each kind it
   makes and destroys; RSA keys get no untimed run.
 - `--rsa` picks the RSA sizes, 3072 by default. Each RSA-3072 key takes about 6 s
-  on a Dabao and each RSA-4096 key about 14 s, or up to 80 s and 8 minutes if the
-  public-key engine is not working.
+  on a Dabao and each RSA-4096 key about 14 s, or up to 80 s and 8 minutes without
+  the public-key engine.
 - `--only` takes a comma-separated list of `session`, `aes`, `ecdsa`, `rsa`,
-  `ed25519` and `mldsa`. `--json FILE` writes every time as well.
+  `ed25519` and `mldsa`. `--json FILE` also writes every time to FILE.
 - Keys it makes are labelled `bench-<run>` and destroyed, including any left after
   an interruption. Ctrl-C prints the results so far.
 
 ## XOUS APPLICATION
 
 `build-xous` builds `device/xous` for the chip. It is outside the Cargo workspace: it
-needs the Xous standard library, which the shell fetches for its Rust version, and its
-Xous crates are pinned to one revision of xous-core. The image has to be built from
-that revision.
+needs the Xous standard library, which the shell supplies for its pinned Rust
+release and refuses to use with any other, and its Xous crates are pinned to one
+revision of xous-core. The image has to be built from that revision.
 
 That revision is on the `baohsm-dabao` branch of `github.com/bryandph/xous-core`:
 upstream `dev` plus
@@ -200,6 +217,7 @@ upstream `dev` plus
   multi-packet input is corrupted, a request that arrives while the application is
   busy waits for more input, and long replies can stall for good. The host module
   relies on all three.
+- zeroing of serial data in the USB service.
 - `getrandom-trngbuf-signature`, two fixes to `getrandom`. It declares the TRNG
   buffer exactly as the TRNG service does; without that the service refuses, and
   panics on, any request of 64 bytes or more. And it fills large requests in chunks
@@ -209,20 +227,21 @@ upstream `dev` plus
   which reports OEM_MODE, whether the secret collateral slots are keyed and the public
   slot's value, for the checks in [oem-signing.md](oem-signing.md).
 - `bao1x-pke-clock`, which gives the public-key engine a clock it can run on. The
-  engine's clock comes from PLL1 through a gate that only drops ticks, and PLL1 was
-  left at the 2.1 GHz VCO, ten times what the engine is good for: it hung or
-  returned at random. The loader's clock setup now divides PLL1 to 200 MHz or less
-  (175 MHz on a Dabao) and leaves the gate open. A clock operation in the HAL
-  service reads the gate, the PLL dividers and the measured frequency.
+  engine's clock comes from PLL1 through a gate that only drops ticks; at the 2.1 GHz
+  VCO, ten times what the engine is good for, it hangs or returns at random. The
+  loader's clock setup divides PLL1 to 200 MHz or less (175 MHz on a Dabao) and
+  leaves the gate open. A clock operation in the HAL service reports the gate, the
+  PLL dividers and the measured frequency.
 
-Build variants:
+Build variants. Each one but `usb-log` runs in place of the token and has a Nix
+image set for a board in OEM mode:
 
 - `build-xous --features usb-log`: runs the protocol for 150 s while recording the
   port's traffic, then puts the Xous log on USB serial, prints the record and restarts
   into the boot loader.
-- `build-xous --features self-test`, or `nix build .#uf2-oem-test-self-test`: runs a
-  fixed list of requests against keys held in memory and logs each one's time and
-  free RAM.
+- `build-xous --features self-test`, or `nix build .#uf2-oem-test-self-test`
+  (`.#firmware-self-test` for the application alone): runs a fixed list of requests
+  against keys held in memory and logs each one's time and free RAM.
 - `build-xous --features pke-bench`, or `nix build .#uf2-oem-test-pke-bench`: times
   modular exponentiation on the chip's public-key engine against crypto-bigint,
   checking every result, and whether the time depends on the exponent, and times
@@ -247,22 +266,20 @@ Build variants:
 
 `nix build .#uf2` and `nix build .#uf2-oem-test` build the images without a checkout
 of xous-core: `flake-parts/firmware.nix` builds the application with the pinned
-toolchain and runs xtask offline on the fork revision `flake.nix` names. Changing
-that revision, or the application's `Cargo.lock`, changes the vendored crates, so
-their hashes in `firmware.nix` must be updated: set the hash to `""`, build, and
-copy the hash Nix reports. Two quirks of xous-core are worked around there: the
-`locales` crate writes generated code beside itself, and its own lock file asks for
-versions the workspace does not have.
+toolchain and runs xtask offline on the fork revision `flake.nix` pins (the
+`thirdparty-xous-test` branch). Changing that revision, or the application's
+`Cargo.lock`, changes the vendored crates, so their hashes in `firmware.nix` must be
+updated: set the hash to `""`, build, and copy the hash Nix reports. Two quirks of
+xous-core are worked around there: the `locales` crate writes generated code beside
+itself, and its own lock file asks for versions the workspace does not have.
 
 The images are signed with the developer and test keys published in xous-core, so
-they protect nothing. They are built from the revision of the xous-core fork that
-`flake.nix` pins.
+they protect nothing.
 
-The steps below do the same by hand, in a checkout.
-
-`cargo xtask` in xous-core builds the loader, the kernel and the services, signs them,
-and packs them with the application into UF2 files. Run it as `xous-xtask`, from the
-top of a xous-core checkout, inside this repository's shell. The shell's Rust has the
+The steps below do the same by hand, in a checkout. `cargo xtask` in xous-core builds
+the loader, the kernel and the services, signs them, and packs them with the
+application into UF2 files. Run it as `xous-xtask`, from the top of a xous-core
+checkout, inside this repository's shell. The shell's Rust has the
 `riscv32imac-unknown-none-elf` target the loader needs, but not the Xous standard
 library, and xtask does not take a `--sysroot` flag: it asks `rustc` for its sysroot
 and looks for each target's library there. `xous-xtask` therefore
@@ -313,7 +330,7 @@ xous-xtask dabao baohsm-xous:<path> --no-timestamp --thirdparty-test \
 Flash `loader.uf2` as well as `xous.uf2`: the loader carries the manifest the kernel
 and application are checked against. Press RESET, copy `loader.uf2` to the
 `BAOCHIP` drive, wait for the drive to come back, copy `xous.uf2`, then type `boot`
-on the console (`/dev/cu.usbmodem<serial>1`). The application's port is
+on the console (`/dev/cu.usbmodem<serial>1` on macOS). The application's port is
 `/dev/cu.usbmodem<serial>3`.
 
 The test boot1 that puts a board in OEM mode is built with
@@ -347,14 +364,15 @@ field is the git author unless `MAINTAINER` is set; `HOMEPAGE` sets the homepage
 GitHub Actions runs `.github/workflows/ci.yml` on every push to main and every pull
 request:
 
-- `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
-  Linux, macOS and Windows;
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo test --workspace`, with the test vectors required, on Linux, macOS and
+  Windows;
 - on Windows, `scripts/windows-check.ps1` against the emulator, with OpenSC's
-  release, pinned by its SHA-256;
+  release pinned by its SHA-256;
 - the Kani proofs in `proto`, `device/core` and `host/pkcs11` (see VERIFICATION);
 - Miri over the host tests that make no system calls (see VERIFICATION);
-- each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
-- the test vectors, fetched by `scripts/fetch-vectors.sh` (see VERIFICATION);
+- each fuzz target for 30 seconds from the seeds in `fuzz/seeds`, after checking
+  that the seeds are current (see VERIFICATION);
 - the treefmt flake check, statix and deadnix;
 - `nix run .#interop`, `nix run .#p11test` and one round of `nix run .#bench`, all
   against the emulator;
@@ -363,10 +381,11 @@ request:
 
 Its last job, `ci`, passes when every other job passed or was skipped, and is the
 check main's ruleset requires. `.github/workflows/audit.yml` runs `cargo audit` on
-both lock files when either changes, and weekly. Nix jobs only read from the `bph`
-Cachix cache, with the read-only repository secret `CACHIX_READ_TOKEN`.
-Nothing in CI touches a board: the interoperability test, the benchmark and
-`oem-check` on a Dabao are still run by hand.
+the workspace's lock file and the Xous application's, weekly and whenever a
+`Cargo.toml` or `Cargo.lock` changes. Nix jobs only read from the `bph` Cachix cache,
+with the read-only repository secret `CACHIX_READ_TOKEN`. Nothing in CI touches a
+board: the interoperability test, the benchmark and `oem-check` on a Dabao are run by
+hand.
 
 ## VERIFICATION
 
@@ -400,19 +419,20 @@ PROPTEST_CASES=10000 cargo test -p baohsm-core --lib model
 
 Standard test vectors go through the device's own entry points in
 `device/core/src/crypto_vectors.rs`:
+
 - Wycheproof's AES-256-GCM, RSA PKCS#1 v1.5 signing and RSA OAEP decryption at 3072
   and 4096 bits;
 - NIST's ACVP vectors for ML-DSA key generation from a seed, and for signing from a
-  context and message or from mu, with and without randomness.
-
+  context and message or from mu, with and without randomness;
 - RFC 6979's ECDSA examples on P-384 and P-521, and RFC 8032's Ed25519 test vectors,
   read from the RFCs' text.
 
 Each runs in software and through a stand-in engine. RSA-PSS signatures are checked
-with the rsa crate's verifier. RFC 6979 draws k with the message's hash, and the token,
-like the ecdsa crate, with the curve's, so only the examples hashed with SHA-384 on
-P-384 and SHA-512 on P-521 must match; the others must verify. Wycheproof's ECDSA and
-Ed25519 files hold only public keys, which the token has no use for.
+with the rsa crate's verifier. RFC 6979 draws k with the message's hash, and the
+token, like the ecdsa crate, with the curve's, so only the examples hashed with
+SHA-384 on P-384 and SHA-512 on P-521 must match; the others must verify.
+Wycheproof's ECDSA and Ed25519 files hold only public keys, which the token has no
+use for.
 
 The files are not kept in the repository. `device/core/vectors.txt` lists each with
 the commit it comes from and its SHA-256. `scripts/fetch-vectors.sh` downloads them
@@ -421,9 +441,9 @@ Without the files the tests say so and pass; with `BAOHSM_VECTORS_REQUIRED` set,
 CI, they fail.
 
 One Wycheproof vector in each OAEP file has a first byte of 1 in the encoded message,
-which RFC 8017 says must be zero. Both paths decrypt it: the rsa crate's software
-path and the engine path ignore that byte, as `draft-irtf-cfrg-rsa-guidance`
-section 7 asks. The test expects exactly that.
+which RFC 8017 says must be zero. Both the rsa crate's software path and the engine
+path ignore that byte and decrypt it, as `draft-irtf-cfrg-rsa-guidance` section 7
+asks, and the test expects that.
 
 `device/core/src/engine_check.rs` compares the chip's engines with software on random
 inputs. The crypto tests run it against the software model of the engine interface:
@@ -432,6 +452,7 @@ be caught in each place the engines are used. The `engine-check` board image run
 on the chip (see XOUS APPLICATION).
 
 The PKCS#11 module's C boundary is tested in `host/pkcs11/src/tests/boundary.rs`:
+
 - every null and zero-length combination;
 - lengths no allocation could have, refused before anything is read;
 - the two-call convention, where nothing but the length is written to an absent or
@@ -455,8 +476,8 @@ over 4.5 counts as a difference. `device/core/src/timing.rs` times the operation
 themselves, and the `timing` board image runs it with a cycle counter. `nix run
 .#timing` (`scripts/timing.py`) times `C_Login`, `C_Sign` and `C_Decrypt` through
 the PKCS#11 module, against a board with `--device` and the user PIN from
-`BAOHSM_PIN`, or against an emulator, which checks the script but says nothing
-about the chip. Every login attempt raises a one-way counter on the board, so
+`BAOHSM_PIN` or asked for, or against an emulator, which checks the script but says
+nothing about the chip. Every login attempt raises a one-way counter on the board, so
 `--pin-rounds` (750 wrong PINs and 250 right ones by default) is kept small; at most
 three wrong PINs come in a row. Keys it makes are labelled `timing-<run>` and
 destroyed at the end. [security.md](security.md) has the results.
@@ -469,7 +490,8 @@ left to the tests: decoding what the encoder made needs more than 16 GB in Kani 
 for one byte. In `host/pkcs11`, object handles decode to the device handle and half
 they were made from, for every handle, and no length the module accepts from a caller
 makes a slice longer than an allocation can be. The proofs in `proto` replace
-`zeroize`'s assembly barrier, which Kani cannot read, and so need `-Z stubbing`. Kani is not in nixpkgs. Outside the Nix shell, with rustup:
+`zeroize`'s assembly barrier, which Kani cannot read, and so need `-Z stubbing`. Kani
+is not in nixpkgs; outside the Nix shell, with rustup:
 
 ```sh
 cargo install --locked kani-verifier --version 0.68.0
@@ -521,14 +543,15 @@ Pushing a tag `vX.Y.Z` that matches the workspace version runs
 amd64 and arm64, builds both image sets, and attests the provenance of each file
 (`gh attestation verify FILE --repo bryandph/baohsm`). The publish job then waits in
 the `release` environment for the maintainer's approval before it creates the GitHub
-release, with a `SHA256SUMS` file, and then builds the images and what CI's
-interop and lint jobs need into the `bph` Cachix cache. The cache's token,
+release, with a `SHA256SUMS` file, and builds the images and what CI's interop and
+lint jobs need into the `bph` Cachix cache. The cache's write token,
 `CACHIX_AUTH_TOKEN`, is a secret of the `release` environment, so only that job,
-after approval, can write to the cache. A tag with a hyphen, such as `v0.2.0-rc1`, makes
-a pre-release. Only the maintainer can push `v*` tags.
+after approval, can write to the cache. A version with a hyphen, such as
+`0.3.0-rc1` tagged `v0.3.0-rc1`, makes a pre-release. Only the maintainer can push
+`v*` tags.
 
 ## SEE ALSO
 
 [README.md](../README.md), [protocol.md](protocol.md), [token.md](token.md),
-[pkcs11.md](pkcs11.md), [security.md](security.md), [benchmark.md](benchmark.md),
-[oem-signing.md](oem-signing.md).
+[pkcs11.md](pkcs11.md), [ksp.md](ksp.md), [security.md](security.md),
+[benchmark.md](benchmark.md), [oem-signing.md](oem-signing.md), [demo.md](demo.md).

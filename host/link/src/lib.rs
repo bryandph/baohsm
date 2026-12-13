@@ -36,8 +36,9 @@ static NEXT_REQUEST_ID: AtomicU16 = AtomicU16::new(1);
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// An RSA signature or decryption takes up to 3 s on the chip.
 const RSA_TIMEOUT: Duration = Duration::from_secs(30);
-/// RSA key generation searches for primes, so its time varies. On the chip
-/// a 3072-bit key took about a minute, a 4096-bit key five to eight.
+/// RSA key generation searches for primes, so its time varies. With the
+/// public-key engine a 3072-bit key takes about 6 s and a 4096-bit key about
+/// 14 s; in software, up to 80 s and 8 minutes. The timeouts cover the slow path.
 const RSA_3072_KEYGEN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const RSA_4096_KEYGEN_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 

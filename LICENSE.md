@@ -27,7 +27,8 @@ what the SDK does.
 the Apache License, Version 2.0.
 
 - `device/xous/src/pke.rs` also follows `primordial/src/sce_rsa.rs`, which found that
-  the SDK's dummy multiply before a new modulus is needed on silicon.
+  the SDK's dummy multiply before a new modulus is needed on silicon, and takes its
+  RSA-1024 known-answer test vector from it.
 
 ## BOARD IMAGES
 

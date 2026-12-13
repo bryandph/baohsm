@@ -2,8 +2,8 @@
 
 ## NAME
 
-baohsm - an open hardware security module for the Baochip-1x, with a PKCS#11 module
-and a Windows CNG key storage provider
+baohsm - an open hardware security module for the Baochip-1x, usable through PKCS#11
+and, on Windows, CNG
 
 ## SYNOPSIS
 
@@ -14,72 +14,50 @@ pkcs11-tool --module libbaohsm_pkcs11.dylib --login --pin <pin> --list-objects
 
 ## DESCRIPTION
 
-baohsm holds private CA keys and a secrets-manager unseal key on a Dabao board, behind
-PKCS#11 for software flexibility.
+baohsm keeps private keys on a Dabao board, the development board for the Baochip-1x,
+and lets software use them without ever reading them. It is meant for the keys that
+matter most in a small installation: a CA's root and intermediate, a secrets
+manager's unseal key, signing keys.
 
 The device generates AES-256, EC P-384/P-521, RSA-3072/4096, Ed25519 and
-ML-DSA-44/65/87 keys. AES keys encrypt and decrypt with AES-GCM, EC keys sign with
-ECDSA, RSA keys sign with PKCS#1 v1.5 or PSS and decrypt with OAEP, Ed25519 keys sign
-with EdDSA and ML-DSA keys sign with ML-DSA. No key leaves the device except in a
+ML-DSA-44/65/87 keys. AES keys encrypt and decrypt with AES-GCM; EC keys sign with
+ECDSA; RSA keys sign with PKCS#1 v1.5 or PSS and decrypt with OAEP; Ed25519 keys sign
+with EdDSA; ML-DSA keys sign with ML-DSA. A key leaves the device only inside a
 backup sealed under a passphrase the security officer sets.
 
-Every key is encrypted under a token key that only a correct PIN opens. On a chip in
-OEM mode, the record that holds the token is wrapped under a master key derived from the
-chip's collateral keys, which boot0 erases when a boot1 the third party did not sign is
-loaded.
+Software reaches the keys through:
+
+- a PKCS#11 module, on Linux, macOS and Windows, used by OpenSSL, OpenSC, OpenBao and
+  the Smallstep tools ([docs/pkcs11.md](docs/pkcs11.md));
+- a CNG key storage provider on Windows, used by `certutil`, `certreq`, the
+  certificate enrolment wizard and .NET ([docs/ksp.md](docs/ksp.md));
+- the `baohsm` command, for sealed backups and restores.
+
+Every key is encrypted under a token key that only a correct PIN opens. PIN attempts
+are counted on the chip's one-way counters, so restoring an older copy of storage
+does not give back guesses. On a chip in OEM mode, the token is also wrapped under a
+key derived from the chip's collateral keys, which boot0 erases if a boot1 the third
+party did not sign is ever loaded. RSA, ECDSA and AES-GCM run partly on the chip's
+public-key and AES engines.
 
 ## STATUS
 
-Version 0.2.0. Everything described above is built and tested, on the emulator and
-on a Dabao developer board over USB serial. What is missing is secrecy on real
-hardware: see the last paragraph.
-
-On the board, OpenBao 2.7.3 auto-unseals with a device key, runs an ML-DSA root and
-intermediate CA, and signs through transit. Smallstep and step-ca 0.30.2 issue
-certificates from a P-384 root with an RSA-3072 intermediate. The interoperability
-test, 76 checks driven through OpenSSL, OpenSC, OpenBao and the Smallstep tools,
-passes against the board and against the emulator. RSA, ECDSA and AES-GCM run partly
-on the chip's public-key and AES engines; [docs/benchmark.md](docs/benchmark.md) has
-the times.
-
-PIN attempts are counted on the chip's one-way counters, so restoring an older copy
-of storage does not give back guesses. The `baohsm` command takes a backup of every
-key, sealed under an Argon2id passphrase, and restores it onto another token.
-
-Baochip's six tests for signing a third-party boot1 have been run on the board with
-its published test keys: the collateral is written, a swap to a stock boot1 and back
-loses the token for good, and the collateral changes.
-[docs/oem-signing.md](docs/oem-signing.md) describes the tests and how to run them.
-
-Version 0.2.0 adds verification and the fixes it led to. A harness cuts the power
-at every storage write, and Kani proves the PIN counter rules and the framing. The
-protocol and the token's request handling are fuzzed, and Miri runs the PKCS#11
-module's C boundary. Wycheproof, ACVP and RFC vectors run through the device's own
-crypto, and OpenSC's p11test runs against the module. The chip's engines are checked
-against software on the board. Timing was measured on the board: nothing depends on
-a PIN, a key or a GCM tag, and ECDSA no longer gives the engine its nonce, whose
-multiplication time showed it. [docs/security.md](docs/security.md) and
-[docs/development.md](docs/development.md) have the details.
-
-The PKCS#11 module, the `baohsm` command and the emulator also run on Windows, where
-the board is a COM port and the emulator serves a named pipe.
-`scripts/windows-check.ps1` drives the module there with OpenSC's `pkcs11-tool` and
-checks every signature with OpenSSL; CI runs it and the workspace tests on Windows,
-beside Linux and macOS.
-
-On Windows the token's keys are also reached through CNG, by a key storage provider:
-`certutil`, `certreq`, the certificate enrolment wizard and .NET's `CngKey` use them
-as they use a smart card's. Through it, on the board, an Active Directory CA has
-issued a certificate for a P-384 key the board made, with one PIN prompt in the
-wizard, and the board's RSA-3072/4096, ECDSA P-384/P-521 and ML-DSA-44/65/87 keys
-have signed, and RSA decrypted, with Windows' own primitives checking each result.
-[docs/ksp.md](docs/ksp.md) describes it.
+Version 0.2.0. Every feature above works on the emulator and on a Dabao over USB
+serial, and is tested: unit and integration tests on Linux, macOS and Windows; an
+interoperability test through OpenSSL, OpenSC, OpenBao and step-ca; OpenSC's
+p11test; Kani proofs, fuzzing and Miri; Wycheproof, ACVP and RFC vectors; a harness
+that cuts power at every storage write; and timing measurements on the board.
+[docs/development.md](docs/development.md) says how to run each, and
+[docs/benchmark.md](docs/benchmark.md) has the times. The
+[releases](https://github.com/bryandph/baohsm/releases) list what changed in each
+version.
 
 The board protects nothing yet. Its A0 silicon lets boot0 be rewritten, its boot0
 predates the counter-signature check, and the images are signed with keys anyone
-has. Secrecy needs a `-WD` (A2) part and a boot1 carrying our own keys, signed by
-Baochip and counter-signed by us. `-WD` parts are expected in January 2027. Nothing is
-audited.
+has. Secrecy needs a `-WD` (A2) part, expected in January 2027, and a boot1 carrying
+the project's own keys, signed by Baochip and counter-signed by the project.
+[docs/oem-signing.md](docs/oem-signing.md) shows the third-party boot chain working
+with Baochip's test keys. Nothing is audited.
 
 ## INSTALL
 
@@ -107,13 +85,16 @@ nix build            # the PKCS#11 module: result/lib/libbaohsm_pkcs11.so (.dyli
 nix build .#tool     # the baohsm command, for backups
 ```
 
-Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
-Rust toolchain; on Windows, the MSVC one, which builds `baohsm_pkcs11.dll` and
-`baohsm.exe`, and with `-p baohsm-ksp` the key storage provider, `baohsm_ksp.dll`,
-installed as [docs/ksp.md](docs/ksp.md) says.
-[docs/development.md](docs/development.md) covers the emulator, the tests and
-benchmark, the firmware and board images, flashing, the Linux packages, Windows, CI
-and releases.
+Without Nix, with a stable Rust toolchain (MSVC on Windows):
+
+```sh
+cargo build --release -p baohsm-pkcs11 -p baohsm-tool
+cargo build --release -p baohsm-ksp   # Windows only: baohsm_ksp.dll
+```
+
+[docs/ksp.md](docs/ksp.md) says how to install the key storage provider.
+[docs/development.md](docs/development.md) covers the emulator, the tests, the
+firmware and board images, flashing, packaging, CI and releases.
 
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group. Windows needs no setup, but gives a COM
@@ -148,12 +129,6 @@ does when another has it.
 - `flake-parts/`: the Nix packages, apps and development shell.
 - `.github/`: CI, release and audit workflows, and the contribution templates.
 
-## TRANSPARENCY
-
-This project has been primarily authored through the use of AI tools. A human has reviewed the code and directed the design.
-
-I am a solo developer and this code has not been verified or certified by any external entity.
-
 ## SECURITY
 
 The device is meant to stop a compromised host from copying keys. It makes no claim
@@ -164,28 +139,34 @@ outside a lab.
 The cryptography comes from RustCrypto crates and ed25519-dalek, none of them
 audited for this use. RSA, ECDSA and AES-GCM run partly on the chip's public-key and
 AES engines, and every engine path falls back to software if the engine fails.
-[docs/security.md](docs/security.md) lists the crates and says how each engine is used and
-checked.
+[docs/security.md](docs/security.md) lists the crates and says how each engine is used
+and checked.
 
-## Inspiration
+Most of the code was written with AI tools, at the direction of one developer who
+designed it and reviews every change. No one else has reviewed, verified or certified
+it.
 
-This work is built on the shoulders of giants. With all respect to the authors of the work I drew on to develop this project:
-* [nethsm-pkcs11](https://github.com/Nitrokey/nethsm-pkcs11): structure of the PKCS#11
+## ACKNOWLEDGEMENTS
+
+baohsm draws on the work of these projects:
+
+- [nethsm-pkcs11](https://github.com/Nitrokey/nethsm-pkcs11): structure of the PKCS#11
   module.
-* [kryoptic](https://github.com/latchset/kryoptic): PKCS#11 object model and ML-DSA
+- [kryoptic](https://github.com/latchset/kryoptic): PKCS#11 object model and ML-DSA
   interfaces.
-* [trussed](https://github.com/trussed-dev/trussed): separation of key handles from key
+- [trussed](https://github.com/trussed-dev/trussed): separation of key handles from key
   material.
-* [tkey-libs](https://github.com/tillitis/tkey-libs): framing over USB serial.
-* [daric-sdk](https://github.com/crossbar-inc/daric-sdk), Crossbar's C SDK for the
+- [tkey-libs](https://github.com/tillitis/tkey-libs): framing over USB serial.
+- [daric-sdk](https://github.com/crossbar-inc/daric-sdk), Crossbar's C SDK for the
   Baochip-1x: how to drive the chip's public-key and AES engines.
-* [xous-core](https://github.com/betrusted-io/xous-core): the operating system the
+- [xous-core](https://github.com/betrusted-io/xous-core): the operating system the
   device runs on, and a first Rust driver for the public-key engine.
 
 ## CONTRIBUTING
 
-Pull requests are welcome; [CONTRIBUTING.md](CONTRIBUTING.md) says what CI checks and
-how a change is merged. Report vulnerabilities privately, as
+Pull requests are welcome, including ones made with AI tools, as long as the pull
+request says how they were used. [CONTRIBUTING.md](CONTRIBUTING.md) says what CI
+checks and how a change is merged. Report vulnerabilities privately, as
 [.github/SECURITY.md](.github/SECURITY.md) describes.
 
 ## SEE ALSO

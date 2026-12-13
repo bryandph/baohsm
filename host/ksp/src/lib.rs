@@ -9,7 +9,7 @@
 //! `BAOHSM_SOCKET`, and holds the link open while the program has the
 //! provider open, because the device ends a login when its link closes.
 //!
-//! It offers the device's RSA and ECDSA keys, named by their labels. The
+//! It offers the device's RSA, ECDSA and ML-DSA keys, named by their labels. The
 //! private-key operations, signing and OAEP decryption, run on the device.
 //! The public-key ones, encryption and checking a signature, need no
 //! secret, so they go to Windows' own primitives with the public key.

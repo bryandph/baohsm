@@ -1,22 +1,27 @@
 # BENCHMARK
 
-Times measured on a Baochip-1x Dabao board, on 2026-12-11. The CPU clock was
-350 MHz (`fclk` 700 MHz, `hclk` 175 MHz, VCO 2.1 GHz). [development.md](development.md) says how to
-run both benchmarks.
+Times measured on a Baochip-1x Dabao board on 2026-12-11, with the CPU clock at
+350 MHz (`fclk` 700 MHz, `hclk` 175 MHz, VCO 2.1 GHz). [development.md](development.md)
+says how to run the benchmarks.
 
 ## TOKEN
 
-`nix run .#bench -- --device PATH --rsa 3072,4096`, which is 10 rounds of each
-operation and 3 key generations of each kind, at commit `619ef1f`, on `RAH94S` in
-OEM mode with collateral in its key derivation. Each time is the wall-clock time of
-one PKCS#11 call on the host, USB link included. RSA private operations, the
-primality screening in RSA key generation and the point multiplication in ECDSA
-signing use the chip's public-key engine, and the counter mode of AES-GCM its AES
-engine; everything else is software, the public key of a new EC key included.
+`nix run .#bench -- --device PATH --rsa 3072,4096` (`scripts/bench.py`): 10 timed
+rounds of each operation after one untimed warm-up, and 3 key generations of each
+kind, at commit `619ef1f`, on `RAH94S` in OEM mode with collateral in its key
+derivation. Each time is the wall-clock time on the host of one PKCS#11 call (two for
+logout and login), USB link included. ECDSA signs with `CKM_ECDSA_SHA384` on P-384
+and `CKM_ECDSA_SHA512` on P-521, RSA with SHA-256 and MGF1-SHA-256, and the PKCS#11
+module hashes each message on the host.
 
-ECDSA signing was measured again on 2026-12-12, 20 rounds, once the nonce was split
-into two random shares, each multiplied on the engine (see ECDSA in
-[security.md](security.md)). The split adds one multiplication: before it, signing
+RSA private operations, the primality screening in RSA key generation, and the point
+multiplications in ECDSA signing and its check use the chip's public-key engine;
+AES-GCM's counter mode uses its AES engine. Everything else is software, including
+the public key of a new EC key.
+
+The ECDSA signing rows are from a second run on 2026-12-12, of 20 rounds, with the
+nonce split into two random shares, each multiplied on the engine (see ECDSA in
+[security.md](security.md)). The split adds one multiplication: unsplit, signing
 took 49.3 ms on P-384 and 95.9 ms on P-521.
 
 | operation | n | min | median | max | throughput |
@@ -54,26 +59,28 @@ took 49.3 ms on P-384 and 95.9 ms on P-521.
 AES-GCM decryption takes the same time as encryption, and destroying a key takes
 2.4 to 6.5 ms. The token held no objects when the run began, so finding all objects
 is the cost of an empty list; with 10 objects, at commit `f40f2fc`, it took 3.4 ms.
+
 RSA key generation varies with how long the search for primes runs, and ML-DSA
 signing with how many attempts a signature takes, so their medians move from run to
 run: at commit `f40f2fc` they were 5.64 s and 11.96 s for RSA-3072 and 4096 keys,
 and 58 ms, 78 ms and 109 ms for ML-DSA-44, 65 and 87 signatures. The first ML-DSA
 signature with a key includes expanding it; the token keeps expanded keys between
 signatures. Every other median is within 0.5 ms of that run's, and P-384 and P-521
-key generation within 1 ms of the run at commit `756b96d`, which moved the public
-key of a new EC key off the engine (16.9 ms and 30.8 ms there).
+key generation within 1 ms of the run at commit `756b96d`, where the public key of a
+new EC key was worked out in software (16.9 ms and 30.8 ms on the engine before it).
 
 Each RSA key keeps a blinding pair, and one operation in 32 makes a fresh one: in a
 run of 40 at commit `1501486`, those took 150 ms at 3072 bits and 280 ms at 4096.
 The slowest OAEP decryptions in the table, 150.0 ms and 283.6 ms, are such
 operations.
 
-Times before an operation moved to the chip's public-key engine, all in software:
+Earlier times with the same operations in software, or on the engine in another way:
 
-- RSA key generation, at commit `1501486`: 28 s to 73 s at 3072 bits, 20 s to 4
-  minutes at 4096.
-- ECDSA signing, at commit `664aa29`: 306 ms on P-384 and 637 ms on P-521. On the
-  engine without verifying each signature, at commit `8a0257b`: 21.3 ms and 37.3 ms.
+- RSA key generation in software, at commit `1501486`: 28 s to 73 s at 3072 bits,
+  20 s to 4 minutes at 4096.
+- ECDSA signing in software, at commit `664aa29`: 306 ms on P-384 and 637 ms on
+  P-521. On the engine without verifying each signature, at commit `8a0257b`:
+  21.3 ms and 37.3 ms.
 - EC key generation, at commit `7e74d97`: 154 ms and 320 ms.
 - ML-DSA signing, expanding the key for every signature, at commit `9d47d79`:
   medians of 80 ms, 187 ms and 216 ms.
@@ -89,11 +96,11 @@ every operation, at commit `147cf8e`, the medians were 143 ms and 276 ms.
 ## PUBLIC-KEY ENGINE
 
 `nix build .#uf2-oem-test-pke-bench`, flashed and run once, before the token used
-the engine. It times x^e mod n on
-the chip's public-key engine (PKE) and in software with crypto-bigint 0.7, on the
-same board, for a random odd modulus and random base and exponent. Times are
-measured on the chip around each operation, operand copies included, at 1 ms
-resolution. Every result that was also computed in software matched it.
+the engine. It times x^e mod n on the chip's public-key engine (PKE) and in software
+with crypto-bigint 0.7, on the same board, for a random odd modulus and random base
+and exponent. Times are measured on the chip around each operation, operand copies
+included, at 1 ms resolution. Every result that was also computed in software
+matched it.
 
 The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
 0xff. See the note on `bao1x-pke-clock` in [development.md](development.md).
@@ -112,7 +119,7 @@ The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
 - The spread of the PKE's times was 1 ms or less in every row.
 - In software a 3072-bit modular inverse takes 64 ms, x^65537 33 ms and a
   multiplication 3 ms; at 4096 bits, 114 ms, 58 ms and 5 ms.
-- Loading a modulus takes 1 to 7 ms. It includes the 6144-bit dummy multiply the
+- Loading a modulus takes 1 to 7 ms, including the 6144-bit dummy multiply the
   engine needs before each new modulus.
 - An RSA-1024 known answer, m^d mod n, passed three times out of three at 5 ms
   each, each after loading a different 256-bit modulus.
@@ -121,7 +128,8 @@ The PKE ran at 174 MHz: PLL1 at VCO/12 (`IPCPLLQ` 0x2320) and the clock gate at
   bits longer than the prime, and the modulus is the prime times a random factor,
   which the PKE pads to the next multiple of 256 bits. An RSA private operation
   done that way is two such halves. The token does not split the operation: it
-  runs one exponentiation over the whole modulus, the last two rows.
+  runs one exponentiation over the whole modulus, with an exponent 128 bits longer
+  than the modulus, which the last two rows come closest to.
 
 A later build of the same bench multiplies points on P-256, P-384 and P-521: the
 engine's point multiplication (k times a point, affine in and out) against the
@@ -133,9 +141,9 @@ p256, p384 and p521 crates' `ProjectivePoint` multiplication. Every result match
 | P-384 | 11 ms | 148 ms | 13.5 |
 | P-521 | 25 ms | 314 ms | 12.6 |
 
-- The engine's time follows the length of the scalar and, at 1 ms resolution,
-  nothing else: scalars of the same length with few or many bits set take the same
-  time.
+- At 1 ms resolution the engine's time follows the length of the scalar and nothing
+  else: scalars of the same length with few or many bits set take the same time.
+  Finer timing in [security.md](security.md), TIMING, does find a dependence.
 - The engine converts the curve's `a` in place when it converts a point, so the
   curve is loaded again before every multiplication, and the MIMMCR register must
   be 0. Loading a modulus after a longer one, or after another of the same length,
@@ -149,10 +157,10 @@ p256, p384 and p521 crates' `ProjectivePoint` multiplication. Every result match
 
 ## SOFTWARE ON THE CHIP
 
-`nix build .#uf2-oem-test-soft-bench`, flashed and run once. It times, on the
-chip and without the USB link, the software the token runs for AES-GCM and ML-DSA,
-split into the parts an engine or a change of approach could take over. Each time is
-the mean of the runs shown.
+`nix build .#uf2-oem-test-soft-bench`, flashed and run once. It times, on the chip
+and without the USB link, the software the token runs for AES-GCM and ML-DSA, split
+into the parts an engine or a change of approach could take over. Each time is the
+mean of the runs shown.
 
 | operation | time | runs |
 |---|---|---|
@@ -175,14 +183,13 @@ the mean of the runs shown.
 | sign with an expanded key, max | 183 ms | 489 ms | 196 ms |
 
 - Of 12 KiB of AES-GCM, 9.9 ms is AES in counter mode and 4.7 ms is GHASH. The
-  token's 28.4 ms for the same call leaves about 14 ms for the link. The chip's AES
-  engine does ECB, CBC, CTR, CFB and OFB but not GCM, so it could take over at most
-  the counter mode. The next section measures it.
-- At commit `9d47d79` the token expanded an ML-DSA key from its seed for every
-  signature, so a signature cost the expansion and the signing together; it now
-  keeps the expanded keys it last signed with. The expansion is mostly SHAKE128
-  making the matrix A. Signing takes a varying number of attempts; the signing rows
-  are from 20 signatures of one message with fresh randomness.
+  token's 28.4 ms for the same call, all in software, leaves about 14 ms for the
+  link. The chip's AES engine does ECB, CBC, CTR, CFB and OFB but not GCM, so it
+  can take over at most the counter mode; AES ENGINE measures it.
+- Key expansion is mostly SHAKE128 making the matrix A. The token keeps the
+  expanded keys it last signed with, so a signature costs the expansion only the
+  first time. Signing takes a varying number of attempts; the signing rows are from
+  20 signatures of one message with fresh randomness.
 - The hash engine has one fixed SHA-3 setting and the public-key engine works on
   big numbers, so neither fits ML-DSA's SHAKE or its arithmetic.
 
@@ -213,9 +220,10 @@ it, through a driver after `aes.c` in Crossbar's SDK
 Engine times include copying to and from SCE RAM. Software ECB encrypts one block
 at a time; software CTR is its share of `Aes256Gcm`, which works on several blocks
 at once. With the engine's counter mode and GHASH in software, 12 KiB of AES-GCM
-was estimated at about 7.3 ms on the chip instead of 14.6 ms. Since the token began
-using the engine, at commit `8a0257b`, a call from the host took 22.3 ms for 12 KiB
-instead of 28.4 ms, 3.7 ms for 1 KiB instead of 4.2 ms, and 2.2 ms for 64 bytes
-instead of 2.1 ms (`--only aes --rounds 10`). The token table, from after the
+was estimated at about 7.3 ms on the chip instead of 14.6 ms.
+
+Through the token (`--only aes --rounds 10`), the engine took a call from the host,
+at commit `8a0257b`, from 28.4 ms to 22.3 ms for 12 KiB and from 4.2 ms to 3.7 ms
+for 1 KiB; 64 bytes went from 2.1 ms to 2.2 ms. The token table, measured after the
 device began zeroing the buffers a request passes through (`4e62b7a`), has 24.6 ms
 and 4.0 ms.

@@ -291,7 +291,7 @@ def main():
     parser.add_argument("--module", default=os.environ.get("BAOHSM_MODULE") or os.environ.get("BAOHSM_TIMING_MODULE"))
     parser.add_argument("--only", default="pin,ecdsa,rsa,aes")
     parser.add_argument("--rounds", type=int, default=2000, help="timed runs of each signing and decryption test")
-    parser.add_argument("--pin-rounds", type=int, default=750, help="wrong PINs tried, a quarter as many right ones")
+    parser.add_argument("--pin-rounds", type=int, default=750, help="wrong PINs tried, a third as many right ones")
     parser.add_argument("--json", help="write the results here")
     args = parser.parse_args()
     if not args.module:
