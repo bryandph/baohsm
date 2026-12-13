@@ -96,6 +96,23 @@ pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
 
 The emulator refuses a pipe name that already exists, and keeps the name for as
 long as it runs. A board appears as a COM port: `$env:BAOHSM_DEVICE = 'COM5'`.
+A Dabao shows two USB serial devices in turn: the boot loader's console, beside
+its update drive, and once `boot` is typed there, the application's port, which is
+the one to name. Windows' own USB serial driver serves both.
+
+`scripts/windows-check.sh`, run from Git Bash, drives the module with OpenSC's
+`pkcs11-tool.exe` (`winget install OpenSC.OpenSC`) and checks every signature with
+OpenSSL, which must be 3.5 or later for ML-DSA, as Git for Windows' is:
+
+```sh
+cargo build -p baohsm-pkcs11 -p baohsm-emu
+bash scripts/windows-check.sh                   # the emulator, a new token
+BAOHSM_PIN=... bash scripts/windows-check.sh --device COM4
+```
+
+On a board it needs an initialised token and the user PIN, makes its keys under
+labels of its own, and destroys them at the end. It does not try a wrong PIN there,
+which would spend one of the five attempts.
 
 ## INTEROPERABILITY
 

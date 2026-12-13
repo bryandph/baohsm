@@ -118,8 +118,8 @@ device, usually through the `dialout` group.
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
 - `host/tool/`: the `baohsm` command, for backups and the collateral evidence.
-- `scripts/`: the interoperability test, the benchmark, the OEM signing checks and the
-  Linux packaging.
+- `scripts/`: the interoperability test, the Windows check, the benchmark, the OEM
+  signing checks and the Linux packaging.
 - `docs/`: the design, development, security and benchmark documents.
 - `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.
