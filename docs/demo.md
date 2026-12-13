@@ -11,6 +11,9 @@ paused and its commands copied.
 
 ## WHAT IT SHOWS
 
+- Flashing: the images for a board in OEM mode are built, RESET is pressed, the
+  loader and then the kernel and application are copied to the `BAOCHIP` drive, and
+  the bootloader's console is told to boot them.
 - The board: its serial port, and `baohsm collateral`, which reports OEM mode and
   keyed collateral.
 - The token through the PKCS#11 module: `pkcs11-tool` lists it, reads 32 bytes from
@@ -33,7 +36,9 @@ Every key the session makes is destroyed when it ends.
 `nix run .#demo` runs the session against a board, with every tool it uses. It needs
 `BAOHSM_DEVICE` set to the board's serial port and a token whose user PIN is
 123456; use only a board that holds nothing. Each command is typed out and run when
-Enter is pressed, or after `DEMO_PAUSE` seconds when that is set.
+Enter is pressed, or after `DEMO_PAUSE` seconds when that is set. It starts by
+flashing the board and waits for RESET to be pressed; `DEMO_FLASH=0` skips that, for
+a board already running the images.
 
 `scripts/record-demo.sh` records the session with asciinema and renders it:
 `target/demo/demo.cast`, `demo.gif` and a 3840x2160 `demo.mp4`, and the smaller

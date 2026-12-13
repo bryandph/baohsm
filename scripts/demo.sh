@@ -4,6 +4,10 @@
 #
 #   BAOHSM_DEVICE=/dev/cu.usbmodemXXXX3 nix run .#demo
 #
+# It starts by flashing the board: build the images, press RESET when asked,
+# and the script copies the loader and the kernel to the BAOCHIP drive and
+# boots them. DEMO_FLASH=0 skips that, for a board already running them.
+#
 # Run it from the top of the checkout. Each step prints its command, waits for
 # Enter (or DEMO_PAUSE seconds when that is set), then runs it. The commands are
 # the ones a person would type; the setup a person would do in another window
@@ -17,6 +21,9 @@ shopt -s expand_aliases
 : "${BAOHSM_DEVICE:?set BAOHSM_DEVICE to the board, e.g. /dev/cu.usbmodemXXXX3}"
 : "${BAOHSM_KMS_PLUGIN:?run this through nix run .#demo, which supplies the tools}"
 device=$BAOHSM_DEVICE
+# The board's console is the port before the application's: ...1 for ...3.
+console=${device%3}1
+drive=/Volumes/BAOCHIP
 repo=$PWD
 unset BAOHSM_DEVICE BAOHSM_PIN
 MOD=
@@ -69,6 +76,14 @@ until_ok() {
   return 1
 }
 
+# Wait, off screen, for a path to go away and then to come back: the drive
+# remounting after a copy.
+remount() {
+  local _
+  for _ in $(seq 20); do [[ -e $1 ]] || break; sleep 0.5; done
+  until_ok test -d "$1"
+}
+
 # Stop the server started last, off screen.
 stop_last() {
   kill %% 2>/dev/null
@@ -79,6 +94,25 @@ clear
 printf '%sbaohsm%s: an open hardware security module on the Baochip-1x\n' "$bold" "$reset"
 printf '%sA Dabao board on USB holds the keys; OpenSSL, step-ca and OpenBao use them through PKCS#11.%s\n' "$dim" "$reset"
 pause
+
+if [[ ${DEMO_FLASH:-1} != 0 ]]; then
+  title "Flashing the board"
+  say "Images for a board in OEM mode, signed for its third-party boot chain"
+  run 'nix build .#uf2-oem-test'
+  run 'ls -lh result/'
+  printf '\n%s# Press RESET on the board: it comes up as a USB drive%s\n' "$bold" "$reset"
+  # Pressing RESET is the cue; wait for the drive however long it takes.
+  until test -d "$drive"; do sleep 0.5; done
+  run "ls $drive"
+  run "cp result/loader.uf2 $drive/"
+  remount "$drive"
+  run "cp result/xous.uf2 $drive/"
+  until_ok test -e "$console"
+  say "The bootloader's console: tell it to boot the new images"
+  run 'ls /dev/cu.usbmodem*'
+  run "printf 'boot\\r' > $console"
+  until_ok test -e "$device"
+fi
 
 title "The board"
 run 'ls /dev/cu.usbmodem*'
