@@ -6,11 +6,11 @@ protocol - the baohsm wire protocol
 
 ## DESCRIPTION
 
-The host module and the device exchange requests and responses over a byte stream:
-USB serial (CDC) for a Dabao, or a Unix socket or pseudo-terminal for the emulator.
-Requests are serialised with `postcard`, cut into frames, and each frame is
-COBS-encoded with a checksum. The definitions live in `proto/`. This document
-describes protocol version 1. The token behind it is described in
+The host and the device exchange requests and responses over a byte stream: USB
+serial (CDC) for a Dabao; for the emulator, a Unix socket, a pseudo-terminal, or on
+Windows a named pipe. Messages are serialised with `postcard`, cut into frames, and
+each frame is COBS-encoded with a checksum. The definitions live in `proto/`. This
+document describes protocol version 1. The token behind it is described in
 [token.md](token.md), and the host side in [pkcs11.md](pkcs11.md).
 
 The host sends one request at a time and waits for its answer. The device answers
@@ -36,8 +36,7 @@ A message longer than 768 bytes is split across frames with the same request id 
 direction, numbered from 0, with the `more` flag on every frame but the last. A
 message is at most 16 KiB. The receiver rejects a fragment that is out of order,
 belongs to another message, would make the message too long, or is empty with the
-`more` flag set, and then starts
-afresh with the next fragment numbered 0.
+`more` flag set, and starts afresh with the next fragment numbered 0.
 
 A zero byte with nothing before it is not a frame and is skipped anywhere, including
 between the fragments of one message. A frame that fails to decode or whose checksum
@@ -45,12 +44,11 @@ does not match is dropped without an answer.
 
 ## ENCODING
 
-Message bodies use `postcard`. In short: an enum is a varint of the variant's
-position, counted from 0, followed by its fields; `u16` and `u32` are varints;
-`u8` and `bool` are one byte; byte strings and UTF-8 strings are a varint length and
-the bytes; `Option` is a byte 0 or 1 and then the value; struct fields follow in
-order. Variant positions are part of the protocol, so new variants are only added at
-the end.
+Message bodies use `postcard`. An enum is a varint of the variant's position,
+counted from 0, followed by its fields; `u16` and `u32` are varints; `u8` and `bool`
+are one byte; byte strings and UTF-8 strings are a varint length and the bytes;
+`Option` is a byte 0 or 1 and then the value; struct fields follow in order. Variant
+positions are part of the protocol, so new variants go only at the end.
 
 ## REQUESTS
 
@@ -103,16 +101,16 @@ has the procedure. The emulator answers it with `Unsupported`.
 | 4 | `Ok` | nothing |
 | 5 | `Object` | `ObjectInfo` |
 | 6 | `ObjectHandles` | list of `u32` |
-| 7 | `Data` | bytes: ciphertext, plaintext or a signature |
+| 7 | `Data` | bytes: ciphertext, plaintext, a signature or a piece of a backup |
 | 8 | `Collateral` | `CollateralInfo` |
 
 ## TYPES
 
 - `Role`: 0 `User`, 1 `SecurityOfficer`.
 - `KeyKind`: 0 `Aes256`, 1 `RetiredEcP256`, 2 `EcP384`, 3 `MlDsa44`, 4 `MlDsa65`,
-  5 `MlDsa87`, 6 `EcP521`, 7 `Rsa3072`, 8 `Rsa4096`, 9 `Ed25519`. P-256 is no longer
-  supported; its number is kept so that no other kind moves, and the device refuses to
-  make or use such a key.
+  5 `MlDsa87`, 6 `EcP521`, 7 `Rsa3072`, 8 `Rsa4096`, 9 `Ed25519`. Number 1 is
+  reserved so that no other kind moves; the device refuses to make or use a P-256
+  key.
 - `HashAlg`: 0 `Sha1`, 1 `Sha224`, 2 `Sha256`, 3 `Sha384`, 4 `Sha512`.
 - `Usage`: six `bool`s, in order `encrypt`, `decrypt`, `sign`, `verify`, `wrap`,
   `unwrap`. Fixed when the key is generated.
@@ -121,7 +119,8 @@ has the procedure. The emulator answers it with `Unsupported`.
   a secret: a chip in developer mode, or the emulator.
 - `StatusInfo`: `initialized: bool`, `label: string`, `user_pin_set: bool`,
   `login: Option<Role>`, `user_tries_left: u8`, `so_tries_left: u8`, `objects: u16`.
-  `objects` is 0 unless the user is logged in.
+  A tries count is 0 for a PIN that is locked or not set. `objects` is 0 unless the
+  user is logged in.
 - `ObjectInfo`: `handle: u32`, `kind: KeyKind`, `label: string`, `key_id: bytes`,
   `usage: Usage`, `public: bytes`. `public` is the uncompressed SEC1 point of an EC
   key, the modulus of an RSA key (big-endian, as long as the key; the public exponent
@@ -146,7 +145,7 @@ Limits: a PIN is 6 to 64 bytes; a backup passphrase 16 to 256; a token label at 
 | 2 | `Device` | Internal failure. | `CKR_DEVICE_ERROR` |
 | 3 | `PinIncorrect` | Wrong PIN; the attempt has been counted. | `CKR_PIN_INCORRECT` |
 | 4 | `PinLocked` | Too many wrong attempts. | `CKR_PIN_LOCKED` |
-| 5 | `PinLength` | PIN too short or too long. | `CKR_PIN_LEN_RANGE` |
+| 5 | `PinLength` | PIN or backup passphrase too short or too long. | `CKR_PIN_LEN_RANGE` |
 | 6 | `NotLoggedIn` | Needs a login, or another role. | `CKR_USER_NOT_LOGGED_IN` |
 | 7 | `AlreadyLoggedIn` | This role is logged in already. | `CKR_USER_ALREADY_LOGGED_IN` |
 | 8 | `AnotherRoleLoggedIn` | The other role is logged in. | `CKR_USER_ANOTHER_ALREADY_LOGGED_IN` |
@@ -171,32 +170,32 @@ of additional data. The nonce must be 12 bytes and the tag is always 16. The cal
 supplies the nonce and must never repeat one under the same key; the device does not
 check. Encryption returns ciphertext followed by the tag. Decryption returns nothing
 unless the tag verifies. On a Dabao the counter mode runs on the chip's AES engine
-when it passes its start-up check; 12 KiB then takes 25 ms, against 28 ms in
+when it passes its start-up check; 12 KiB takes 25 ms there, against 28 ms in
 software.
 
 **ECDSA.** The device signs a digest of 20 to 64 bytes that the host computed, with
 P-384 or P-521, and returns `r` followed by `s`, each as wide as the curve's field.
-The per-signature nonce is derived from the key and the digest (RFC 6979). A
-signature takes 21 ms with P-384 and 37 ms with P-521 on a Dabao, the nonce times the
-base point being worked out on the chip's public-key engine; in software, which is
-used if the engine is not working, it takes 0.31 s and 0.64 s. Making a key takes
-about 0.15 s and 0.32 s: its public key is worked out in software, where the result
-does not depend on the engine.
+The per-signature nonce is derived from the key and the digest (RFC 6979). On a
+Dabao a signature takes 21 ms with P-384 and 37 ms with P-521, with the nonce times
+the base point worked out on the chip's public-key engine; in software, used if the
+engine is not working, it takes 0.31 s and 0.64 s. Making a key takes about 0.15 s
+and 0.32 s: its public key is always worked out in software.
 
-**RSA.** Keys are 3072 or 4096 bits with public exponent 65537. Making one takes
-5 to 7 s for 3072 bits on a Dabao and 10 to 17 s for 4096, with the chip's public-key
-engine turning down candidates that are not prime; in software it takes 30 to 80 s
-and 20 s to 8 minutes. The time varies with how long the search for primes runs. A private operation takes 0.08 s with a 3072-bit
-key and 0.17 s with a 4096-bit one on the chip's public-key engine, and about twice
-that for the first after a login and every 32nd. In software, which is used if the
-engine is not working, it takes 1.5 s and 3.2 s. `RsaPkcs1Sign` pads `data` as RSASSA-PKCS1-v1_5
-(RFC 8017) and signs it; the host supplies the `DigestInfo`, or any data at least 11
-bytes shorter than the key. `RsaPssSign` signs a digest of the named hash with
-RSASSA-PSS, MGF1 on the same hash and a fresh salt of `salt_len` bytes; SHA-1 is
-refused. `RsaOaepDecrypt` takes a ciphertext as long as the key and returns the
-message, or `DecryptFailed` without saying which check failed. The label is at most
-1 KiB and MGF1 uses the named hash. There is no RSA encryption or verification
-request: both need only the public key.
+**RSA.** Keys are 3072 or 4096 bits with public exponent 65537. On a Dabao, making
+one takes 5 to 7 s for 3072 bits and 10 to 17 s for 4096, with the public-key engine
+turning down candidates that are not prime; in software it takes 30 to 80 s and 20 s
+to 8 minutes. The time varies with how long the search for primes runs. A private
+operation takes 0.08 s with a 3072-bit key and 0.17 s with a 4096-bit one on the
+engine, and about twice that for the first after a login and every 32nd after it; in
+software it takes 1.5 s and 3.2 s.
+
+`RsaPkcs1Sign` pads `data` as RSASSA-PKCS1-v1_5 (RFC 8017) and signs it; the host
+supplies the `DigestInfo`, or any data at least 11 bytes shorter than the key.
+`RsaPssSign` signs a digest of the named hash with RSASSA-PSS, MGF1 on the same hash
+and a fresh salt of `salt_len` bytes; SHA-1 is refused. `RsaOaepDecrypt` takes a
+ciphertext as long as the key and returns the message, or `DecryptFailed` without
+saying which check failed. The label is at most 1 KiB and MGF1 uses the named hash.
+There is no RSA encryption or verification request: both need only the public key.
 
 **Ed25519.** The pure form of RFC 8032: the device signs a message of up to 12 KiB
 in one request and returns the 64-byte signature. Ed25519ph and contexts are not
@@ -204,16 +203,18 @@ offered.
 
 **ML-DSA.** The pure form of FIPS 204: the device signs the message, not a digest. A
 message of up to 12 KiB goes in one `MlDsaSign`. A longer one goes as
-`MlDsaSignInit`, any number of `MlDsaSignUpdate` of up to 12 KiB, and
+`MlDsaSignInit`, any number of `MlDsaSignUpdate` of up to 12 KiB each, and
 `MlDsaSignFinal`, which returns the signature. The device keeps only a running hash,
 so length is unlimited. It holds one such operation at a time; starting another drops
 the first, and the operation ends with the login. The context string is up to 255
 bytes. Every signature mixes in 32 fresh random bytes; deterministic signing is not
-offered. While someone is logged in, the device keeps the keys it last signed with
-in their expanded form, up to about 160 KiB of them, which saves 39 to 107 ms on
-each later signature with the same key; it forgets them at logout and whenever a key
-is destroyed. A signature takes a varying number of attempts: on a Dabao the median
-is 66 ms, 100 ms and 109 ms for ML-DSA-44, 65 and 87, and a few take 300 to 450 ms.
+offered.
+
+While someone is logged in, the device keeps the keys it last signed with in their
+expanded form, up to about 160 KiB of them, which saves 39 to 107 ms on each later
+signature with the same key; it forgets them at logout and whenever a key is
+destroyed. A signature takes a varying number of attempts: on a Dabao the median is
+66 ms, 100 ms and 109 ms for ML-DSA-44, 65 and 87, and a few take 300 to 450 ms.
 
 `MlDsaSignMu` signs a value the host has already computed: mu, the 64-byte hash FIPS
 204 makes of the public key, the context and the message,
@@ -242,8 +243,9 @@ passphrase (see BACKUP in [token.md](token.md)).
   the login lasts until `Logout`, `Reset` or power loss.
 - The device does not detect AES-GCM nonce reuse.
 - With `MlDsaSignMu`, as with ECDSA and RSA, the device signs a hash it cannot check
-  against a message. A host that can ask for signatures can ask for one over any message, so
-  this gives the host nothing new, but the device cannot log or filter what it signs.
+  against a message. A host that can ask for signatures can ask for one over any
+  message, so this gives the host nothing new, but the device cannot log or filter
+  what it signs.
 
 ## SEE ALSO
 

@@ -22,34 +22,39 @@ Changes come in as pull requests against `main`, from a fork or a branch. Nobody
 pushes to `main` directly. A pull request is merged when:
 
 - the `ci` check is green;
-- the maintainer has approved it, as code owner of every file, and every
-  conversation on it is resolved;
+- the maintainer, code owner of every file, has approved it, and every conversation
+  on it is resolved;
 - its title is a conventional commit.
 
 Pull requests are squash-merged: the title becomes the one commit on `main`, and
-the description its body. Commits on the branch can say anything and do not need to
-be signed; the squash commit is signed by GitHub.
+the description its body. Commits on the branch can say anything and need not be
+signed; GitHub signs the squash commit.
 
-CI does not run on a pull request from someone outside the repository until the
-maintainer approves the run. Expect a short wait on the first push, and on later
-ones.
+CI runs on a pull request from outside the repository only once the maintainer
+approves the run, so expect a wait after each push.
 
 ## TITLES
 
 `type(scope): summary`, in the imperative and without a full stop. The types are
 `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`, `style` and
-`revert`; `!` after the type or scope marks a breaking change. The scopes in use are
-the crate or area: `core`, `proto`, `emu`, `pkcs11`, `tool`, `link`, `xous`,
-`keystore`, `host`, `docs`.
+`revert`; `!` after the type or scope marks a breaking change. The scope is the crate
+or area, such as `core`, `proto`, `emu`, `pkcs11`, `ksp`, `tool`, `link`, `xous`,
+`keystore`, `host` or `interop`.
+
+## AI USE
+
+Contributions made with AI tools are accepted. Every pull request says, honestly,
+whether AI was used and how.
 
 ## WHAT CI CHECKS
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs rustfmt, clippy with
 warnings as errors and the workspace tests on Linux, macOS and Windows; OpenSC's
-pkcs11-tool against the module on Windows; the Nix formatting and lints; the
-interoperability test and a benchmark round against the emulator; and the board
-images. [docs/development.md](docs/development.md) says how to run each
-one locally. Nothing in CI touches a board.
+`pkcs11-tool` against the module on Windows; the Kani proofs, Miri and a short
+fuzzing run; the Nix formatting and lints; the interoperability and conformance
+tests and a benchmark round against the emulator; the board images; and the pull
+request's title. [docs/development.md](docs/development.md) says how to run each one
+locally. Nothing in CI touches a board.
 
 ## CHANGES THAT NEED MORE
 
@@ -60,7 +65,7 @@ Say in the pull request what a change does to any of these, and how it was teste
   format ([docs/token.md](docs/token.md)): old tokens and backups must still load,
   or the change must say why not;
 - the firmware or the boot chain: say which board and boot chain it ran on. A change
-  that has only run on the emulator is welcome, but say so.
+  that has run only on the emulator is welcome, but say so.
 
 New cryptography comes from an existing, reviewed crate, not from this repository.
 

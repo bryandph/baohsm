@@ -14,13 +14,14 @@ protects it, and how its keys are backed up. The requests named here are defined
 
 The token has two roles: the security officer, who sets the token up, manages the
 user PIN and takes backups, and the user, who creates and uses keys. The officer is
-refused every key operation. One login exists per link; it lasts until
-`Logout`, `Reset`, or the link closing.
+refused every key operation. There is one login per link; it lasts until `Logout`,
+`Reset`, or the link closing.
 
 - `InitToken` on a fresh token sets the officer PIN and the label. On an initialised
-  token it needs the officer PIN and then destroys every key and the user PIN. On a
-  token whose storage cannot be read it needs no PIN, since none can be checked, and
-  starts again from nothing; the host module reports such a token as uninitialised.
+  token it needs the officer PIN, then destroys every key, the user PIN and the
+  backup passphrase. On a token whose storage cannot be read it needs no PIN, since
+  none can be checked, and starts again from nothing; the host module reports such a
+  token as uninitialised.
 - `InitPin` sets or replaces the user PIN, which also clears a locked user PIN.
 - `SetPin` changes the PIN of the role logged in, or the user PIN if nobody is.
 - The user PIN locks after 5 wrong attempts in a row and the officer PIN after 10.
@@ -42,8 +43,8 @@ refused every key operation. One login exists per link; it lasts until
   raises the counter to meet it. Every older record of the role, including those
   holding the PINs replaced, then reads as locked. If power fails before the counter
   is raised, the next attempt, or the next PIN set for the role, raises it first.
-  Initialising a token whose storage cannot be read raises both roles' counters once
-  more first, since the records it cannot read may include such a one.
+  Initialising a token whose storage cannot be read first raises both roles'
+  counters once more, since the records it cannot read may include such a one.
 - A counter wears out at 10,000. When a PIN works and its counter is at 9,000 or more,
   the role moves to the next counter in its bank, set up as for a new PIN. A record
   whose counter's successor has moved reads as locked, so the move retires the old
@@ -54,8 +55,8 @@ refused every key operation. One login exists per link; it lasts until
 ## KEY HIERARCHY
 
 - Every key record is encrypted with AES-256-GCM under one random 32-byte token key.
-  The token key is never stored in the clear and is held in memory only while the
-  user is logged in.
+  The token key is never stored in the clear and is held in memory only while
+  someone is logged in.
 - Each PIN has a record holding the token key encrypted under a key derived from that
   PIN: HKDF-SHA-256 with a 32-byte device secret as salt, the PIN as input, and
   `baohsm.pin.v2`, a role byte (1 user, 2 officer) and a 16-byte random salt as info.
@@ -66,11 +67,11 @@ refused every key operation. One login exists per link; it lasts until
 - The officer's record also holds the token key, which is what lets the officer
   replace a lost user PIN without losing keys. The two roles are separated by
   firmware policy, not by cryptography.
-- The key backups are sealed under (see BACKUP) opens every backup, and a backup
-  holds every key. So it is kept in the token state encrypted under the token key,
-  with AES-256-GCM and `baohsm.backup-key.v1` as additional data, and takes a PIN
-  to read, as the keys do. A state from firmware that kept it in the clear is read,
-  and the key is sealed at the next login.
+- The backup key (see BACKUP) opens every backup, and a backup holds every key, so
+  the token state keeps it encrypted under the token key, with AES-256-GCM and
+  `baohsm.backup-key.v1` as additional data: reading it takes a PIN, as the keys do.
+  A state that holds it in the clear, as earlier firmware wrote it, is read, and the
+  key is sealed at the next login.
 - Changing a PIN re-encrypts one record. Initialising the token draws a new token key
   and device secret, forgets the backup passphrase and raises both roles' counters,
   so old storage is useless afterwards.
@@ -88,15 +89,16 @@ The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
   `baohsm.token-state.v3`. A save overwrites the older copy, so a write cut short
   leaves the previous state readable. If the slots hold data but neither copy can be
   read, the token reports `StorageCorrupt`; it never falls back to looking fresh.
-- Keys are stored in blocks of 8 slots. Each key takes the first free run of as many
-  blocks as it needs: a 2-byte length, a 12-byte random nonce, and the AES-256-GCM
-  ciphertext and tag of the serialised record, with `baohsm.object.v2` as additional
-  data. The length says how many blocks the record spans. Most keys take one block;
-  an RSA-3072 key takes two, or three with a long label and id, and an RSA-4096 key
-  three. A Dabao has 188 blocks.
+- Keys are stored in blocks of 8 slots after the token state. Each key takes the
+  first free run of as many blocks as it needs: a 2-byte length, a 12-byte random
+  nonce, and the AES-256-GCM ciphertext and tag of the serialised record, with
+  `baohsm.object.v2` as additional data. The length says how many blocks the record
+  spans. Most keys take one block; an RSA-3072 key takes two, or three with a long
+  label and id, and an RSA-4096 key three. A Dabao has 188 blocks.
 - A key record is written once and destroyed by overwriting all its blocks; it is
-  never changed in place. A record that does not decrypt is treated as free, and so
-  is each of the blocks its length claims. Room is checked before a key is made, so
+  never changed in place. A block that starts a record that does not decrypt is
+  treated as free, and the blocks after it are read on their own, since a damaged
+  length could claim the next key's blocks. Room is checked before a key is made, so
   an RSA key is not generated for nothing.
 - The device never writes two records with one handle. If storage holds them, as it
   would if a record were copied, the first is listed and the others are cleared when
@@ -104,8 +106,9 @@ The device stores everything in fixed 32-byte slots; a Dabao has 1,536.
 - ML-DSA keys are stored as their 32-byte seed, Ed25519 keys as their 32-byte secret,
   EC keys as their scalar and RSA keys as their two primes, each half the length of
   the modulus. The rest of an RSA key is computed from the primes when it is used.
-- The index of keys is built at the first user login after power-up, by decrypting
-  every record and recomputing each public key, and kept until power is lost.
+- The index of keys is built at the first user login after power-up (or the first
+  backup or restore, for the officer), by decrypting every record and recomputing
+  each public key, and kept until power is lost.
 - Handles count up and are not reused until the token is initialised again.
 
 ## BACKUP
@@ -115,11 +118,11 @@ handle given out. It holds no PIN, token label or device secret, so it can be
 restored onto any baohsm token, which keeps its own PINs.
 
 - The officer sets the passphrase with `SetBackupPassphrase`. Replacing one needs
-  the current one in `old`; while none is set `old` is ignored. The token keeps the
+  the current one in `old`; while none is set, `old` is ignored. The token keeps the
   key derived from the passphrase, not the passphrase, so taking a backup needs only
-  the officer's login, but the officer cannot choose what it is sealed under without
-  knowing the passphrase already. That holds once a passphrase is set: until then,
-  whoever has the officer's PIN can set one and take a backup.
+  the officer's login, but once a passphrase is set the officer cannot change what
+  backups are sealed under without knowing it. Until one is set, whoever has the
+  officer PIN can set one and take a backup.
 - The key is Argon2id (version 0x13, one lane) over the passphrase with a 16-byte
   random salt, 256 KiB of memory and 64 passes, about 2 s on a Dabao. Cost and salt
   are kept with the key and written into every backup.
@@ -127,13 +130,14 @@ restored onto any baohsm token, which keeps its own PINs.
   offsets read on in the same backup. An answer shorter than 12 KiB is the last.
 - `RestoreWrite` sends a backup in pieces of up to 12 KiB, each at the offset where
   the last ended; offset 0 starts afresh. A backup is at most 64 KiB.
-  `RestoreFinish` opens it and stores its keys under their original handles. Only a
-  token on which no key has been made since initialisation takes a restore; if
-  power cuts one short, running it again finishes it. A key made before then
-  takes a handle past those of the keys the restore left. A token with no backup
-  passphrase takes on the one that opened the backup, with a key it derives itself:
-  a new salt and its own cost, whatever cost the backup names.
-- A backup in progress ends with the login.
+  `RestoreFinish` opens it and stores its keys under their original handles.
+- Only a token on which no key has been made since initialisation takes a restore.
+  If power cuts a restore short, running it again finishes it; a key made in
+  between takes a handle past those of the restored keys, and the token then
+  refuses the restore. A token with no backup passphrase takes on the one that
+  opened the backup, with a key it derives itself: a new salt and its own cost,
+  whatever cost the backup names.
+- A backup or restore in progress ends with the login.
 
 The file, integers little-endian:
 
@@ -152,7 +156,8 @@ The header is the additional data. The plaintext is the `postcard` encoding of
 `label: string`, `key_id: bytes`, `usage: Usage` and `secret: bytes`, the secret as
 stored (see STORAGE). A device refuses a backup that asks for more than 512 KiB,
 more than 256 passes, or more than twice the work of its own setting (memory times
-passes), and any key it could not have made itself.
+passes), and one holding a key it could not have made itself or two keys with one
+handle.
 
 The `baohsm` command (`host/tool`) drives these requests:
 
