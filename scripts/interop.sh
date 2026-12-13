@@ -267,6 +267,14 @@ kid() { printf '%s%s' "$run" "$1"; }
 
 if wanted openssl; then
   section "OpenSSL and OpenSC"
+  # Invert one byte of a file in place. Writing a fixed value could leave the
+  # byte as it was, 1 time in 256, and the altered input would not be altered.
+  flip_byte() {
+    local b
+    b=$(od -An -tu1 -j "$2" -N1 "$1" | tr -d ' ')
+    # shellcheck disable=SC2059 # the format is the byte, as an octal escape
+    printf "\\$(printf '%03o' $((b ^ 0xff)))" | dd of="$1" bs=1 seek="$2" conv=notrunc 2>/dev/null
+  }
   random_32() { [ "$("${P[@]}" --generate-random 32 | wc -c | tr -d ' ')" = 32 ]; }
   wrong_pin() { ! pkcs11-tool --module "$module" --login --pin wrong-pin-0 -O; }
   check "random, 32 bytes" random_32
@@ -282,7 +290,7 @@ if wanted openssl; then
   check "AES-GCM encrypt" "${P[@]}" --encrypt "${gcm[@]}" -i "$work/plain.bin" -o "$work/cipher.bin"
   check "AES-GCM decrypt round trip" gcm_round_trip
   cp "$work/cipher.bin" "$work/bad.bin"
-  printf '\xff' | dd of="$work/bad.bin" bs=1 seek=10 conv=notrunc 2>/dev/null
+  flip_byte "$work/bad.bin" 10
   check "AES-GCM refuses altered ciphertext" gcm_altered
 
   head -c 3000 /dev/urandom >"$work/msg.bin"
@@ -331,7 +339,7 @@ if wanted openssl; then
   }
   rsa_oaep_altered() {
     cp "$work/dek.enc" "$work/dek.bad" &&
-      printf '\xff' | dd of="$work/dek.bad" bs=1 seek=40 conv=notrunc 2>/dev/null &&
+      flip_byte "$work/dek.bad" 40 &&
       ! "${P[@]}" --decrypt --mechanism RSA-PKCS-OAEP --hash-algorithm SHA256 --mgf MGF1-SHA256 --id "$(kid c3)" \
         -i "$work/dek.bad" -o "$work/dek.bad.out"
   }
