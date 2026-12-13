@@ -6,8 +6,7 @@ step-ca and OpenBao. Captions marked `chip:` name the hardware each step uses.
 ![baohsm on a Dabao](demo.gif)
 
 Watch it in a player you can pause and copy from on
-[asciinema.org](https://asciinema.org/a/690PHGeyjfos4Zy1), or play
-[demo.cast](demo.cast) with `asciinema play`.
+[asciinema.org](https://asciinema.org/a/690PHGeyjfos4Zy1).
 
 ## RECORDING IT
 
