@@ -90,6 +90,18 @@ fn device_path(path: &Path) -> io::Result<Vec<u16>> {
     }
 }
 
+/// The error for a COM port another program kept for the whole wait.
+fn busy(named: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        format!(
+            "{} is in use by another program; it was still busy after {} s",
+            named.display(),
+            TIMEOUT.as_secs()
+        ),
+    )
+}
+
 fn millis_until(deadline: Instant) -> u32 {
     let left = deadline.saturating_duration_since(Instant::now());
     // `INFINITE` is `u32::MAX`; anything short of it is a real limit.
@@ -166,24 +178,30 @@ impl Port {
     }
 
     /// Opens a COM port for this program alone, in raw mode.
-    pub(crate) fn open_serial(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open_serial(named: &Path) -> io::Result<Self> {
         let deadline = Instant::now() + TIMEOUT;
-        let path = device_path(path)?;
+        let path = device_path(named)?;
         // Windows lets one handle at a time have a COM port, whoever asks,
         // administrators included: no other program can slip requests into
         // a login or read its answers, and none needs a lock to keep out.
         // Another program holding the port makes this open fail as denied,
         // so it is tried again until that program is done or the time is up.
+        // Windows says only "access denied", which reads as a matter of
+        // rights; the error says what it means here.
+        let held = |err: &io::Error| {
+            matches!(
+                err.raw_os_error(),
+                Some(code) if code == ERROR_ACCESS_DENIED as i32
+                    || code == ERROR_SHARING_VIOLATION as i32
+            )
+        };
         let handle = loop {
             match open(&path) {
                 Ok(handle) => break handle,
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(code) if code == ERROR_ACCESS_DENIED as i32
-                            || code == ERROR_SHARING_VIOLATION as i32
-                    ) && Instant::now() < deadline =>
-                {
+                Err(err) if held(&err) => {
+                    if Instant::now() >= deadline {
+                        return Err(busy(named));
+                    }
                     thread::sleep(Duration::from_millis(50));
                 }
                 Err(err) => return Err(err),
@@ -418,6 +436,16 @@ mod tests {
     fn a_path_with_a_nul_is_refused() {
         let err = device_path(Path::new("COM5\0COM6")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn a_busy_port_says_so() {
+        let err = busy(Path::new("COM4"));
+        assert_eq!(err.kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(
+            err.to_string(),
+            "COM4 is in use by another program; it was still busy after 10 s"
+        );
     }
 
     #[test]
