@@ -195,5 +195,5 @@ apart from these departures:
 
 ## SEE ALSO
 
-[protocol.md](protocol.md), [token.md](token.md),
+[protocol.md](protocol.md), [token.md](token.md), [ksp.md](ksp.md),
 [README.md](../README.md), [development.md](development.md).

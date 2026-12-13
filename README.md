@@ -3,6 +3,7 @@
 ## NAME
 
 baohsm - an open hardware security module for the Baochip-1x, with a PKCS#11 module
+and a Windows CNG key storage provider
 
 ## SYNOPSIS
 
@@ -66,6 +67,14 @@ the board is a COM port and the emulator serves a named pipe.
 checks every signature with OpenSSL; CI runs it and the workspace tests on Windows,
 beside Linux and macOS.
 
+On Windows the token's keys are also reached through CNG, by a key storage provider:
+`certutil`, `certreq`, the certificate enrolment wizard and .NET's `CngKey` use them
+as they use a smart card's. Through it, on the board, an Active Directory CA has
+issued a certificate for a P-384 key the board made, with one PIN prompt in the
+wizard, and the board's RSA-3072/4096, ECDSA P-384/P-521 and ML-DSA-44/65/87 keys
+have signed, and RSA decrypted, with Windows' own primitives checking each result.
+[docs/ksp.md](docs/ksp.md) describes it.
+
 The board protects nothing yet. Its A0 silicon lets boot0 be rewritten, its boot0
 predates the counter-signature check, and the images are signed with keys anyone
 has. Secrecy needs a `-WD` (A2) part and a boot1 carrying our own keys, signed by
@@ -100,9 +109,11 @@ nix build .#tool     # the baohsm command, for backups
 
 Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
 Rust toolchain; on Windows, the MSVC one, which builds `baohsm_pkcs11.dll` and
-`baohsm.exe`. [docs/development.md](docs/development.md) covers the emulator, the
-tests and benchmark, the firmware and board images, flashing, the Linux packages,
-Windows, CI and releases.
+`baohsm.exe`, and with `-p baohsm-ksp` the key storage provider, `baohsm_ksp.dll`,
+installed as [docs/ksp.md](docs/ksp.md) says.
+[docs/development.md](docs/development.md) covers the emulator, the tests and
+benchmark, the firmware and board images, flashing, the Linux packages, Windows, CI
+and releases.
 
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group. Windows needs no setup, but gives a COM
@@ -126,8 +137,9 @@ does when another has it.
 - `device/emu/`: that logic on a Unix socket or a pseudo-terminal, or on Windows a
   named pipe.
 - `device/xous/`: the Xous application for the Dabao.
-- `host/link/`: the host end of the link, shared by the next two.
+- `host/link/`: the host end of the link, shared by the next three.
 - `host/pkcs11/`: the PKCS#11 module.
+- `host/ksp/`: the CNG key storage provider for Windows.
 - `host/tool/`: the `baohsm` command, for backups and the collateral evidence.
 - `scripts/`: the interoperability test, the Windows check, the benchmark, the OEM
   signing checks and the Linux packaging.
@@ -182,6 +194,7 @@ how a change is merged. Report vulnerabilities privately, as
 - [docs/protocol.md](docs/protocol.md): the wire protocol.
 - [docs/token.md](docs/token.md): roles, PINs, key hierarchy, storage and backup.
 - [docs/pkcs11.md](docs/pkcs11.md): the PKCS#11 module and its link to the device.
+- [docs/ksp.md](docs/ksp.md): the CNG key storage provider for Windows.
 - [docs/security.md](docs/security.md): the cryptography, and how the chip's engines are used.
 - [docs/benchmark.md](docs/benchmark.md): times measured on a Dabao.
 - [docs/demo.md](docs/demo.md): a recorded terminal demo on a Dabao.

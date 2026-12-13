@@ -99,6 +99,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "baohsm-ksp"
+version = "0.2.0"
+dependencies = [
+ "baohsm-core",
+ "baohsm-emu",
+ "baohsm-link",
+ "baohsm-proto",
+ "ml-dsa",
+ "p384",
+ "p521",
+ "rsa",
+ "sha2",
+ "shake",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
 name = "baohsm-link"
 version = "0.2.0"
 dependencies = [
