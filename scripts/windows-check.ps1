@@ -16,7 +16,8 @@ Build first: cargo build -p baohsm-pkcs11 -p baohsm-emu
 
 pkcs11-tool.exe is taken from PKCS11_TOOL, else from OpenSC's default place,
 where `winget install OpenSC.OpenSC` puts it. OpenSSL is taken from OPENSSL,
-else from PATH, else from Git for Windows; it must be 3.5 or later for ML-DSA.
+else it is the first 3.5 or later, as ML-DSA needs, on PATH or where Git for
+Windows or Shining Light's installer puts it.
 
 .EXAMPLE
 .\scripts\windows-check.ps1
@@ -40,8 +41,29 @@ if (-not $Module) {
     $Module = $env:BAOHSM_MODULE ?? (Join-Path $repo 'target\debug\baohsm_pkcs11.dll')
 }
 $tool = $env:PKCS11_TOOL ?? 'C:\Program Files\OpenSC Project\OpenSC\tools\pkcs11-tool.exe'
-$openssl = $env:OPENSSL ?? (Get-Command openssl -ErrorAction SilentlyContinue)?.Source ??
-    'C:\Program Files\Git\mingw64\bin\openssl.exe'
+
+# The OpenSSL to check with: OPENSSL if set, else the first of those on PATH,
+# Git for Windows' and Shining Light's that is 3.5 or later, as ML-DSA needs.
+# A machine can have several, the first on PATH not always the newest.
+function Get-OpenSslVersion([string]$Path) {
+    $said = & $Path version 2>$null | Out-String
+    if ($said -match 'OpenSSL (\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2])" }
+}
+$openssl = $env:OPENSSL
+if (-not $openssl) {
+    $candidates = @(
+        (Get-Command openssl -All -CommandType Application -ErrorAction SilentlyContinue).Source
+        'C:\Program Files\Git\mingw64\bin\openssl.exe'
+        'C:\Program Files\Git\usr\bin\openssl.exe'
+        'C:\Program Files\OpenSSL-Win64\bin\openssl.exe'
+    ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    $openssl = $candidates | Where-Object { (Get-OpenSslVersion $_) -ge [version]'3.5' } |
+        Select-Object -First 1
+    if (-not $openssl) {
+        Write-Error "no OpenSSL 3.5 or later among: $($candidates -join ', '); set OPENSSL" -ErrorAction Continue
+        exit 2
+    }
+}
 
 function Stop-Usage([string]$Message) {
     Write-Error $Message -ErrorAction Continue
@@ -49,7 +71,7 @@ function Stop-Usage([string]$Message) {
 }
 if (-not (Test-Path $Module)) { Stop-Usage "no module at ${Module}: build it, or pass -Module" }
 if (-not (Test-Path $tool)) { Stop-Usage "no pkcs11-tool at ${tool}: install OpenSC, or set PKCS11_TOOL" }
-if (-not (Test-Path $openssl)) { Stop-Usage "no openssl at ${openssl}: install Git for Windows, or set OPENSSL" }
+if (-not (Test-Path $openssl)) { Stop-Usage "no openssl at ${openssl}" }
 $Module = (Resolve-Path $Module).Path
 
 $work = Join-Path ([IO.Path]::GetTempPath()) "baohsm-windows.$([IO.Path]::GetRandomFileName())"
@@ -157,7 +179,7 @@ try {
         $where = 'the emulator'
     }
     "baohsm Windows check against $where"
-    & $openssl version
+    "$openssl`n$(& $openssl version)"
 
     $plain = Join-Work 'plain.bin'
     $message = Join-Work 'msg.bin'

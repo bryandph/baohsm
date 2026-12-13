@@ -348,7 +348,9 @@ GitHub Actions runs `.github/workflows/ci.yml` on every push to main and every p
 request:
 
 - `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
-  Linux and macOS;
+  Linux, macOS and Windows;
+- on Windows, `scripts/windows-check.ps1` against the emulator, with OpenSC's
+  release, pinned by its SHA-256;
 - the Kani proofs in `proto`, `device/core` and `host/pkcs11` (see VERIFICATION);
 - Miri over the host tests that make no system calls (see VERIFICATION);
 - each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);
