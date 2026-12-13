@@ -172,6 +172,7 @@ how a change is merged. Report vulnerabilities privately, as
 - [docs/pkcs11.md](docs/pkcs11.md): the PKCS#11 module and its link to the device.
 - [docs/security.md](docs/security.md): the cryptography, and how the chip's engines are used.
 - [docs/benchmark.md](docs/benchmark.md): times measured on a Dabao.
+- [docs/demo.md](docs/demo.md): a recorded terminal demo on a Dabao.
 - [docs/oem-signing.md](docs/oem-signing.md): Baochip's six tests for a signed third-party
   boot1, and how to show each one.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how pull requests are checked and merged.

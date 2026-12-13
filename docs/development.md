@@ -15,6 +15,7 @@ nix run .#p11test [-- --module PATH] [--keep]
 nix run .#timing [-- --device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]
 nix run .#bench [-- --device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]
 nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
+nix run .#demo                  # with BAOHSM_DEVICE set; see demo.md
 nix build .#pkcs11 | .#tool | .#emulator | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test]
 xous-xtask dabao baohsm-xous:<path> --no-timestamp    # in a xous-core checkout
