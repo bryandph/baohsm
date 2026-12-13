@@ -26,10 +26,20 @@ regsvr32 %SystemRoot%\System32\baohsm_ksp.dll
 registers the provider for every user of the machine. CNG records only the DLL's
 file name and loads it from System32, as it does its own providers, so
 `DllRegisterServer` refuses a copy anywhere else ("The specified path is invalid")
-rather than register one that would never be found. To update the provider, copy
-the new DLL over the old; programs that have the old one loaded keep it until they
-restart. `regsvr32 /u` with the same path removes the provider; keys stay on the
-device.
+rather than register one that would never be found. `regsvr32 /u` with the same
+path removes the provider; keys stay on the device.
+
+To update the provider, rename the old DLL and copy the new one in its place:
+Windows will not overwrite a DLL that a program has loaded, but will rename it.
+
+```text
+move %SystemRoot%\System32\baohsm_ksp.dll %SystemRoot%\System32\baohsm_ksp.dll.old
+copy baohsm_ksp.dll %SystemRoot%\System32\
+```
+
+Programs that have the old one loaded, the certificate manager among them, keep it
+until they restart; delete the `.old` file once none does. There is no need to
+register the provider again.
 
 The provider finds the device from `BAOHSM_DEVICE`, or the emulator from
 `BAOHSM_SOCKET`, and checks `BAOHSM_SERIAL` if it is set, as
@@ -146,6 +156,41 @@ elsewhere, is forgotten, and the user is asked for the new one.
 While a program holds the provider open, other programs cannot reach a device on a
 serial port. A link that fails is dropped, and the call returns
 `NTE_DEVICE_NOT_READY`; the next call opens it again.
+
+## CERTIFICATES
+
+To have a certificate authority issue a certificate for a key on the token, enrol
+through this provider, by any of Windows' usual ways:
+
+- The certificate manager's enrolment wizard (`certmgr.msc`, then All Tasks,
+  Request New Certificate). Under the template's Details, Properties, Private Key,
+  Cryptographic Service Provider, choose `baohsm Key Storage Provider` and only it,
+  with a key length and algorithm the template allows. Without that the wizard makes
+  the key in the Microsoft Software Key Storage Provider.
+- `certreq -new` with an INF that names the provider:
+
+  ```text
+  [NewRequest]
+  Subject = "CN=example"
+  ProviderName = "baohsm Key Storage Provider"
+  KeyAlgorithm = ECDSA_P384
+  KeyLength = 384
+  RequestType = PKCS10
+  ```
+
+  then `certreq -submit` and `certreq -accept`.
+
+An Active Directory Certificate Services template must let the requester choose
+the provider: a template that lists providers of its own (as "Requests must use
+one of the following providers") is not offered for this one. The wizard asks for
+the PIN once, titled as the template's key is, and the certificate it installs in
+the user's store points at the key on the token.
+
+`certutil -user -store My` tests each certificate's key with a signature, and so
+asks for the PIN; `certutil -user -silent -store My` lists without asking.
+
+ML-DSA certificates need a certificate authority whose Windows knows ML-DSA;
+Windows Server 2022's does not.
 
 ## SECURITY CONSIDERATIONS
 
