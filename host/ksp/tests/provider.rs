@@ -64,8 +64,13 @@ enum Typed {
 /// window.
 type Asked = (Option<String>, Option<String>, isize);
 
+/// What a key's UI policy put in each prompt: the title, and what the
+/// program calls the key and says of it.
+type Shown = (Option<String>, Option<String>, Option<String>);
+
 static SCRIPT: Mutex<VecDeque<Typed>> = Mutex::new(VecDeque::new());
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
+static SHOWN: Mutex<Vec<Shown>> = Mutex::new(Vec::new());
 
 /// Stands in for the dialog: answers from the script, and notes what it
 /// was asked. A prompt nobody scripted is a failure.
@@ -74,6 +79,11 @@ fn scripted(request: &test_support::Request) -> Answer {
         request.context.map(str::to_string),
         request.warning.map(str::to_string),
         request.window,
+    ));
+    SHOWN.lock().unwrap().push((
+        request.title.map(str::to_string),
+        request.friendly_name.map(str::to_string),
+        request.description.map(str::to_string),
     ));
     match SCRIPT.lock().unwrap().pop_front() {
         Some(Typed::Pin(pin)) => Answer::Pin(Zeroizing::new(pin.into())),
@@ -87,12 +97,34 @@ fn scripted(request: &test_support::Request) -> Answer {
 fn script(answers: &[Typed]) {
     *SCRIPT.lock().unwrap() = answers.iter().copied().collect();
     ASKED.lock().unwrap().clear();
+    SHOWN.lock().unwrap().clear();
 }
 
 /// What the prompts were asked since `script`; every answer was used.
 fn asked() -> Vec<Asked> {
     assert!(SCRIPT.lock().unwrap().is_empty(), "answers left over");
     ASKED.lock().unwrap().clone()
+}
+
+/// What UI policies put in the prompts since `script`.
+fn shown() -> Vec<Shown> {
+    SHOWN.lock().unwrap().clone()
+}
+
+/// A `UI Policy` property value as CNG hands it to a provider, whatever
+/// the program set: an `NCRYPT_UI_POLICY_BLOB`, the version, the flags and
+/// the byte length of each string, then the title, friendly name and
+/// description with their terminators.
+fn ui_policy(version: u32, flags: u32, strings: [Option<&str>; 3]) -> Vec<u8> {
+    let strings = strings.map(|text| text.map(wide_bytes).unwrap_or_default());
+    let mut blob: Vec<u8> = [version, flags]
+        .into_iter()
+        .chain(strings.iter().map(|text| text.len() as u32))
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    assert_eq!(blob.len(), size_of::<NCRYPT_UI_POLICY_BLOB>());
+    blob.extend(strings.concat());
+    blob
 }
 
 fn ok(status: HRESULT) -> Result<(), HRESULT> {
@@ -553,6 +585,37 @@ fn programs_use_the_devices_keys_through_cng() {
             dword(&api.key_property(provider, pending, "Length").unwrap()),
             3072
         );
+        // The enrolment wizard sets a UI policy on every key it makes.
+        // Asking for the PIN before use the device does; asking at every
+        // use it cannot promise.
+        let policy = |version, flags| ui_policy(version, flags, [None; 3]);
+        for flags in [0, NCRYPT_UI_PROTECT_KEY_FLAG] {
+            api.set_key(provider, pending, "UI Policy", &policy(1, flags))
+                .unwrap();
+        }
+        assert_eq!(
+            api.set_key(
+                provider,
+                pending,
+                "UI Policy",
+                &policy(1, NCRYPT_UI_FORCE_HIGH_PROTECTION_FLAG)
+            ),
+            Err(NTE_NOT_SUPPORTED)
+        );
+        assert_eq!(
+            api.set_key(provider, pending, "UI Policy", &policy(2, 0)),
+            Err(NTE_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            api.set_key(provider, pending, "UI Policy", &policy(1, 0)[..8]),
+            Err(NTE_INVALID_PARAMETER)
+        );
+        // A string longer than what follows the lengths.
+        let short = ui_policy(1, 0, [Some("Creating a key"), None, None]);
+        assert_eq!(
+            api.set_key(provider, pending, "UI Policy", &short[..short.len() - 2]),
+            Err(NTE_INVALID_PARAMETER)
+        );
         assert_eq!(
             api.export(provider, pending, "RSAPUBLICBLOB"),
             Err(NTE_BAD_KEY_STATE)
@@ -599,6 +662,11 @@ fn programs_use_the_devices_keys_through_cng() {
         assert_eq!(dword(&property("Length")), 384);
         assert_eq!(dword(&property("Key Usage")), NCRYPT_ALLOW_SIGNING_FLAG);
         assert_eq!(dword(&property("Export Policy")), 0);
+        // No key is used without the PIN, and so each says.
+        assert_eq!(
+            property("UI Policy"),
+            ui_policy(1, NCRYPT_UI_PROTECT_KEY_FLAG, [None; 3])
+        );
 
         let blob = api.export(provider, key, "ECCPUBLICBLOB").unwrap();
         assert_eq!(dword(&blob[..4]), BCRYPT_ECDSA_PUBLIC_P384_MAGIC);
@@ -934,8 +1002,35 @@ fn programs_use_the_devices_keys_through_cng() {
         );
         link.close().unwrap();
     }
+    // Asked while a key is made, as the enrolment wizard makes one, the
+    // dialog has the title and words of the key's UI policy.
+    let pending = api.create(fourth, "ECDSA_P384", "enrolled", 0).unwrap();
+    let policy = ui_policy(
+        1,
+        NCRYPT_UI_PROTECT_KEY_FLAG,
+        [Some("Creating a key"), Some("Mail"), Some("Signs mail.")],
+    );
+    api.set_key(fourth, pending, "UI Policy", &policy).unwrap();
     script(&[Typed::Pin("changed-pin")]);
-    assert_eq!(api.keys(fourth).map(|keys| keys.len()), Ok(2));
+    api.finalize(fourth, pending).unwrap();
     assert_eq!(asked(), vec![(None, None, 0)]);
+    assert_eq!(
+        shown(),
+        vec![(
+            Some("Creating a key".into()),
+            Some("Mail".into()),
+            Some("Signs mail.".into())
+        )]
+    );
+    // Made, the key takes no new policy.
+    assert_eq!(
+        api.set_key(fourth, pending, "UI Policy", &policy),
+        Err(NTE_NOT_SUPPORTED)
+    );
+    assert_eq!(unsafe { api.0.DeleteKey.unwrap()(fourth, pending, 0) }, 0);
+    api.free_key(fourth, pending);
+    script(&[]);
+    assert_eq!(api.keys(fourth).map(|keys| keys.len()), Ok(2));
+    asked();
     assert_eq!(api.free(fourth), 0);
 }

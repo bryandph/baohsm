@@ -18,12 +18,14 @@ use baohsm_proto::message::{
     Response, Role, Usage,
 };
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Security::Cryptography::{NCRYPT_IMPL_HARDWARE_FLAG, NCRYPT_SILENT_FLAG};
+use windows_sys::Win32::Security::Cryptography::{
+    NCRYPT_IMPL_HARDWARE_FLAG, NCRYPT_SILENT_FLAG, NCRYPT_UI_PROTECT_KEY_FLAG,
+};
 use windows_sys::core::HRESULT;
 use zeroize::Zeroizing;
 
 use crate::alg::{self, Described, Spec};
-use crate::ffi::{self, Result};
+use crate::ffi::{self, Result, UiPolicy};
 use crate::prompt::{self, Answer};
 
 pub type Handle = usize;
@@ -56,6 +58,11 @@ pub struct Ui {
     window: isize,
     /// What the program says it is doing, to show in the dialog.
     context: Option<String>,
+    /// From a new key's UI policy: the dialog's title, and what the
+    /// program calls the key and says of it.
+    title: Option<String>,
+    friendly_name: Option<String>,
+    description: Option<String>,
 }
 
 enum KeyState {
@@ -153,6 +160,10 @@ impl Ksp {
             if own.context.is_some() {
                 ui.context.clone_from(&own.context);
             }
+            // Only a key has a UI policy.
+            ui.title.clone_from(&own.title);
+            ui.friendly_name.clone_from(&own.friendly_name);
+            ui.description.clone_from(&own.description);
         }
         Ok((flags & NCRYPT_SILENT_FLAG == 0).then_some(ui))
     }
@@ -329,6 +340,8 @@ impl Ksp {
             // The private half never leaves the device.
             "Export Policy" => ffi::dword_bytes(0),
             "Key Type" => ffi::dword_bytes(0),
+            // Every key needs the PIN before it is used.
+            "UI Policy" => ffi::ui_policy_bytes(NCRYPT_UI_PROTECT_KEY_FLAG),
             _ => alg::key_property(described, property)?,
         })
     }
@@ -385,6 +398,9 @@ impl Ksp {
         property: &str,
         value: &[u8],
     ) -> Result<()> {
+        if property == "UI Policy" {
+            return self.set_ui_policy(provider, key, ffi::ui_policy(value)?);
+        }
         let found = self.key_mut(provider, key)?;
         let KeyState::Pending { spec, usage, .. } = &mut found.state else {
             return self.set_common_property(provider, Some(key), property, value);
@@ -403,6 +419,29 @@ impl Ksp {
             },
             _ => self.set_common_property(provider, Some(key), property, value),
         }
+    }
+
+    /// Takes the UI policy a new key is asked to have, as the certificate
+    /// enrolment wizard sets on every key it makes. Asking the user before
+    /// the key is used, `NCRYPT_UI_PROTECT_KEY_FLAG`, the device does
+    /// already: no key is used without the PIN. Asking at every use, or
+    /// another way of asking, it cannot promise, since the PIN is kept for
+    /// the process. The policy's title and words about the key go in the
+    /// PIN dialog for as long as the program holds the key.
+    fn set_ui_policy(&mut self, provider: Handle, key: Handle, policy: UiPolicy) -> Result<()> {
+        let found = self.key_mut(provider, key)?;
+        if !matches!(found.state, KeyState::Pending { .. }) {
+            return Err(NTE_NOT_SUPPORTED);
+        }
+        match (policy.version, policy.flags & !NCRYPT_UI_PROTECT_KEY_FLAG) {
+            (1, 0) => {}
+            (1, _) => return Err(NTE_NOT_SUPPORTED),
+            _ => return Err(NTE_INVALID_PARAMETER),
+        }
+        found.ui.title = policy.title;
+        found.ui.friendly_name = policy.friendly_name;
+        found.ui.description = policy.description;
+        Ok(())
     }
 }
 
@@ -495,6 +534,9 @@ impl Session {
         loop {
             let request = prompt::Request {
                 context: ui.context.as_deref(),
+                title: ui.title.as_deref(),
+                friendly_name: ui.friendly_name.as_deref(),
+                description: ui.description.as_deref(),
                 warning,
                 window: ui.window,
             };

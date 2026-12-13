@@ -33,6 +33,11 @@ use crate::ffi::wide;
 pub struct Request<'a> {
     /// What the program says it is doing, if it said.
     pub context: Option<&'a str>,
+    /// What the program asked the key's dialogs be titled, in its UI policy.
+    pub title: Option<&'a str>,
+    /// What the program calls the key, and says of it, in its UI policy.
+    pub friendly_name: Option<&'a str>,
+    pub description: Option<&'a str>,
     /// Why the last PIN was not taken, when there was one.
     pub warning: Option<&'a str>,
     /// The program's window, to own the dialog. Zero for none.
@@ -78,17 +83,12 @@ fn dialog(request: &Request) -> Answer {
     if !interactive() {
         return Answer::Unavailable;
     }
-    let mut message = String::from("Enter the user PIN of the baohsm token.");
-    if let Some(context) = request.context {
-        message.push_str("\n\n");
-        message.push_str(context);
-    }
     let mut state = State {
-        message: wide(&message),
+        message: wide(&message(request)),
         warning: wide(request.warning.unwrap_or("")),
         pin: None,
     };
-    let template = template();
+    let template = template(request.title.unwrap_or(TITLE));
     let owner = request.window as HWND;
     let _themed = Themed::new();
     // SAFETY: a window handle the program gave is checked before it is
@@ -114,6 +114,28 @@ fn dialog(request: &Request) -> Answer {
         -1 => Answer::Unavailable,
         _ => Answer::Cancelled,
     }
+}
+
+/// The dialog's title when the program gave none.
+const TITLE: &str = "baohsm";
+
+/// What the dialog says: what it wants, what the program is doing, and
+/// which key, as far as the program said.
+fn message(request: &Request) -> String {
+    let mut message = String::from("Enter the user PIN of the baohsm token.");
+    if let Some(context) = request.context {
+        message.push_str("\n\n");
+        message.push_str(context);
+    }
+    match (request.friendly_name, request.description) {
+        (Some(name), Some(description)) => {
+            message.push_str(&format!("\n\nKey: {name}\n{description}"))
+        }
+        (Some(name), None) => message.push_str(&format!("\n\nKey: {name}")),
+        (None, Some(description)) => message.push_str(&format!("\n\n{description}")),
+        (None, None) => {}
+    }
+    message
 }
 
 // From WinBase.h; windows-sys has them in a module that is large to build.
@@ -247,6 +269,8 @@ impl Template {
 // From WinUser.h. windows-sys has them in modules that are large to
 // build for three numbers.
 const SS_LEFT: u32 = 0x0000;
+/// Shows `&` as it is: the program's text is not a menu label.
+const SS_NOPREFIX: u32 = 0x0080;
 const EM_LIMITTEXT: u32 = 0x00c5;
 const EM_EMPTYUNDOBUFFER: u32 = 0x00cd;
 
@@ -255,8 +279,9 @@ const EDIT: u16 = 0x0081;
 const STATIC: u16 = 0x0082;
 
 /// The dialog, in dialog units: the message, a line for a warning, the
-/// PIN, and the buttons.
-fn template() -> Vec<u32> {
+/// PIN, and the buttons. The message has room for the request, what the
+/// program is doing and which key.
+fn template(title: &str) -> Vec<u32> {
     let mut template = Template(Vec::new());
     template.dword(
         WS_POPUP
@@ -267,34 +292,34 @@ fn template() -> Vec<u32> {
     template.dword(0);
     // Controls, then position and size.
     template.word(5);
-    for value in [0, 0, 220, 104] {
+    for value in [0, 0, 220, 128] {
         template.word(value);
     }
     // No menu, the default class, the title, then the font.
     template.word(0);
     template.word(0);
-    template.text("baohsm");
+    template.text(title);
     template.word(9);
     template.text("Segoe UI");
-    template.item(SS_LEFT, [7, 7, 206, 36], MESSAGE, STATIC, "");
-    template.item(SS_LEFT, [7, 46, 206, 18], WARNING, STATIC, "");
+    template.item(SS_LEFT | SS_NOPREFIX, [7, 7, 206, 60], MESSAGE, STATIC, "");
+    template.item(SS_LEFT, [7, 70, 206, 18], WARNING, STATIC, "");
     template.item(
         (ES_PASSWORD | ES_AUTOHSCROLL) as u32 | WS_BORDER | WS_TABSTOP,
-        [7, 65, 206, 14],
+        [7, 89, 206, 14],
         PIN,
         EDIT,
         "",
     );
     template.item(
         BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
-        [109, 84, 50, 14],
+        [109, 108, 50, 14],
         IDOK,
         BUTTON,
         "OK",
     );
     template.item(
         BS_PUSHBUTTON as u32 | WS_TABSTOP,
-        [163, 84, 50, 14],
+        [163, 108, 50, 14],
         IDCANCEL,
         BUTTON,
         "Cancel",
@@ -391,6 +416,9 @@ mod tests {
     fn the_dialog_shows() {
         let answer = dialog(&Request {
             context: Some("signtool is signing with the key \"release\"."),
+            title: Some("Creating a key for R&D"),
+            friendly_name: Some("Release signing"),
+            description: Some("Signs the builds that ship."),
             warning: Some(WRONG_PIN_SAMPLE),
             window: 0,
         });
@@ -405,19 +433,45 @@ mod tests {
 
     #[test]
     fn the_template_is_whole_and_aligned() {
-        let template = template();
+        let template = template("Creating a key");
         let bytes: Vec<u8> = template
             .iter()
             .flat_map(|word| word.to_le_bytes())
             .collect();
         // Five controls, and the title right after the header.
         assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 5);
-        let title: Vec<u16> = bytes[22..34]
+        let title: Vec<u16> = bytes[22..50]
             .as_chunks::<2>()
             .0
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .collect();
-        assert_eq!(String::from_utf16(&title).unwrap(), "baohsm");
+        assert_eq!(String::from_utf16(&title).unwrap(), "Creating a key");
+    }
+
+    #[test]
+    fn the_message_names_the_key_as_the_program_did() {
+        let request = |friendly_name, description| Request {
+            context: Some("Enrolling."),
+            title: None,
+            friendly_name,
+            description,
+            warning: None,
+            window: 0,
+        };
+        let start = "Enter the user PIN of the baohsm token.\n\nEnrolling.";
+        assert_eq!(message(&request(None, None)), start);
+        assert_eq!(
+            message(&request(Some("Mail"), Some("Signs mail."))),
+            format!("{start}\n\nKey: Mail\nSigns mail.")
+        );
+        assert_eq!(
+            message(&request(Some("Mail"), None)),
+            format!("{start}\n\nKey: Mail")
+        );
+        assert_eq!(
+            message(&request(None, Some("Signs mail."))),
+            format!("{start}\n\nSigns mail.")
+        );
     }
 }

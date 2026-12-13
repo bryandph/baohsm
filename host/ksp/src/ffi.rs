@@ -15,7 +15,9 @@ use windows_sys::Win32::Foundation::{
     STATUS_INVALID_BUFFER_SIZE, STATUS_INVALID_PARAMETER, STATUS_INVALID_SIGNATURE,
     STATUS_NOT_SUPPORTED,
 };
-use windows_sys::Win32::Security::Cryptography::{NCryptAlgorithmName, NCryptKeyName};
+use windows_sys::Win32::Security::Cryptography::{
+    NCRYPT_UI_POLICY_BLOB, NCryptAlgorithmName, NCryptKeyName,
+};
 use windows_sys::core::{HRESULT, PCWSTR};
 use zeroize::Zeroizing;
 
@@ -88,6 +90,56 @@ pub fn wide_value(value: &[u8]) -> Result<Zeroizing<String>> {
         text.push(unit.map_err(|_| NTE_INVALID_PARAMETER)?);
     }
     Ok(text)
+}
+
+/// A key's UI policy, as a program sets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiPolicy {
+    pub version: u32,
+    pub flags: u32,
+    pub title: Option<String>,
+    pub friendly_name: Option<String>,
+    pub description: Option<String>,
+}
+
+/// Reads a `UI Policy` property value. A program sets an
+/// `NCRYPT_UI_POLICY`, of pointers, but CNG hands the provider it as an
+/// `NCRYPT_UI_POLICY_BLOB`: the version, the flags and the byte length of
+/// each string, then the title, the friendly name and the description, in
+/// UTF-16. An empty string is taken as none.
+pub fn ui_policy(value: &[u8]) -> Result<UiPolicy> {
+    let header = size_of::<NCRYPT_UI_POLICY_BLOB>();
+    if value.len() < header {
+        return Err(NTE_INVALID_PARAMETER);
+    }
+    let field = |index: usize| dword(&value[4 * index..4 * index + 4]);
+    let mut rest = &value[header..];
+    let mut text = |index| -> Result<Option<String>> {
+        let len = field(index)? as usize;
+        if len > rest.len() {
+            return Err(NTE_INVALID_PARAMETER);
+        }
+        let (bytes, after) = rest.split_at(len);
+        rest = after;
+        let text = wide_value(bytes)?;
+        Ok((!text.is_empty()).then(|| text.to_string()))
+    };
+    Ok(UiPolicy {
+        title: text(2)?,
+        friendly_name: text(3)?,
+        description: text(4)?,
+        version: field(0)?,
+        flags: field(1)?,
+    })
+}
+
+/// A `UI Policy` property value, as CNG takes one from the provider: an
+/// `NCRYPT_UI_POLICY_BLOB` with these flags and no strings.
+pub fn ui_policy_bytes(flags: u32) -> Vec<u8> {
+    [1, flags, 0, 0, 0]
+        .iter()
+        .flat_map(|word: &u32| word.to_le_bytes())
+        .collect()
 }
 
 /// A caller's input buffer.

@@ -61,6 +61,14 @@ Algorithms for `NCryptCreatePersistedKey`: `RSA`, `ECDSA_P384`, `ECDSA_P521`, an
   it is refused with `NTE_NOT_SUPPORTED`.
 - `Export Policy` is always 0: the private half never leaves the device.
   `NCryptImportKey` is refused.
+- `UI Policy` (`NCRYPT_UI_POLICY`), which the certificate enrolment wizard sets on
+  every key it makes, is taken before `NCryptFinalizeKey` with no flags or
+  `NCRYPT_UI_PROTECT_KEY_FLAG`: no key is used without the PIN. Its title, friendly
+  name and description go in the PIN dialog. `NCRYPT_UI_FORCE_HIGH_PROTECTION_FLAG`
+  and the other flags are refused with `NTE_NOT_SUPPORTED`, since the PIN is kept
+  for the process and the device cannot ask at every use. Read back, every key's
+  policy is `NCRYPT_UI_PROTECT_KEY_FLAG`, without the strings, which the device does
+  not keep.
 
 ## OPERATIONS
 
@@ -93,7 +101,8 @@ The provider logs in when a call first needs the keys, listing them included.
   `SCARD_W_CHV_BLOCKED`.
 - Otherwise the provider asks the user in a dialog of its own. It shows the text the
   program set as `Use Context`, and is owned by the window the program set as
-  `HWND Handle`. While the PIN is wrong it asks again, saying so; the device counts
+  `HWND Handle`. For a key being made, the key's `UI Policy` titles it and names the
+  key. While the PIN is wrong it asks again, saying so; the device counts
   each wrong PIN. A PIN shorter than 6 or longer than 64 characters is not sent, so
   it is not counted. Cancel returns `SCARD_W_CANCELLED_BY_USER`.
 - A call made with `NCRYPT_SILENT_FLAG` never asks: without a PIN it returns
