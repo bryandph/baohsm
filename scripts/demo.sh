@@ -27,7 +27,7 @@ cleanup() {
   jobs -p | xargs -r kill 2>/dev/null
   wait 2>/dev/null
   if [[ -n $MOD ]]; then
-    for label in demo-p384 demo-root demo-int; do
+    for label in demo-p384 demo-mldsa demo-root demo-int; do
       pkcs11-tool --module "$MOD" --login --pin 123456 --delete-object --type privkey --label "$label" >/dev/null 2>&1
     done
     pkcs11-tool --module "$MOD" --login --pin 123456 --delete-object --type secrkey --label demo-seal >/dev/null 2>&1
@@ -107,6 +107,12 @@ run 'export PKCS11_PROVIDER_MODULE=$MOD'
 run 'openssl req -x509 -provider pkcs11 -provider default -key "pkcs11:object=demo-p384?pin-value=123456" -subj "/CN=signed on a Dabao" -out ca.pem'
 run 'openssl x509 -in ca.pem -noout -subject -issuer -dates'
 run 'openssl verify -CAfile ca.pem ca.pem'
+
+say "A post-quantum key: ML-DSA-65, made and used on the board"
+run 'p11 -l --pin 123456 --keypairgen --key-type ML-DSA-65 --label demo-mldsa --id d5 | head -8'
+run 'openssl req -x509 -provider pkcs11 -provider default -key "pkcs11:object=demo-mldsa?pin-value=123456" -subj "/CN=post-quantum on a Dabao" -out pq.pem'
+run 'openssl x509 -in pq.pem -noout -text | grep Algorithm'
+run 'openssl verify -CAfile pq.pem pq.pem'
 
 title "step-ca: a certificate authority whose keys live on the board"
 run 'export KMS="pkcs11:module-path=$MOD;token=baohsm?pin-value=123456"'
