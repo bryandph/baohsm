@@ -146,11 +146,11 @@ is told, and the engine's answer could only be checked to lie on the curve: a wr
 one would be the base point times a number close to the key.
 
 When the stored keys are first read after power-up, at the first user login or
-backup, each EC key's public key is worked out on the engine, with the secret key
-itself as the scalar, and checked only to lie on the curve. A wrong one is kept only
-in memory; it would be
-reported to the host until the next power-up, and signatures would be made in
-software, since none would verify against it.
+backup, each EC key's public key is worked out on the engine as d1·G + (d - d1)·G,
+for a d1 drawn at random, as a nonce is split for signing (see TIMING), and checked
+only to lie on the curve. A wrong one is kept only in memory: it would be reported
+to the host until the next power-up, and signatures would be made in software, since
+none would verify against it.
 
 ### AES-GCM
 
@@ -249,8 +249,8 @@ The split costs one more multiplication: `C_Sign` takes 63.4 ms on P-384 and
 [benchmark.md](benchmark.md)). The software path, used when the engine is absent or
 fails, showed no difference.
 
-Working out the public keys when the stored keys are first read (see ECDSA) gives the
-engine each EC secret key unsplit, once per power-up. That time was not measured.
+Working out a stored EC key's public key (see ECDSA) splits the secret key the same
+way, so the engine never gets a secret key or a nonce whole.
 
 ## SEE ALSO
 

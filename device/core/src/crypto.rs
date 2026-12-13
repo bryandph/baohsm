@@ -1064,7 +1064,10 @@ mod tests {
                     rng.2 = 0;
                     let public = crate::objects::public_part_on(kind, &secret, &mut rng);
                     assert_eq!(public.as_deref(), Some(&software[..]));
-                    assert_eq!(rng.2, 1);
+                    // Two shares on a working engine; a failing or wrong
+                    // one is given up after the first.
+                    let expected = if engine == Engine::Working { 2 } else { 1 };
+                    assert_eq!(rng.2, expected);
                 }
             }
         }
