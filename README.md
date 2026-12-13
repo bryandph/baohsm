@@ -60,6 +60,12 @@ a PIN, a key or a GCM tag, and ECDSA no longer gives the engine its nonce, whose
 multiplication time showed it. [docs/security.md](docs/security.md) and
 [docs/development.md](docs/development.md) have the details.
 
+The PKCS#11 module, the `baohsm` command and the emulator also run on Windows, where
+the board is a COM port and the emulator serves a named pipe.
+`scripts/windows-check.ps1` drives the module there with OpenSC's `pkcs11-tool` and
+checks every signature with OpenSSL; CI runs it and the workspace tests on Windows,
+beside Linux and macOS.
+
 The board protects nothing yet. Its A0 silicon lets boot0 be rewritten, its boot0
 predates the counter-signature check, and the images are signed with keys anyone
 has. Secrecy needs a `-WD` (A2) part and a boot1 carrying our own keys, signed by
@@ -81,7 +87,7 @@ sudo apt install ./baohsm_0.2.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.
 The packages put the module in the distribution's PKCS#11 directory, such as
 `/usr/lib/x86_64-linux-gnu/pkcs11/libbaohsm_pkcs11.so`, and the `baohsm` command in
 `/usr/bin`. The board images are signed with xous-core's public test and developer
-keys, for development boards only. On macOS, build from source.
+keys, for development boards only. On macOS and Windows, build from source.
 
 ## BUILD
 
@@ -93,17 +99,22 @@ nix build .#tool     # the baohsm command, for backups
 ```
 
 Without Nix, `cargo build --release -p baohsm-pkcs11 -p baohsm-tool` with a stable
-Rust toolchain. [docs/development.md](docs/development.md) covers the emulator, the tests and
-benchmark, the firmware and board images, flashing, the Linux packages, CI and
-releases.
+Rust toolchain; on Windows, the MSVC one, which builds `baohsm_pkcs11.dll` and
+`baohsm.exe`. [docs/development.md](docs/development.md) covers the emulator, the
+tests and benchmark, the firmware and board images, flashing, the Linux packages,
+Windows, CI and releases.
 
 To reach the board, the user running the application needs access to its serial
-device, usually through the `dialout` group.
+device, usually through the `dialout` group. Windows needs no setup, but gives a COM
+port to one program at a time; [docs/pkcs11.md](docs/pkcs11.md) says what the module
+does when another has it.
 
 ## ENVIRONMENT
 
-- `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`.
-- `BAOHSM_SOCKET`: emulator socket, used when `BAOHSM_DEVICE` is unset. With neither
+- `BAOHSM_DEVICE`: serial device of the board or of an emulator started with `--pty`;
+  on Windows, a COM port such as `COM4`.
+- `BAOHSM_SOCKET`: emulator socket, used when `BAOHSM_DEVICE` is unset; on Windows,
+  the emulator's named pipe, such as `\\.\pipe\baohsm-emu`. With neither
   set there is no token; no default path is tried.
 - `BAOHSM_SERIAL`: optional. The serial number the device must report; a device with
   another is treated as absent and is never sent a PIN.
@@ -112,13 +123,14 @@ device, usually through the `dialout` group.
 
 - `proto/`: the framed wire protocol shared by both sides.
 - `device/core/`: the HSM logic, independent of the platform it runs on.
-- `device/emu/`: that logic on a Unix socket or a pseudo-terminal.
+- `device/emu/`: that logic on a Unix socket or a pseudo-terminal, or on Windows a
+  named pipe.
 - `device/xous/`: the Xous application for the Dabao.
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.
 - `host/tool/`: the `baohsm` command, for backups and the collateral evidence.
-- `scripts/`: the interoperability test, the benchmark, the OEM signing checks and the
-  Linux packaging.
+- `scripts/`: the interoperability test, the Windows check, the benchmark, the OEM
+  signing checks and the Linux packaging.
 - `docs/`: the design, development, security and benchmark documents.
 - `packaging/`: the Dockerfile and nfpm configuration for the Linux packages.
 - `flake-parts/`: the Nix packages, apps and development shell.

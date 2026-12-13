@@ -45,9 +45,10 @@ the crate or area: `core`, `proto`, `emu`, `pkcs11`, `tool`, `link`, `xous`,
 ## WHAT CI CHECKS
 
 [.github/workflows/ci.yml](.github/workflows/ci.yml) runs rustfmt, clippy with
-warnings as errors and the workspace tests on Linux and macOS; the Nix formatting
-and lints; the interoperability test and a benchmark round against the emulator; and
-the board images. [docs/development.md](docs/development.md) says how to run each
+warnings as errors and the workspace tests on Linux, macOS and Windows; OpenSC's
+pkcs11-tool against the module on Windows; the Nix formatting and lints; the
+interoperability test and a benchmark round against the emulator; and the board
+images. [docs/development.md](docs/development.md) says how to run each
 one locally. Nothing in CI touches a board.
 
 ## CHANGES THAT NEED MORE

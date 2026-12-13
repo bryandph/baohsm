@@ -1,17 +1,27 @@
-//! The baohsm device logic served on a Unix socket or a pseudo-terminal.
+//! The baohsm device logic served on a Unix socket or a pseudo-terminal, or
+//! on Windows a named pipe.
 //!
 //! This is a development tool. It keeps nothing secret and reports itself as
 //! a developer device.
 
+#[cfg(unix)]
 pub mod pty;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 
-use std::fs::File;
-use std::io::{self, BufReader, Read};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io::{self, BufReader};
+use std::path::PathBuf;
 
 use baohsm_core::{Hsm, KeyStore, MemoryKeyStore, Platform, PlatformError};
 use baohsm_proto::frame::Direction;
 use baohsm_proto::stdio::{read_message, write_message};
+
+#[cfg(unix)]
+pub use unix::{Connection, Listener};
+#[cfg(windows)]
+pub use windows::{Connection, Listener};
 
 /// Serial number the emulator reports.
 pub const SERIAL: &str = "EMU00001";
@@ -20,14 +30,12 @@ pub const MODEL: &str = "emulator";
 
 /// A workstation standing in for the chip.
 pub struct EmuPlatform {
-    urandom: File,
+    _private: (),
 }
 
 impl EmuPlatform {
     pub fn new() -> io::Result<Self> {
-        Ok(Self {
-            urandom: File::open("/dev/urandom")?,
-        })
+        Ok(Self { _private: () })
     }
 }
 
@@ -45,7 +53,7 @@ impl Platform for EmuPlatform {
     }
 
     fn fill_random(&mut self, buf: &mut [u8]) -> Result<(), PlatformError> {
-        self.urandom.read_exact(buf).map_err(|_| PlatformError)
+        getrandom::fill(buf).map_err(|_| PlatformError)
     }
 }
 
@@ -58,7 +66,7 @@ pub fn new_hsm() -> io::Result<Hsm<EmuPlatform, MemoryKeyStore>> {
 /// Answers requests on one connection until the peer closes it. Closing the
 /// connection ends any login, as unplugging the device would.
 pub fn serve_connection<P: Platform, K: KeyStore>(
-    stream: UnixStream,
+    stream: Connection,
     hsm: &mut Hsm<P, K>,
 ) -> io::Result<()> {
     let result = answer(stream, hsm);
@@ -66,9 +74,9 @@ pub fn serve_connection<P: Platform, K: KeyStore>(
     result
 }
 
-fn answer<P: Platform, K: KeyStore>(stream: UnixStream, hsm: &mut Hsm<P, K>) -> io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut writer = stream;
+fn answer<P: Platform, K: KeyStore>(stream: Connection, hsm: &mut Hsm<P, K>) -> io::Result<()> {
+    let mut reader = BufReader::new(&stream);
+    let mut writer = &stream;
     while let Some(message) = read_message(&mut reader)? {
         if message.direction != Direction::Request {
             return Err(io::Error::new(
@@ -85,14 +93,21 @@ fn answer<P: Platform, K: KeyStore>(stream: UnixStream, hsm: &mut Hsm<P, K>) -> 
 /// Serves connections one at a time, forever. The device handles one request
 /// at a time, so the emulator does too. A failed connection is logged and the
 /// next one is served.
-pub fn serve<P: Platform, K: KeyStore>(
-    listener: &UnixListener,
-    hsm: &mut Hsm<P, K>,
-) -> io::Result<()> {
-    for stream in listener.incoming() {
-        if let Err(err) = serve_connection(stream?, hsm) {
+pub fn serve<P: Platform, K: KeyStore>(listener: &Listener, hsm: &mut Hsm<P, K>) -> io::Result<()> {
+    loop {
+        if let Err(err) = serve_connection(listener.accept()?, hsm) {
             eprintln!("baohsm-emu: connection ended with an error: {err}");
         }
     }
-    Ok(())
+}
+
+/// A place for an emulator only this process uses, named after `name`: a
+/// socket in the temporary directory, or on Windows a named pipe. For tests.
+pub fn scratch_path(name: &str) -> PathBuf {
+    let unique = format!("baohsm-{}-{name}", std::process::id());
+    if cfg!(windows) {
+        PathBuf::from(format!(r"\\.\pipe\{unique}"))
+    } else {
+        std::env::temp_dir().join(format!("{unique}.sock"))
+    }
 }

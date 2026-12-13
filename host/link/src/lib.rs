@@ -1,24 +1,33 @@
-//! Reaching the device: over USB serial, or the emulator's Unix socket.
+//! Reaching the device: over USB serial, or the emulator's Unix socket or,
+//! on Windows, named pipe.
 //!
 //! Shared by the PKCS#11 module and the `baohsm` tool.
 
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
 use std::ops::Deref;
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use baohsm_proto::frame::{Direction, MAX_MESSAGE, MAX_WIRE};
 use baohsm_proto::message::{self, KeyKind, Request, Response};
 use baohsm_proto::stdio::{read_message, write_message};
 use zeroize::{Zeroize, Zeroizing};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(all(unix, test))]
+use unix::Peer;
+#[cfg(unix)]
+use unix::Port;
+#[cfg(windows)]
+mod windows;
+#[cfg(all(windows, test))]
+use windows::Peer;
+#[cfg(windows)]
+use windows::Port;
 
 static NEXT_REQUEST_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -60,9 +69,11 @@ fn invalid(reason: &'static str) -> io::Error {
 /// Where the device is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A serial device, such as `/dev/cu.usbmodem…` or `/dev/ttyACM0`.
+    /// A serial device, such as `/dev/cu.usbmodem…`, `/dev/ttyACM0` or
+    /// `COM5`.
     Serial(PathBuf),
-    /// The emulator's Unix socket.
+    /// The emulator's Unix socket or, on Windows, its named pipe, such as
+    /// `\\.\pipe\baohsm-emu`.
     Socket(PathBuf),
 }
 
@@ -144,133 +155,12 @@ pub struct Link {
     released: Cell<bool>,
 }
 
-enum Port {
-    Socket(UnixStream),
-    Serial(File),
-}
-
-fn check(rv: libc::c_int) -> io::Result<()> {
-    if rv == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Opens a serial port for this program alone, in raw mode.
-fn open_serial(path: &PathBuf) -> io::Result<File> {
-    let deadline = Instant::now() + TIMEOUT;
-    // Opening without blocking, because some ports wait for a carrier
-    // signal that a USB device never raises. The port stays that way:
-    // reads and writes wait in `poll`, with a time limit.
-    //
-    // Another program using this module holds the port exclusively, which
-    // makes this open fail as busy, so it is tried again until that program
-    // is done or the time is up.
-    let port = loop {
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
-            .open(path);
-        match opened {
-            Ok(port) => break port,
-            Err(err) if err.raw_os_error() == Some(libc::EBUSY) && Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
-            }
-            Err(err) => return Err(err),
-        }
-    };
-    let fd = port.as_raw_fd();
-
-    // One program at a time: two talking at once would mix their frames
-    // and share a login. This lock is advisory, so it only orders programs
-    // that use this module, including one that opened the port in the
-    // moment before another made it exclusive. It is released when the
-    // port closes.
-    // SAFETY: the descriptor is open.
-    while unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::WouldBlock || Instant::now() >= deadline {
-            return Err(err);
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    // And the port made exclusive, which the system enforces: until it
-    // closes, nobody but root can open it, so no other program can slip
-    // requests into a login or read its answers.
-    // SAFETY: the descriptor is open; the request takes no argument.
-    check(unsafe { libc::ioctl(fd, libc::TIOCEXCL as _) })?;
-
-    // Raw bytes both ways: no echo, no line editing, no translation of
-    // line endings, no flow control characters.
-    // SAFETY: a zeroed termios is a valid value to pass to tcgetattr,
-    // which fills it in.
-    let mut settings: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: the descriptor is open and the pointer is valid.
-    check(unsafe { libc::tcgetattr(fd, &mut settings) })?;
-    // SAFETY: the pointer is to a termios that tcgetattr filled in.
-    unsafe { libc::cfmakeraw(&mut settings) };
-    settings.c_cflag |= libc::CLOCAL | libc::CREAD;
-    settings.c_cc[libc::VMIN] = 1;
-    settings.c_cc[libc::VTIME] = 0;
-    // SAFETY: as above.
-    check(unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) })?;
-    // Whatever an earlier user left unread is not ours.
-    // SAFETY: as above.
-    check(unsafe { libc::tcflush(fd, libc::TCIOFLUSH) })?;
-    Ok(port)
-}
-
 impl Link {
     fn new(port: Port) -> Self {
         Self {
             port,
             deadline: Cell::new(Instant::now() + TIMEOUT),
             released: Cell::new(false),
-        }
-    }
-
-    fn fd(&self) -> RawFd {
-        match &self.port {
-            Port::Socket(stream) => stream.as_raw_fd(),
-            Port::Serial(port) => port.as_raw_fd(),
-        }
-    }
-
-    /// Waits until the port can be read or written, up to the deadline of
-    /// the exchange under way.
-    ///
-    /// The device needs no prompting. Firmware built without the USB serial
-    /// fix in xous-core pull request 1032 would: it held bytes that arrived
-    /// while the application was busy until more bytes followed.
-    fn wait(&self, events: libc::c_short) -> io::Result<()> {
-        let mut poll = libc::pollfd {
-            fd: self.fd(),
-            events,
-            revents: 0,
-        };
-        loop {
-            let left = self
-                .deadline
-                .get()
-                .saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            let millis = left.as_millis().clamp(1, libc::c_int::MAX as u128) as libc::c_int;
-            // SAFETY: the pointer is to one valid pollfd.
-            match unsafe { libc::poll(&mut poll, 1, millis) } {
-                // Time may be up, or it woke early; the loop tells which.
-                0 => {}
-                -1 => {
-                    let err = io::Error::last_os_error();
-                    if err.kind() != io::ErrorKind::Interrupted {
-                        return Err(err);
-                    }
-                }
-                _ => return Ok(()),
-            }
         }
     }
 
@@ -292,10 +182,11 @@ impl Link {
         if self.released.replace(true) {
             return Ok(());
         }
-        match self.port {
+        if self.port.is_serial() {
+            reset(self)
+        } else {
             // The emulator sees its socket close.
-            Port::Socket(_) => Ok(()),
-            Port::Serial(_) => reset(self),
+            Ok(())
         }
     }
 }
@@ -305,47 +196,18 @@ impl Drop for Link {
     /// the login would be left for the next program to open the port.
     fn drop(&mut self) {
         let _ = self.release();
-        // Linux keeps a terminal exclusive after the last close for as long
-        // as the terminal itself lives, which for a pseudo-terminal is as
-        // long as its other end is open. So exclusivity is given up here,
-        // while the lock still keeps other programs that use this module out
-        // until the port closes.
-        if let Port::Serial(port) = &self.port {
-            // SAFETY: the descriptor is open; the request takes no argument.
-            unsafe { libc::ioctl(port.as_raw_fd(), libc::TIOCNXCL as _) };
-        }
     }
 }
 
 impl Read for &Link {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            self.wait(libc::POLLIN)?;
-            let read = match &self.port {
-                Port::Socket(stream) => (&*stream).read(buf),
-                Port::Serial(port) => (&*port).read(buf),
-            };
-            match read {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                read => return read,
-            }
-        }
+        self.port.read(buf, self.deadline.get())
     }
 }
 
 impl Write for &Link {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        loop {
-            self.wait(libc::POLLOUT)?;
-            let written = match &self.port {
-                Port::Socket(stream) => (&*stream).write(buf),
-                Port::Serial(port) => (&*port).write(buf),
-            };
-            match written {
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
-                written => return written,
-            }
-        }
+        self.port.write(buf, self.deadline.get())
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -432,14 +294,9 @@ fn reset(link: &Link) -> io::Result<()> {
 /// checks which it is.
 pub fn connect(target: &Target) -> io::Result<Link> {
     match target {
-        Target::Socket(path) => {
-            let stream = UnixStream::connect(path)?;
-            // Reads and writes wait in `poll`, with a time limit.
-            stream.set_nonblocking(true)?;
-            Ok(Link::new(Port::Socket(stream)))
-        }
+        Target::Socket(path) => Ok(Link::new(Port::connect_socket(path)?)),
         Target::Serial(path) => {
-            let link = Link::new(Port::Serial(open_serial(path)?));
+            let link = Link::new(Port::open_serial(path)?);
             // Start clean: end whatever login an earlier program left, and
             // get past anything stale in the stream. If that fails there is
             // no use in trying once more as the link is dropped.
@@ -526,6 +383,8 @@ fn exchange(link: &Link, body: &[u8], patience: Duration) -> io::Result<Response
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]
@@ -549,10 +408,9 @@ mod tests {
     }
 
     /// A link to a peer in this process.
-    fn pair() -> (Link, UnixStream) {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        ours.set_nonblocking(true).unwrap();
-        (Link::new(Port::Socket(ours)), theirs)
+    fn pair() -> (Link, Peer) {
+        let (ours, theirs) = Port::pair();
+        (Link::new(ours), theirs)
     }
 
     #[test]

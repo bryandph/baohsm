@@ -15,10 +15,13 @@ crate-type = ["cdylib", "rlib"]
 baohsm-proto = { workspace = true, features = ["std"] }
 baohsm-link.workspace = true
 cryptoki-sys.workspace = true
-libc.workspace = true
 sha2.workspace = true
 shake.workspace = true
 zeroize.workspace = true
+
+# pthread_atfork, and the tests' fork and pseudo-terminal.
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [dev-dependencies]
 baohsm-core = { workspace = true, features = ["emulation"] }

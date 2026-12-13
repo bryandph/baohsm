@@ -9,9 +9,36 @@ use super::*;
 const UNTOUCHED: u8 = 0xa5;
 
 #[test]
-fn lengths_beyond_any_allocation_are_refused() {
+fn small_lengths_and_zero_sized_items_are_taken() {
     assert_eq!(caller_len::<u8>(0), Some(0));
     assert_eq!(caller_len::<u8>(1), Some(1));
+    // Zero-sized items take no room however many there are.
+    assert_eq!(
+        caller_len::<()>(CK_ULONG::MAX),
+        Some(CK_ULONG::MAX as usize)
+    );
+}
+
+/// On Windows a `CK_ULONG` is 32 bits, so no count a caller can pass names
+/// more than an allocation can hold.
+#[test]
+#[cfg(windows)]
+fn every_32_bit_length_fits() {
+    assert_eq!(
+        caller_len::<u8>(CK_ULONG::MAX),
+        Some(CK_ULONG::MAX as usize)
+    );
+    assert_eq!(
+        caller_len::<CK_ATTRIBUTE>(CK_ULONG::MAX),
+        Some(CK_ULONG::MAX as usize)
+    );
+}
+
+/// Elsewhere a `CK_ULONG` is as wide as a `usize`, and a caller can pass a
+/// count no allocation could hold.
+#[test]
+#[cfg(not(windows))]
+fn lengths_beyond_any_allocation_are_refused() {
     let largest = isize::MAX as CK_ULONG;
     assert_eq!(caller_len::<u8>(largest), Some(isize::MAX as usize));
     assert_eq!(caller_len::<u8>(largest + 1), None);
@@ -24,8 +51,6 @@ fn lengths_beyond_any_allocation_are_refused() {
     assert_eq!(caller_len::<CK_ATTRIBUTE>(largest / size + 1), None);
     // A count whose size in bytes wraps round.
     assert_eq!(caller_len::<CK_ATTRIBUTE>(CK_ULONG::MAX / 2), None);
-    // Zero-sized items take no room however many there are.
-    assert_eq!(caller_len::<()>(CK_ULONG::MAX), Some(usize::MAX));
 }
 
 #[test]
@@ -39,7 +64,10 @@ fn every_null_and_empty_combination_is_handled() {
         assert_eq!(caller_items(data.as_ptr(), 0), Ok(&[][..]));
         assert_eq!(caller_items(data.as_ptr(), 3), Ok(&data[..]));
         assert_eq!(caller_items(data.as_ptr(), 2), Ok(&data[..2]));
-        // Refused before anything is read.
+        // Refused before anything is read. On Windows a `CK_ULONG` is 32
+        // bits, its largest value a length an allocation can have, and a
+        // caller that lies about it is believed, as by any C interface.
+        #[cfg(not(windows))]
         assert_eq!(
             caller_items(data.as_ptr(), CK_ULONG::MAX),
             Err(CKR_ARGUMENTS_BAD)
@@ -61,6 +89,7 @@ fn every_null_and_empty_combination_is_handled() {
             caller_items_mut::<u8>(ptr::null_mut(), 1).err(),
             Some(CKR_ARGUMENTS_BAD)
         );
+        #[cfg(not(windows))]
         assert_eq!(
             caller_items_mut(out.as_mut_ptr(), CK_ULONG::MAX).err(),
             Some(CKR_ARGUMENTS_BAD)
@@ -255,8 +284,13 @@ fn a_null_input_is_refused_unless_it_is_empty() {
 
 #[test]
 fn object_handles_encode_and_decode_exactly() {
-    use objects::{Class, device_handle, handle};
+    use objects::{Class, device_handle, handle, has_handle};
     for device in [1, 2, 3, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX] {
+        // Above this, which on Windows is 2^31 - 1, the device's answer is
+        // refused before a handle is made.
+        if !has_handle(device) {
+            continue;
+        }
         for class in [Class::Secret, Class::Private, Class::Public] {
             let encoded = handle(device, class);
             assert_ne!(encoded, CK_INVALID_HANDLE);
@@ -269,9 +303,19 @@ fn object_handles_encode_and_decode_exactly() {
     // Zero and one would name device handle 0, which does not exist.
     assert_eq!(device_handle(0), None);
     assert_eq!(device_handle(1), None);
-    // Handles past any device handle name nothing.
-    assert_eq!(device_handle(2 * CK_ULONG::from(u32::MAX) + 2), None);
-    assert_eq!(device_handle(CK_ULONG::MAX), None);
+    // Where a handle has 64 bits, handles past any device handle name
+    // nothing. Where it has 32, the largest device handle takes the largest
+    // handle there is.
+    #[cfg(not(windows))]
+    {
+        assert_eq!(device_handle(2 * CK_ULONG::from(u32::MAX) + 2), None);
+        assert_eq!(device_handle(CK_ULONG::MAX), None);
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        handle(objects::MAX_DEVICE_HANDLE, Class::Public),
+        CK_ULONG::MAX
+    );
 }
 
 /// Every entry point turns a panic into an error rather than unwinding into
@@ -317,6 +361,7 @@ fn no_entry_point_can_unwind() {
 /// A fork while another thread is inside the module: the fork waits for it,
 /// and the child finds the module unlocked and uninitialised.
 #[test]
+#[cfg(unix)]
 #[cfg_attr(miri, ignore = "fork")]
 fn a_fork_while_another_thread_is_inside_does_not_deadlock() {
     use std::time::{Duration, Instant};

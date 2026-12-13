@@ -47,12 +47,40 @@ pub struct Object {
     pub class: Class,
 }
 
+/// Whether a device handle has PKCS#11 handles. Each key takes two, so a
+/// `CK_OBJECT_HANDLE` of 64 bits has room for any device handle, and one of
+/// 32 bits, as on Windows, for those below 2^31. Device handles count up and
+/// are never reused, so a token would have to make two billion keys to reach
+/// that.
+pub fn has_handle(device_handle: u32) -> bool {
+    CK_OBJECT_HANDLE::from(device_handle)
+        .checked_mul(2)
+        .and_then(|base| base.checked_add(1))
+        .is_some()
+}
+
+/// The largest device handle with PKCS#11 handles.
+#[cfg(test)]
+// On Windows a `CK_OBJECT_HANDLE` is a `u32` already.
+#[allow(clippy::unnecessary_cast)]
+pub const MAX_DEVICE_HANDLE: u32 = if CK_OBJECT_HANDLE::BITS > u32::BITS {
+    u32::MAX
+} else {
+    (CK_OBJECT_HANDLE::MAX / 2) as u32
+};
+
 /// The PKCS#11 handle for a device key seen as `class`. Device handles start
-/// at one, so zero, PKCS#11's invalid handle, is never produced.
+/// at one, so zero, PKCS#11's invalid handle, is never produced. A device
+/// handle without PKCS#11 handles (see [`has_handle`]) is kept from the
+/// module by [`plausible`]; here it would be a bug, so it panics rather than
+/// wrap round to another key's handle.
 pub fn handle(device_handle: u32, class: Class) -> CK_OBJECT_HANDLE {
-    let base = CK_OBJECT_HANDLE::from(device_handle) * 2;
+    let base = CK_OBJECT_HANDLE::from(device_handle)
+        .checked_mul(2)
+        .expect("a device handle with no PKCS#11 handle");
     if class == Class::Public {
-        base + 1
+        base.checked_add(1)
+            .expect("a device handle with no PKCS#11 handle")
     } else {
         base
     }
@@ -60,6 +88,8 @@ pub fn handle(device_handle: u32, class: Class) -> CK_OBJECT_HANDLE {
 
 /// The device handle behind a PKCS#11 handle, and whether the handle names
 /// the public half.
+// On Windows a `CK_OBJECT_HANDLE` is a `u32` already.
+#[allow(clippy::useless_conversion)]
 pub fn device_handle(handle: CK_OBJECT_HANDLE) -> Option<(u32, bool)> {
     let device = u32::try_from(handle / 2).ok()?;
     (device != 0).then_some((device, handle % 2 == 1))
@@ -93,6 +123,7 @@ fn public_len(kind: KeyKind) -> Option<usize> {
 /// the encodings built from them assume their lengths.
 pub fn plausible(info: &ObjectInfo) -> bool {
     info.handle != 0
+        && has_handle(info.handle)
         && info.label.len() <= MAX_OBJECT_LABEL_LEN
         && info.key_id.len() <= MAX_KEY_ID_LEN
         && public_len(info.kind) == Some(info.public.len())
@@ -672,6 +703,19 @@ mod tests {
             ..ec_info()
         };
         assert!(plausible(&aes));
+        let largest = ObjectInfo {
+            handle: MAX_DEVICE_HANDLE,
+            ..ec_info()
+        };
+        assert!(plausible(&largest));
+        // A device handle no PKCS#11 handle has room for, as on Windows,
+        // where they are 32 bits.
+        if let Some(beyond) = MAX_DEVICE_HANDLE.checked_add(1) {
+            assert!(!plausible(&ObjectInfo {
+                handle: beyond,
+                ..ec_info()
+            }));
+        }
         for wrong in [
             ObjectInfo {
                 handle: 0,

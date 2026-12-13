@@ -2,21 +2,19 @@
 //! restores it onto another.
 
 use std::io::Write;
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread;
 
-use baohsm_emu::{SERIAL, new_hsm, serve};
+use baohsm_emu::{Listener, SERIAL, new_hsm, scratch_path, serve};
 use baohsm_link::{self as transport, Device, Link, Target};
 use baohsm_proto::message::{KeyKind, ObjectInfo, Request, Response, Role, Usage};
 
 const PASSPHRASE: &str = "correct horse battery staple";
 
 fn emulator(name: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!("baohsm-{}-{name}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
+    let path = scratch_path(name);
+    let listener = Listener::bind(&path).unwrap();
     thread::spawn(move || {
         let mut hsm = new_hsm().unwrap();
         serve(&listener, &mut hsm).unwrap();

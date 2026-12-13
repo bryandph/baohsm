@@ -84,6 +84,38 @@ cargo run -p baohsm-emu -- --pty    # prints e.g. /dev/ttys014
 export BAOHSM_DEVICE=/dev/ttys014
 ```
 
+On Windows the emulator serves a named pipe instead of a socket, and there is no
+`--pty`. From PowerShell:
+
+```powershell
+$env:BAOHSM_SOCKET = '\\.\pipe\baohsm-emu'
+Start-Process cargo 'run -p baohsm-emu'
+$M = 'target\debug\baohsm_pkcs11.dll'
+pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
+```
+
+The emulator refuses a pipe name that already exists, and keeps the name for as
+long as it runs. A board appears as a COM port: `$env:BAOHSM_DEVICE = 'COM5'`.
+A Dabao shows two USB serial devices in turn: the boot loader's console, beside
+its update drive, and once `boot` is typed there, the application's port, which is
+the one to name. Windows' own USB serial driver serves both.
+
+`scripts/windows-check.ps1`, in PowerShell 7, drives the module with OpenSC's
+`pkcs11-tool.exe` (`winget install OpenSC.OpenSC`) and checks every signature with
+OpenSSL, which must be 3.5 or later for ML-DSA; Git for Windows' is found where it
+installs it:
+
+```powershell
+cargo build -p baohsm-pkcs11 -p baohsm-emu
+.\scripts\windows-check.ps1                  # the emulator, a new token
+.\scripts\windows-check.ps1 -Device COM4     # the PIN from BAOHSM_PIN, or asked for
+```
+
+On a board it needs an initialised token and the user PIN, makes its keys under
+labels of its own, and destroys them at the end. It does not try a wrong PIN there,
+which would spend one of the five attempts. `Get-Help .\scripts\windows-check.ps1`
+lists its options.
+
 ## INTEROPERABILITY
 
 `nix run .#interop` drives the PKCS#11 module with the programs it has to work with
@@ -316,7 +348,9 @@ GitHub Actions runs `.github/workflows/ci.yml` on every push to main and every p
 request:
 
 - `cargo fmt --check`, `cargo clippy -- -D warnings` and `cargo test --workspace` on
-  Linux and macOS;
+  Linux, macOS and Windows;
+- on Windows, `scripts/windows-check.ps1` against the emulator, with OpenSC's
+  release, pinned by its SHA-256;
 - the Kani proofs in `proto`, `device/core` and `host/pkcs11` (see VERIFICATION);
 - Miri over the host tests that make no system calls (see VERIFICATION);
 - each fuzz target for 30 seconds from the seeds in `fuzz/seeds` (see VERIFICATION);

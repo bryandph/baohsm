@@ -1,44 +1,29 @@
-use std::io::BufReader;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
 use std::thread;
 
-use baohsm_emu::{MODEL, SERIAL, new_hsm, serve};
-use baohsm_proto::frame::Direction;
-use baohsm_proto::message::{self, ErrorCode, Request, Response, Role};
-use baohsm_proto::stdio::{read_message, write_message};
+use baohsm_emu::{Listener, MODEL, SERIAL, new_hsm, scratch_path, serve};
+use baohsm_link::{Link, Target};
+use baohsm_proto::message::{ErrorCode, Request, Response, Role};
 
-fn socket_path(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("baohsm-{}-{name}.sock", std::process::id()))
+fn connect(target: &Target) -> Link {
+    baohsm_link::connect(target).unwrap()
 }
 
-fn call(stream: &UnixStream, id: u16, request: &Request) -> Response {
-    let mut writer = stream;
-    write_message(
-        &mut writer,
-        Direction::Request,
-        id,
-        &message::encode(request).unwrap(),
-    )
-    .unwrap();
-    let reply = read_message(&mut BufReader::new(stream)).unwrap().unwrap();
-    assert_eq!(reply.direction, Direction::Response);
-    assert_eq!(reply.request_id, id);
-    message::decode(&reply.body).unwrap()
+fn call(link: &Link, request: &Request) -> Response {
+    baohsm_link::call(link, &baohsm_link::encode(request).unwrap()).unwrap()
 }
 
 #[test]
 fn answers_over_a_socket() {
-    let path = socket_path("answers");
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).unwrap();
+    let path = scratch_path("answers");
+    let listener = Listener::bind(&path).unwrap();
+    let target = Target::Socket(path.clone());
     thread::spawn(move || {
         let mut hsm = new_hsm().unwrap();
         serve(&listener, &mut hsm).unwrap();
     });
 
-    let stream = UnixStream::connect(&path).unwrap();
-    let Response::Hello(info) = call(&stream, 1, &Request::Hello) else {
+    let stream = connect(&target);
+    let Response::Hello(info) = call(&stream, &Request::Hello) else {
         panic!("expected a hello response");
     };
     assert_eq!(info.model, MODEL);
@@ -46,10 +31,10 @@ fn answers_over_a_socket() {
     assert!(info.developer);
 
     // Several requests on one connection, and two draws that differ.
-    let Response::Random(first) = call(&stream, 2, &Request::GetRandom { len: 32 }) else {
+    let Response::Random(first) = call(&stream, &Request::GetRandom { len: 32 }) else {
         panic!("expected random bytes");
     };
-    let Response::Random(second) = call(&stream, 3, &Request::GetRandom { len: 32 }) else {
+    let Response::Random(second) = call(&stream, &Request::GetRandom { len: 32 }) else {
         panic!("expected random bytes");
     };
     assert_eq!(first.len(), 32);
@@ -60,26 +45,37 @@ fn answers_over_a_socket() {
         so_pin: b"so-secret".to_vec(),
         label: "emu".into(),
     };
-    assert_eq!(call(&stream, 4, &init), Response::Ok);
+    assert_eq!(call(&stream, &init), Response::Ok);
     let login = Request::Login {
         role: Role::SecurityOfficer,
         pin: b"so-secret".to_vec(),
     };
-    assert_eq!(call(&stream, 5, &login), Response::Ok);
+    assert_eq!(call(&stream, &login), Response::Ok);
     drop(stream);
 
     // A second connection is served after the first closes. The token state
     // is still there; the login is not.
-    let stream = UnixStream::connect(&path).unwrap();
-    let Response::Status(status) = call(&stream, 6, &Request::Status) else {
+    let stream = connect(&target);
+    let Response::Status(status) = call(&stream, &Request::Status) else {
         panic!("expected status");
     };
     assert!(status.initialized);
     assert_eq!(status.label, "emu");
     assert_eq!(status.login, None);
     assert_eq!(
-        call(&stream, 7, &Request::Logout),
+        call(&stream, &Request::Logout),
         Response::Error(ErrorCode::NotLoggedIn)
     );
     let _ = std::fs::remove_file(&path);
+}
+
+/// Pipe names are global on Windows: a name somebody else holds is refused,
+/// not joined.
+#[test]
+#[cfg(windows)]
+fn a_pipe_name_that_is_taken_is_refused() {
+    let path = scratch_path("taken");
+    let _first = Listener::bind(&path).unwrap();
+    let err = Listener::bind(&path).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
 }

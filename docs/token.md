@@ -162,8 +162,9 @@ baohsm backup FILE           # officer PIN; never overwrites FILE
 baohsm restore FILE          # officer PIN, passphrase
 ```
 
-It reads PINs and passphrases from the terminal without echo, or a line each from
-standard input, and finds the device as the PKCS#11 module does.
+It reads PINs and passphrases from the terminal without echo (on Windows, the
+console), or a line each from standard input, and finds the device as the PKCS#11
+module does.
 
 ## SECURITY CONSIDERATIONS
 

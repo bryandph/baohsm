@@ -1,4 +1,5 @@
-# The tests that need no board: the workspace's own tests on Linux and macOS,
+# The tests that need no board: the workspace's own tests on Linux, macOS and
+# Windows, with OpenSC's pkcs11-tool driving the module on Windows,
 # the Kani proofs, a short fuzzing run, formatting and Nix lints, the interoperability test and a benchmark round
 # against the emulator, and the board images. The `ci` job at the end is the
 # one status main's ruleset requires. See docs/development.md.
@@ -47,8 +48,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        # Git Bash on Windows.
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,6 +73,27 @@ jobs:
         env:
           BAOHSM_VECTORS_REQUIRED: "1"
         run: cargo test --workspace --locked
+      # OpenSC's release, pinned by the SHA-256 winget's manifest also gives.
+      - name: install OpenSC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $msi = Join-Path $env:RUNNER_TEMP 'OpenSC-0.27.1_x64.msi'
+          Invoke-WebRequest https://github.com/OpenSC/OpenSC/releases/download/0.27.1/OpenSC-0.27.1_x64.msi -OutFile $msi
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash
+          if ($hash -ne '88EA45E848063FF5F3594A457B7F023223472EAE9C9C543F8035F7689BB7B319') {
+            throw "OpenSC installer SHA-256 is $hash"
+          }
+          $install = Start-Process msiexec -ArgumentList '/i', $msi, '/qn', '/norestart' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "msiexec exited $($install.ExitCode)" }
+      # The module under pkcs11-tool.exe against the emulator on a named pipe,
+      # every signature checked with OpenSSL.
+      - name: windows check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build -p baohsm-pkcs11 -p baohsm-emu --locked
+          ./scripts/windows-check.ps1
 
   # Kani's proofs: the PIN counters in device/core/src/tries.rs, COBS in
   # proto, and the PKCS#11 module's lengths and object handles. Kani is not
