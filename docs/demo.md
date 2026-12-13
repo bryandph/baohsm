@@ -11,6 +11,12 @@ paused and its commands copied.
 
 ## WHAT IT SHOWS
 
+It opens with the hardware: the board, the chip and its revision, and the parts of
+the chip baohsm uses. Through the session a caption marked `chip:` names the part
+that does the work in the next step: the public-key (PKE) engine, the AES engine, the
+TRNG, the one-way counters or the collateral keys, or the CPU where a step runs in
+software.
+
 - Flashing: the images for a board in OEM mode are built, RESET is pressed, the
   loader and then the kernel and application are copied to the `BAOCHIP` drive, and
   the bootloader's console is told to boot them.
