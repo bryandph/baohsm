@@ -126,8 +126,9 @@ does when another has it.
 - `device/emu/`: that logic on a Unix socket or a pseudo-terminal, or on Windows a
   named pipe.
 - `device/xous/`: the Xous application for the Dabao.
-- `host/link/`: the host end of the link, shared by the next two.
+- `host/link/`: the host end of the link, shared by the next three.
 - `host/pkcs11/`: the PKCS#11 module.
+- `host/ksp/`: the CNG key storage provider for Windows.
 - `host/tool/`: the `baohsm` command, for backups and the collateral evidence.
 - `scripts/`: the interoperability test, the Windows check, the benchmark, the OEM
   signing checks and the Linux packaging.
@@ -182,6 +183,7 @@ how a change is merged. Report vulnerabilities privately, as
 - [docs/protocol.md](docs/protocol.md): the wire protocol.
 - [docs/token.md](docs/token.md): roles, PINs, key hierarchy, storage and backup.
 - [docs/pkcs11.md](docs/pkcs11.md): the PKCS#11 module and its link to the device.
+- [docs/ksp.md](docs/ksp.md): the CNG key storage provider for Windows.
 - [docs/security.md](docs/security.md): the cryptography, and how the chip's engines are used.
 - [docs/benchmark.md](docs/benchmark.md): times measured on a Dabao.
 - [docs/demo.md](docs/demo.md): a recorded terminal demo on a Dabao.

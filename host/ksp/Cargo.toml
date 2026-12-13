@@ -1,0 +1,39 @@
+[package]
+name = "baohsm-ksp"
+description = "CNG key storage provider that talks to a baohsm device"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "baohsm_ksp"
+# cdylib is what Windows loads. rlib lets the integration tests link it.
+crate-type = ["cdylib", "rlib"]
+
+# CNG exists only on Windows. Elsewhere the crate is empty.
+[target.'cfg(windows)'.dependencies]
+baohsm-proto = { workspace = true, features = ["std"] }
+baohsm-link.workspace = true
+zeroize.workspace = true
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Win32_System_ApplicationInstallationAndServicing",
+  "Win32_System_LibraryLoader",
+  "Win32_System_StationsAndDesktops",
+  "Win32_System_SystemInformation",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+baohsm-core = { workspace = true, features = ["emulation"] }
+baohsm-emu.workspace = true
+p384.workspace = true
+p521.workspace = true
+rsa.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true
