@@ -2,6 +2,10 @@
 //!
 //! One test function, because the module holds process-wide state and the
 //! device path comes from the environment.
+//!
+//! Unix only: the emulator has no pseudo-terminal on Windows.
+
+#![cfg(unix)]
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};

@@ -102,7 +102,8 @@ length is offered.
 After `fork`, the child has no module: what it inherited is dropped without a word
 to the device, the parent's link and login are left alone, and every call returns
 `CKR_CRYPTOKI_NOT_INITIALIZED` until the child calls `C_Initialize` itself. Once
-the module is initialised it registers handlers with `pthread_atfork`: `fork` waits
+the module is initialised it registers handlers with `pthread_atfork` (Windows has
+no `fork`, and the module registers nothing there): `fork` waits
 for any other thread to leave the module, and the child starts with the module
 unlocked. A fork therefore waits for a call in progress, which can be long: an
 RSA-4096 key generation takes up to an hour.

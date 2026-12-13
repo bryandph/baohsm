@@ -358,6 +358,7 @@ struct Module {
 
 static MODULE: Mutex<Option<Module>> = Mutex::new(None);
 
+#[cfg(unix)]
 std::thread_local! {
     /// The module's lock, held by the thread that is forking from just before
     /// the fork until just after it, in the parent and in the child.
@@ -369,6 +370,7 @@ std::thread_local! {
 /// leave the module and holds the lock across the fork. Without this, a child
 /// forked while another thread was inside the module would inherit the lock
 /// held by a thread it does not have, and wait for it for ever.
+#[cfg(unix)]
 extern "C" fn before_fork() {
     let guard = MODULE.lock().unwrap_or_else(PoisonError::into_inner);
     let _ = FORKING.try_with(|forking| forking.replace(Some(guard)));
@@ -376,11 +378,18 @@ extern "C" fn before_fork() {
 
 /// Run by `fork` after it, in the parent and in the child: lets the lock go.
 /// The child's `module()` then drops what it inherited.
+#[cfg(unix)]
 extern "C" fn after_fork() {
     let _ = FORKING.try_with(|forking| drop(forking.take()));
 }
 
+/// Registers the fork handlers, once in the life of the process. Windows has
+/// no `fork`, and nothing to register.
+#[cfg(not(unix))]
+fn handle_forks() {}
+
 /// Registers the fork handlers, once in the life of the process.
+#[cfg(unix)]
 fn handle_forks() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -602,11 +611,12 @@ fn padded<const N: usize>(text: &str) -> [u8; N] {
     field
 }
 
-// A `CK_ULONG` converts to a `usize` without loss, and an object handle has
-// room for a 32-bit device handle and the class bit: both are 64 bits on the
-// platforms the module is built for. The conversions below rest on this.
-const _: () = assert!(std::mem::size_of::<CK_ULONG>() == 8);
+// A `CK_ULONG` converts to a `usize` without loss: the module is built for
+// 64-bit targets, where a `CK_ULONG`, a C `unsigned long`, is 64 bits on
+// Unix and 32 on Windows. The conversions below rest on this. Object
+// handles are as wide as a `CK_ULONG`; see `objects::MAX_DEVICE_HANDLE`.
 const _: () = assert!(std::mem::size_of::<usize>() == 8);
+const _: () = assert!(std::mem::size_of::<CK_ULONG>() <= std::mem::size_of::<usize>());
 
 /// `count` items of `T` from a caller, as a Rust length: `None` if so many
 /// would be longer than any allocation can be, which `slice::from_raw_parts`
@@ -848,11 +858,13 @@ pub unsafe extern "C" fn C_Initialize(init_args: *mut std::os::raw::c_void) -> C
             if !args.pReserved.is_null() {
                 return CKR_ARGUMENTS_BAD;
             }
+            // Each field is copied out before it is looked at: on Windows
+            // the structure is packed, and a field may not be aligned.
             let callbacks = [
-                args.CreateMutex.is_some(),
-                args.DestroyMutex.is_some(),
-                args.LockMutex.is_some(),
-                args.UnlockMutex.is_some(),
+                { args.CreateMutex }.is_some(),
+                { args.DestroyMutex }.is_some(),
+                { args.LockMutex }.is_some(),
+                { args.UnlockMutex }.is_some(),
             ];
             let any = callbacks.contains(&true);
             if any && callbacks.contains(&false) {
@@ -1844,8 +1856,12 @@ pub unsafe extern "C" fn C_FindObjectsFinal(session: CK_SESSION_HANDLE) -> CK_RV
 
 /// `CK_GCM_PARAMS` as the first PKCS#11 2.40 headers declared it, without
 /// `ulIvBits`. Applications built against those headers still pass this
-/// shape, and the two are told apart by size.
-#[repr(C)]
+/// shape, and the two are told apart by size. On Windows the PKCS#11
+/// headers pack every structure to one byte, as cryptoki-sys does for
+/// `CK_GCM_PARAMS`; unpacked, this one would be 32 bytes there, the size of
+/// `CK_GCM_PARAMS`, and never be told apart from it.
+#[cfg_attr(not(windows), repr(C))]
+#[cfg_attr(windows, repr(C, packed))]
 struct LegacyGcmParams {
     pIv: *mut CK_BYTE,
     ulIvLen: CK_ULONG,
@@ -2777,14 +2793,12 @@ mod tests {
         use baohsm_proto::frame::Direction;
         use baohsm_proto::message;
         use baohsm_proto::stdio::{read_message, write_message};
-        use std::os::unix::net::UnixListener;
 
-        let path = std::env::temp_dir().join(format!("baohsm-{}-{name}.sock", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).unwrap();
+        let path = baohsm_emu::scratch_path(name);
+        let listener = baohsm_emu::Listener::bind(&path).unwrap();
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let stream = stream.unwrap();
+            loop {
+                let stream = listener.accept().unwrap();
                 let mut reader = std::io::BufReader::new(&stream);
                 while let Ok(Some(request)) = read_message(&mut reader) {
                     let reply = answer(message::decode(&request.body).unwrap());
@@ -2974,7 +2988,7 @@ mod tests {
         // SAFETY: the name is NUL-terminated.
         let found_name = unsafe { std::ffi::CStr::from_ptr(found.pInterfaceName.cast()) };
         assert_eq!(found_name.to_bytes_with_nul(), INTERFACE_NAME);
-        assert_eq!(found.flags, 0);
+        assert_eq!({ found.flags }, 0);
         let have = interface_version(found);
         Ok((have.major, have.minor))
     }
@@ -3014,7 +3028,7 @@ mod tests {
         // The 2.40 interface is the list C_GetFunctionList gives.
         let mut legacy = ptr::null_mut();
         assert_eq!(unsafe { C_GetFunctionList(&mut legacy) }, CKR_OK);
-        assert_eq!(list[2].pFunctionList, legacy.cast());
+        assert_eq!({ list[2].pFunctionList }, legacy.cast());
 
         // The newer lists' entries work when called through them. Function
         // addresses are not compared: Rust does not promise a function has

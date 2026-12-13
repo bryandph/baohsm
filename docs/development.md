@@ -84,6 +84,19 @@ cargo run -p baohsm-emu -- --pty    # prints e.g. /dev/ttys014
 export BAOHSM_DEVICE=/dev/ttys014
 ```
 
+On Windows the emulator serves a named pipe instead of a socket, and there is no
+`--pty`. From PowerShell:
+
+```powershell
+$env:BAOHSM_SOCKET = '\\.\pipe\baohsm-emu'
+Start-Process cargo 'run -p baohsm-emu'
+$M = 'target\debug\baohsm_pkcs11.dll'
+pkcs11-tool --module $M --init-token --label dev --so-pin so-secret
+```
+
+The emulator refuses a pipe name that already exists, and keeps the name for as
+long as it runs. A board appears as a COM port: `$env:BAOHSM_DEVICE = 'COM5'`.
+
 ## INTEROPERABILITY
 
 `nix run .#interop` drives the PKCS#11 module with the programs it has to work with

@@ -112,7 +112,8 @@ device, usually through the `dialout` group.
 
 - `proto/`: the framed wire protocol shared by both sides.
 - `device/core/`: the HSM logic, independent of the platform it runs on.
-- `device/emu/`: that logic on a Unix socket or a pseudo-terminal.
+- `device/emu/`: that logic on a Unix socket or a pseudo-terminal, or on Windows a
+  named pipe.
 - `device/xous/`: the Xous application for the Dabao.
 - `host/link/`: the host end of the link, shared by the next two.
 - `host/pkcs11/`: the PKCS#11 module.

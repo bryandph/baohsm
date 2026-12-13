@@ -1,6 +1,6 @@
 [package]
 name = "baohsm-emu"
-description = "The baohsm device logic on a Unix socket or a pseudo-terminal, for development and tests"
+description = "The baohsm device logic on a Unix socket, a pseudo-terminal or a named pipe, for development and tests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,21 @@ publish.workspace = true
 [dependencies]
 baohsm-core = { workspace = true, features = ["emulation", "std"] }
 baohsm-proto = { workspace = true, features = ["std"] }
+getrandom.workspace = true
+
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Pipes",
+] }
+
+[dev-dependencies]
+baohsm-link.workspace = true
 
 [lints]
 workspace = true

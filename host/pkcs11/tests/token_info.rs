@@ -4,7 +4,6 @@
 //! socket path comes from the environment.
 
 use std::mem::size_of;
-use std::os::unix::net::UnixListener;
 use std::ptr;
 use std::thread;
 
@@ -390,8 +389,7 @@ const RW: CK_FLAGS = CKF_SERIAL_SESSION | CKF_RW_SESSION;
 
 #[test]
 fn drives_the_emulated_token() {
-    let path = std::env::temp_dir().join(format!("baohsm-{}-pkcs11.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let path = baohsm_emu::scratch_path("pkcs11");
     std::env::set_var("BAOHSM_SOCKET", &path);
 
     let mut list_ptr: *mut CK_FUNCTION_LIST = ptr::null_mut();
@@ -433,7 +431,7 @@ fn drives_the_emulated_token() {
     assert_eq!(api.open(RW), Err(CKR_TOKEN_NOT_PRESENT));
 
     // Start the emulated device.
-    let listener = UnixListener::bind(&path).unwrap();
+    let listener = baohsm_emu::Listener::bind(&path).unwrap();
     thread::spawn(move || {
         let mut hsm = new_hsm().unwrap();
         serve(&listener, &mut hsm).unwrap();
@@ -763,7 +761,7 @@ fn drives_the_emulated_token() {
         unsafe { get(second, aes, &mut attribute, 1) },
         CKR_BUFFER_TOO_SMALL
     );
-    assert_eq!(attribute.ulValueLen, CK_ULONG::MAX);
+    assert_eq!({ attribute.ulValueLen }, CK_ULONG::MAX);
 
     // Sign with the private key, and check the result the way a relying
     // party would: in software, with the public key the token gave out.
