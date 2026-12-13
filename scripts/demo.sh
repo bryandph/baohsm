@@ -74,7 +74,10 @@ run() {
 # Wait, off screen, until a command succeeds.
 until_ok() {
   local _
-  for _ in $(seq 120); do "$@" >/dev/null 2>&1 && return 0; sleep 0.5; done
+  for _ in $(seq 120); do
+    "$@" >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
   return 1
 }
 
@@ -82,7 +85,10 @@ until_ok() {
 # remounting after a copy.
 remount() {
   local _
-  for _ in $(seq 20); do [[ -e $1 ]] || break; sleep 0.5; done
+  for _ in $(seq 20); do
+    [[ -e $1 ]] || break
+    sleep 0.5
+  done
   until_ok test -d "$1"
 }
 

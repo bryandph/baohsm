@@ -10,7 +10,7 @@ dir="${1:-$root/target/vectors}"
 mkdir -p "$dir"
 
 sha256() {
-  if command -v sha256sum > /dev/null; then
+  if command -v sha256sum >/dev/null; then
     sha256sum "$1" | cut -d' ' -f1
   else
     shasum -a 256 "$1" | cut -d' ' -f1
@@ -34,5 +34,5 @@ while read -r hash name url; do
   fi
   mv "$file.part" "$file"
   echo "$name"
-done < "$root/device/core/vectors.txt"
+done <"$root/device/core/vectors.txt"
 exit "$status"

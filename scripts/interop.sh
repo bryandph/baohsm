@@ -25,17 +25,41 @@ only="openssl,openbao,step-ca"
 keep=0
 while [ $# -gt 0 ]; do
   case "$1" in
-    --device) device="$2"; shift 2 ;;
-    --module) module="$2"; shift 2 ;;
-    --only) only="$2"; shift 2 ;;
-    --keep) keep=1; shift ;;
-    -h | --help) usage; exit 0 ;;
-    *) usage >&2; exit 2 ;;
+    --device)
+      device="$2"
+      shift 2
+      ;;
+    --module)
+      module="$2"
+      shift 2
+      ;;
+    --only)
+      only="$2"
+      shift 2
+      ;;
+    --keep)
+      keep=1
+      shift
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
   esac
 done
-[ -n "$module" ] || { echo "no module: pass --module" >&2; exit 2; }
-[ -f "$module" ] || { echo "no module at $module" >&2; exit 2; }
-wanted() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+[ -n "$module" ] || {
+  echo "no module: pass --module" >&2
+  exit 2
+}
+[ -f "$module" ] || {
+  echo "no module at $module" >&2
+  exit 2
+}
+wanted() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/baohsm-interop.XXXXXX")"
 run="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
@@ -45,8 +69,14 @@ ok=1
 failed=0
 pids=()
 
-pass() { passed=$((passed + 1)); printf 'PASS %s\n' "$*"; }
-fail() { failed=$((failed + 1)); printf 'FAIL %s\n' "$*"; }
+pass() {
+  passed=$((passed + 1))
+  printf 'PASS %s\n' "$*"
+}
+fail() {
+  failed=$((failed + 1))
+  printf 'FAIL %s\n' "$*"
+}
 check() {
   local what="$1"
   shift
@@ -249,7 +279,10 @@ else
   export BAOHSM_SOCKET="$work/emu.sock"
   baohsm-emu "$BAOHSM_SOCKET" 2>"$work/emu.log" &
   pids+=($!)
-  for _ in $(seq 50); do [ -S "$BAOHSM_SOCKET" ] && break; sleep 0.1; done
+  for _ in $(seq 50); do
+    [ -S "$BAOHSM_SOCKET" ] && break
+    sleep 0.1
+  done
   pin="user-$run"
   so_pin="officer-$run"
   pkcs11-tool --module "$module" --init-token --label interop --so-pin "$so_pin" >/dev/null 2>&1
@@ -260,7 +293,10 @@ P=(pkcs11-tool --module "$module" --login --pin "$pin")
 token_label="$(pkcs11-tool --module "$module" -L 2>/dev/null | sed -n 's/^ *token label *: *//p' | head -1)"
 echo "testing $module against $where, token \"$token_label\", run $run"
 openssl version
-[ -n "$token_label" ] || { echo "the token does not answer" >&2; exit 1; }
+[ -n "$token_label" ] || {
+  echo "the token does not answer" >&2
+  exit 1
+}
 
 # The id of a key: the run's three bytes and one more.
 kid() { printf '%s%s' "$run" "$1"; }
@@ -449,7 +485,10 @@ EOF
     done
     return 1
   }
-  stop_bao() { kill "$bao_pid" 2>/dev/null || true; wait "$bao_pid" 2>/dev/null || true; }
+  stop_bao() {
+    kill "$bao_pid" 2>/dev/null || true
+    wait "$bao_pid" 2>/dev/null || true
+  }
   unsealed() {
     for _ in $(seq 60); do
       bao status -format=json 2>/dev/null | jq -e '.sealed == false' >/dev/null && return 0
@@ -574,10 +613,16 @@ if wanted step-ca; then
     step-ca "$s/ca.json" >>"$s/ca.log" 2>&1 &
     ca_pid=$!
     pids+=("$ca_pid")
-    for _ in $(seq 60); do step ca health "${ca[@]}" >/dev/null 2>&1 && return 0; sleep 0.5; done
+    for _ in $(seq 60); do
+      step ca health "${ca[@]}" >/dev/null 2>&1 && return 0
+      sleep 0.5
+    done
     return 1
   }
-  stop_ca() { kill "$ca_pid" 2>/dev/null || true; wait "$ca_pid" 2>/dev/null || true; }
+  stop_ca() {
+    kill "$ca_pid" 2>/dev/null || true
+    wait "$ca_pid" 2>/dev/null || true
+  }
   issue() {
     step ca certificate "$1" "$s/certs/$1.crt" "$s/certs/$1.key" "${ca[@]}" --provisioner interop \
       --provisioner-password-file "$s/pw" --force &&
