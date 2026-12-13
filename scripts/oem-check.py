@@ -66,7 +66,8 @@ PUBKEYS = SEALED + 4 + 8 + 4 + 4 + 4 + 16 + 16
 PQ_ENABLED = PUBKEYS + 4 * 36 + 20 + 4
 PUBKEYS_PQ = PQ_ENABLED + 4
 UF2_MAGIC = (0x0A324655, 0x9E5D5157, 0x0AB16F30)
-ERASED, BLANK = "ff" * 32, "00" * 32
+# An erased RRAM slot reads as the erase value, 0x03 (ERASE_VALUE in bao1x-hal).
+ERASED, BLANK = "03" * 32, "00" * 32
 
 
 class Check:
