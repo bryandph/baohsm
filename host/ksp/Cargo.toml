@@ -15,6 +15,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(windows)'.dependencies]
 baohsm-proto = { workspace = true, features = ["std"] }
 baohsm-link.workspace = true
+shake.workspace = true
 zeroize.workspace = true
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
@@ -30,6 +31,7 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(windows)'.dev-dependencies]
 baohsm-core = { workspace = true, features = ["emulation"] }
 baohsm-emu.workspace = true
+ml-dsa.workspace = true
 p384.workspace = true
 p521.workspace = true
 rsa.workspace = true

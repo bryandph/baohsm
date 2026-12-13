@@ -131,6 +131,29 @@ fn ok(status: HRESULT) -> Result<(), HRESULT> {
     if status == 0 { Ok(()) } else { Err(status) }
 }
 
+/// `NCRYPT_PAD_PQDSA_FLAG`, and `BCRYPT_PQDSA_PADDING_INFO`, from the
+/// Windows 11 24H2 SDK, which windows-sys does not have yet.
+const PAD_PQDSA: u32 = 0x20;
+
+#[repr(C)]
+struct PqdsaPadding {
+    context: *const u8,
+    context_len: u32,
+    prehash: *const u16,
+}
+
+/// Whether this Windows has ML-DSA in its own primitives.
+fn windows_has_ml_dsa() -> bool {
+    let name = wide("ML-DSA");
+    let mut provider = ptr::null_mut();
+    let status =
+        unsafe { BCryptOpenAlgorithmProvider(&mut provider, name.as_ptr(), ptr::null(), 0) };
+    if status == 0 {
+        unsafe { BCryptCloseAlgorithmProvider(provider, 0) };
+    }
+    status == 0
+}
+
 /// Reads a value the CNG way: its length first, then the value.
 fn fetch(read: impl Fn(*mut u8, u32, &mut u32) -> HRESULT) -> Result<Vec<u8>, HRESULT> {
     let mut len = 0;
@@ -481,6 +504,7 @@ fn programs_use_the_devices_keys_through_cng() {
     };
     assert_eq!(supported("RSA"), 0);
     assert_eq!(supported("ECDSA_P521"), 0);
+    assert_eq!(supported("ML-DSA"), 0);
     assert_eq!(supported("ECDSA_P256"), NTE_NOT_SUPPORTED);
     assert_eq!(supported("AES"), NTE_NOT_SUPPORTED);
     {
@@ -494,7 +518,7 @@ fn programs_use_the_devices_keys_through_cng() {
                 0,
             )
         };
-        assert_eq!((status, count), (0, 3));
+        assert_eq!((status, count), (0, 4));
         assert_eq!(api.free_buffer(list.cast()), 0);
         let status = unsafe {
             api.0.EnumAlgorithms.unwrap()(
@@ -923,6 +947,176 @@ fn programs_use_the_devices_keys_through_cng() {
         let reopened = api.open_key(provider, "ec384").unwrap();
         assert_eq!(api.export(provider, reopened, "PUBLICBLOB"), Ok(after));
         api.free_key(provider, reopened);
+    }
+
+    // ML-DSA keys. The parameter set is named before the key is made, as
+    // Microsoft's providers ask, and the device signs mu, which the
+    // provider works out from the message or its hash.
+    {
+        use ml_dsa::{EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature, VerifyingKey};
+        use sha2::{Digest, Sha384};
+
+        let pending = api.create(provider, "ML-DSA", "mldsa", 0).unwrap();
+        // No parameter set yet: the three sets' sizes, and no key to make.
+        let lengths: Vec<u8> = [10496u32, 20736, 5120, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(api.key_property(provider, pending, "Lengths"), Ok(lengths));
+        assert_eq!(api.finalize(provider, pending), Err(NTE_BAD_KEY_STATE));
+        assert_eq!(
+            api.set_key(provider, pending, "ParameterSetName", &wide_bytes("99")),
+            Err(NTE_NOT_SUPPORTED)
+        );
+        assert_eq!(
+            api.set_key(provider, pending, "ECCCurveName", &wide_bytes("nistP384")),
+            Err(NTE_NOT_SUPPORTED)
+        );
+        api.set_key(provider, pending, "ParameterSetName", &wide_bytes("65"))
+            .unwrap();
+        // Chosen, the set is not changed by a size that names another.
+        assert_eq!(
+            api.set_key(provider, pending, "Length", &10496u32.to_le_bytes()),
+            Err(NTE_INVALID_PARAMETER)
+        );
+        api.finalize(provider, pending).unwrap();
+        let key = pending;
+
+        let property = |name: &str| api.key_property(provider, key, name).unwrap();
+        assert_eq!(text(&property("Algorithm Name")), "ML-DSA");
+        assert_eq!(text(&property("Algorithm Group")), "MLDSA");
+        assert_eq!(text(&property("ParameterSetName")), "65");
+        assert_eq!(dword(&property("Length")), 15616);
+        assert_eq!(dword(&property("SignatureLength")), 3309);
+        assert_eq!(dword(&property("Key Usage")), NCRYPT_ALLOW_SIGNING_FLAG);
+        assert!(
+            api.keys(provider)
+                .unwrap()
+                .contains(&("mldsa".into(), "ML-DSA".into()))
+        );
+
+        // The public key: the magic, the lengths of the set's name and of
+        // the key, the name with its terminator, the key.
+        let blob = api.export(provider, key, "PQDSAPUBLICBLOB").unwrap();
+        assert_eq!(api.export(provider, key, "PUBLICBLOB"), Ok(blob.clone()));
+        assert_eq!(
+            (dword(&blob[..4]), dword(&blob[4..8]), dword(&blob[8..12])),
+            (0x4B50_5344, 6, 1952)
+        );
+        assert_eq!(text(&blob[12..18]), "65");
+        let public = &blob[18..];
+        let verifying = VerifyingKey::<MlDsa65>::decode(
+            &EncodedVerifyingKey::<MlDsa65>::try_from(public).unwrap(),
+        );
+        let parse = |signature: &[u8]| {
+            Signature::<MlDsa65>::decode(&EncodedSignature::<MlDsa65>::try_from(signature).unwrap())
+                .unwrap()
+        };
+
+        // Without padding: the message itself, with no context, however
+        // long.
+        let message = b"a certificate request";
+        let pure = api.sign(provider, key, ptr::null(), 0, message).unwrap();
+        assert_eq!(pure.len(), 3309);
+        assert!(verifying.verify_with_context(message, b"", &parse(&pure)));
+        assert!(!verifying.verify_with_context(b"another", b"", &parse(&pure)));
+        let long = vec![0x5a; 100_000];
+        let signature = api.sign(provider, key, ptr::null(), 0, &long).unwrap();
+        assert!(verifying.verify_with_context(&long, b"", &parse(&signature)));
+
+        // With a context string.
+        let context = b"issuer";
+        let with_context = PqdsaPadding {
+            context: context.as_ptr(),
+            context_len: context.len() as u32,
+            prehash: ptr::null(),
+        };
+        let with_context = ptr::addr_of!(with_context).cast();
+        let contextual = api
+            .sign(provider, key, with_context, PAD_PQDSA, message)
+            .unwrap();
+        assert!(verifying.verify_with_context(message, context, &parse(&contextual)));
+        assert!(!verifying.verify_with_context(message, b"", &parse(&contextual)));
+
+        // HashML-DSA: the message's hash, with the hash's identifier.
+        let sha384 = wide("SHA384");
+        let prehash = PqdsaPadding {
+            context: ptr::null(),
+            context_len: 0,
+            prehash: sha384.as_ptr(),
+        };
+        let prehash = ptr::addr_of!(prehash).cast();
+        let digest = Sha384::digest(message);
+        let prehashed = api
+            .sign(provider, key, prehash, PAD_PQDSA, &digest)
+            .unwrap();
+        let sha384_oid = [
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+        ];
+        let formatted = [&[1, 0][..], &sha384_oid, &digest].concat();
+        assert!(verifying.verify_internal(&formatted, &parse(&prehashed)));
+        assert_eq!(
+            api.sign(provider, key, prehash, PAD_PQDSA, &digest[..32]),
+            Err(NTE_INVALID_PARAMETER)
+        );
+        let sha1 = wide("SHA1");
+        let weak = PqdsaPadding {
+            context: ptr::null(),
+            context_len: 0,
+            prehash: sha1.as_ptr(),
+        };
+        assert_eq!(
+            api.sign(
+                provider,
+                key,
+                ptr::addr_of!(weak).cast(),
+                PAD_PQDSA,
+                &[0; 20]
+            ),
+            Err(NTE_NOT_SUPPORTED)
+        );
+        // FIPS 204 allows a context of at most 255 bytes.
+        let too_long = [0u8; 256];
+        let too_long = PqdsaPadding {
+            context: too_long.as_ptr(),
+            context_len: 256,
+            prehash: ptr::null(),
+        };
+        assert_eq!(
+            api.sign(
+                provider,
+                key,
+                ptr::addr_of!(too_long).cast(),
+                PAD_PQDSA,
+                message
+            ),
+            Err(NTE_INVALID_PARAMETER)
+        );
+        // ML-DSA's padding is for ML-DSA keys.
+        let rsa = api.open_key(provider, "rsa").unwrap();
+        assert_eq!(
+            api.sign(provider, rsa, with_context, PAD_PQDSA, &[0; 32]),
+            Err(NTE_BAD_FLAGS)
+        );
+        api.free_key(provider, rsa);
+
+        // Windows' own ML-DSA checks the signatures with the public key,
+        // where Windows has it (Windows 11 24H2 and Server 2025 on).
+        if windows_has_ml_dsa() {
+            api.verify(provider, key, ptr::null(), 0, message, &pure)
+                .unwrap();
+            api.verify(provider, key, with_context, PAD_PQDSA, message, &contextual)
+                .unwrap();
+            api.verify(provider, key, prehash, PAD_PQDSA, &digest, &prehashed)
+                .unwrap();
+            assert!(
+                api.verify(provider, key, ptr::null(), 0, b"another", &pure)
+                    .is_err()
+            );
+        }
+
+        assert_eq!(unsafe { api.0.DeleteKey.unwrap()(provider, key, 0) }, 0);
+        api.free_key(provider, key);
     }
 
     // Deleting takes the key off the device.

@@ -5,15 +5,15 @@ use std::ffi::c_void;
 use std::ptr;
 
 use baohsm_proto::message::{
-    HashAlg, KeyFamily, KeyKind, MAX_OAEP_LABEL_LEN, ObjectInfo, RSA_PUBLIC_EXPONENT, Request,
-    Usage,
+    HashAlg, KeyFamily, KeyKind, MAX_ML_DSA_CONTEXT_LEN, MAX_OAEP_LABEL_LEN, ML_DSA_MU_LEN,
+    ObjectInfo, RSA_PUBLIC_EXPONENT, Request, Usage,
 };
 use windows_sys::Win32::Foundation::{
     NTE_BAD_FLAGS, NTE_BAD_KEY_STATE, NTE_BAD_TYPE, NTE_INTERNAL_ERROR, NTE_INVALID_PARAMETER,
     NTE_NOT_SUPPORTED,
 };
 use windows_sys::Win32::Security::Cryptography::*;
-use windows_sys::core::PCWSTR;
+use windows_sys::core::{PCWSTR, w};
 
 use crate::ffi::{self, Result};
 
@@ -23,6 +23,43 @@ pub const ECDSA_P384: &str = "ECDSA_P384";
 pub const ECDSA_P521: &str = "ECDSA_P521";
 pub const NIST_P384: &str = "nistP384";
 pub const NIST_P521: &str = "nistP521";
+pub const ML_DSA: &str = "ML-DSA";
+const ML_DSA_GROUP: &str = "MLDSA";
+/// ML-DSA's parameter sets, as the `ParameterSetName` property names them.
+const PARAMETER_SETS: [(&str, KeyKind); 3] = [
+    ("44", KeyKind::MlDsa44),
+    ("65", KeyKind::MlDsa65),
+    ("87", KeyKind::MlDsa87),
+];
+
+// From bcrypt.h in the Windows 11 24H2 SDK; windows-sys does not have them
+// yet.
+/// The padding of an ML-DSA signature is a `PqdsaPadding`. (BCrypt's flag
+/// for mu given by the program, 0x40, is not offered: to a key storage
+/// provider that is `NCRYPT_SILENT_FLAG`.)
+const BCRYPT_PAD_PQDSA: u32 = 0x0000_0020;
+/// "DSPK", the magic of an ML-DSA public key blob.
+const BCRYPT_MLDSA_PUBLIC_MAGIC: u32 = 0x4B50_5344;
+const PQDSA_PUBLIC_BLOB: &str = "PQDSAPUBLICBLOB";
+
+/// `BCRYPT_PQDSA_PADDING_INFO`: the context string, and the hash of a
+/// pre-hashed signature, null for a pure one.
+#[repr(C)]
+struct PqdsaPadding {
+    context: *const u8,
+    context_len: u32,
+    prehash: PCWSTR,
+}
+
+/// The sizes of an ML-DSA key's encoded public key and its signatures, in
+/// bytes (FIPS 204, table 2).
+fn ml_dsa_sizes(kind: KeyKind) -> (usize, usize) {
+    match kind {
+        KeyKind::MlDsa44 => (1312, 2420),
+        KeyKind::MlDsa65 => (1952, 3309),
+        _ => (2592, 4627),
+    }
+}
 
 /// The RSA key sizes the device makes, in bits.
 const RSA_BITS: [u32; 2] = [3072, 4096];
@@ -36,6 +73,7 @@ pub fn algorithm(kind: KeyKind) -> Option<&'static str> {
         KeyKind::Rsa3072 | KeyKind::Rsa4096 => Some(RSA),
         KeyKind::EcP384 => Some(ECDSA_P384),
         KeyKind::EcP521 => Some(ECDSA_P521),
+        KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => Some(ML_DSA),
         _ => None,
     }
 }
@@ -44,19 +82,30 @@ pub fn algorithm(kind: KeyKind) -> Option<&'static str> {
 fn group(family: KeyFamily) -> &'static str {
     match family {
         KeyFamily::Rsa => RSA,
+        KeyFamily::MlDsa => ML_DSA_GROUP,
         _ => ECDSA,
     }
 }
 
 /// The key's size in bits, as CNG counts it: the modulus for RSA, the
-/// curve's field for ECDSA.
+/// curve's field for ECDSA, the encoded public key for ML-DSA, as
+/// Microsoft's providers count it.
 fn bits(kind: KeyKind) -> u32 {
     match kind {
         KeyKind::Rsa3072 => 3072,
         KeyKind::Rsa4096 => 4096,
         KeyKind::EcP384 => 384,
+        KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => 8 * ml_dsa_sizes(kind).0 as u32,
         _ => 521,
     }
+}
+
+/// The name of an ML-DSA key's parameter set.
+fn parameter_set(kind: KeyKind) -> Option<&'static str> {
+    PARAMETER_SETS
+        .iter()
+        .find(|(_, set)| *set == kind)
+        .map(|(name, _)| *name)
 }
 
 /// Bytes in one coordinate of a point on the key's curve.
@@ -69,6 +118,7 @@ fn field_len(kind: KeyKind) -> usize {
 pub fn signature_len(info: &ObjectInfo) -> usize {
     match info.kind.family() {
         KeyFamily::Rsa => info.public.len(),
+        KeyFamily::MlDsa => ml_dsa_sizes(info.kind).1,
         _ => 2 * field_len(info.kind),
     }
 }
@@ -91,6 +141,11 @@ pub fn algorithms(operations: u32) -> Vec<ffi::Algorithm> {
             class: NCRYPT_SIGNATURE_INTERFACE,
             operations: NCRYPT_SIGNATURE_OPERATION,
         },
+        ffi::Algorithm {
+            name: ML_DSA,
+            class: NCRYPT_SIGNATURE_INTERFACE,
+            operations: NCRYPT_SIGNATURE_OPERATION,
+        },
     ];
     all.into_iter()
         .filter(|alg| operations == 0 || alg.operations & operations != 0)
@@ -106,6 +161,11 @@ pub enum Spec {
     /// `ECDSA` names no curve; the curve property must then say which.
     Ec {
         curve: Option<KeyKind>,
+    },
+    /// `ML-DSA` names no parameter set; `ParameterSetName` must say which,
+    /// as Microsoft's providers ask.
+    MlDsa {
+        set: Option<KeyKind>,
     },
 }
 
@@ -123,6 +183,7 @@ impl Spec {
                 curve: Some(KeyKind::EcP521),
             }),
             ECDSA => Ok(Self::Ec { curve: None }),
+            ML_DSA => Ok(Self::MlDsa { set: None }),
             _ => Err(NTE_NOT_SUPPORTED),
         }
     }
@@ -132,8 +193,8 @@ impl Spec {
         match self {
             Self::Rsa { bits: 4096 } => Ok(KeyKind::Rsa4096),
             Self::Rsa { .. } => Ok(KeyKind::Rsa3072),
-            Self::Ec { curve: Some(kind) } => Ok(kind),
-            Self::Ec { curve: None } => Err(NTE_BAD_KEY_STATE),
+            Self::Ec { curve: Some(kind) } | Self::MlDsa { set: Some(kind) } => Ok(kind),
+            Self::Ec { curve: None } | Self::MlDsa { set: None } => Err(NTE_BAD_KEY_STATE),
         }
     }
 
@@ -142,6 +203,7 @@ impl Spec {
             Self::Rsa { .. } => RSA,
             Self::Ec { curve: None } => ECDSA,
             Self::Ec { curve: Some(kind) } => algorithm(kind).unwrap_or(ECDSA),
+            Self::MlDsa { .. } => ML_DSA,
         }
     }
 
@@ -149,10 +211,12 @@ impl Spec {
         match self {
             Self::Rsa { .. } => KeyFamily::Rsa,
             Self::Ec { .. } => KeyFamily::Ec,
+            Self::MlDsa { .. } => KeyFamily::MlDsa,
         }
     }
 
-    /// Sets the size. For ECDSA a size names a curve.
+    /// Sets the size. For ECDSA a size names a curve, and for ML-DSA a
+    /// parameter set.
     pub fn set_bits(&mut self, wanted: u32) -> Result<()> {
         match self {
             Self::Rsa { bits } if RSA_BITS.contains(&wanted) => *bits = wanted,
@@ -162,11 +226,32 @@ impl Spec {
                     521 => KeyKind::EcP521,
                     _ => return Err(NTE_NOT_SUPPORTED),
                 };
-                choose_curve(curve, kind)?;
+                choose(curve, kind)?;
+            }
+            Self::MlDsa { set } => {
+                let kind = PARAMETER_SETS
+                    .iter()
+                    .map(|(_, kind)| *kind)
+                    .find(|kind| bits(*kind) == wanted)
+                    .ok_or(NTE_NOT_SUPPORTED)?;
+                choose(set, kind)?;
             }
             Self::Rsa { .. } => return Err(NTE_NOT_SUPPORTED),
         }
         Ok(())
+    }
+
+    /// Sets an ML-DSA key's parameter set, by CNG's name for it.
+    pub fn set_parameter_set(&mut self, name: &str) -> Result<()> {
+        let Self::MlDsa { set } = self else {
+            return Err(NTE_NOT_SUPPORTED);
+        };
+        let kind = PARAMETER_SETS
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, kind)| *kind)
+            .ok_or(NTE_NOT_SUPPORTED)?;
+        choose(set, kind)
     }
 
     /// Sets the curve, by CNG's name for it.
@@ -179,16 +264,17 @@ impl Spec {
             NIST_P521 => KeyKind::EcP521,
             _ => return Err(NTE_NOT_SUPPORTED),
         };
-        choose_curve(curve, kind)
+        choose(curve, kind)
     }
 }
 
-/// A curve chosen once may be named again, but not changed.
-fn choose_curve(curve: &mut Option<KeyKind>, kind: KeyKind) -> Result<()> {
-    match curve {
-        Some(chosen) if *chosen != kind => Err(NTE_INVALID_PARAMETER),
+/// A curve or parameter set chosen once may be named again, but not
+/// changed.
+fn choose(chosen: &mut Option<KeyKind>, kind: KeyKind) -> Result<()> {
+    match chosen {
+        Some(before) if *before != kind => Err(NTE_INVALID_PARAMETER),
         _ => {
-            *curve = Some(kind);
+            *chosen = Some(kind);
             Ok(())
         }
     }
@@ -224,13 +310,17 @@ pub fn usage(kind: KeyKind, flags: Option<u32>) -> Result<Usage> {
             encrypt: decrypt,
             ..Usage::default()
         }),
-        // ECDSA keys only sign. Key agreement would need ECDH.
-        KeyFamily::Ec if sign && (all || flags & !NCRYPT_ALLOW_SIGNING_FLAG == 0) => Ok(Usage {
-            sign: true,
-            verify: true,
-            ..Usage::default()
-        }),
-        KeyFamily::Ec if sign => Err(NTE_NOT_SUPPORTED),
+        // ECDSA and ML-DSA keys only sign. Key agreement would need ECDH.
+        KeyFamily::Ec | KeyFamily::MlDsa
+            if sign && (all || flags & !NCRYPT_ALLOW_SIGNING_FLAG == 0) =>
+        {
+            Ok(Usage {
+                sign: true,
+                verify: true,
+                ..Usage::default()
+            })
+        }
+        KeyFamily::Ec | KeyFamily::MlDsa if sign => Err(NTE_NOT_SUPPORTED),
         _ => Err(NTE_INVALID_PARAMETER),
     }
 }
@@ -239,6 +329,13 @@ pub fn usage(kind: KeyKind, flags: Option<u32>) -> Result<Usage> {
 fn lengths(family: KeyFamily, bits: u32) -> Vec<u8> {
     let values = match family {
         KeyFamily::Rsa => [RSA_BITS[0], RSA_BITS[1], 1024, DEFAULT_RSA_BITS],
+        // Before a parameter set is chosen, the three sets' sizes, which
+        // are evenly spaced; there is no default.
+        KeyFamily::MlDsa if bits == 0 => {
+            let small = self::bits(KeyKind::MlDsa44);
+            let large = self::bits(KeyKind::MlDsa87);
+            [small, large, (large - small) / 2, 0]
+        }
         _ => [bits, bits, 0, bits],
     };
     values
@@ -286,6 +383,12 @@ pub fn key_property(key: Described, property: &str) -> Result<Vec<u8>> {
         "SignatureLength" if family == KeyFamily::Ec => {
             ffi::dword_bytes(2 * field_len(known()?) as u32)
         }
+        "SignatureLength" if family == KeyFamily::MlDsa => {
+            ffi::dword_bytes(ml_dsa_sizes(known()?).1 as u32)
+        }
+        "ParameterSetName" if family == KeyFamily::MlDsa => {
+            ffi::wide_bytes(parameter_set(known()?).ok_or(NTE_INTERNAL_ERROR)?)
+        }
         _ => return Err(NTE_NOT_SUPPORTED),
     })
 }
@@ -331,6 +434,23 @@ pub fn public_blob(info: &ObjectInfo, blob_type: &str) -> Result<Vec<u8>> {
             blob.extend_from_slice(point);
             Ok(blob)
         }
+        // A BCRYPT_PQDSA_KEY_BLOB: the magic, the byte lengths of the
+        // parameter set's name and of the key, the name in UTF-16 with its
+        // terminator, then the encoded public key.
+        (KeyFamily::MlDsa, PQDSA_PUBLIC_BLOB | "PUBLICBLOB") => {
+            if info.public.len() != ml_dsa_sizes(info.kind).0 {
+                return Err(NTE_INTERNAL_ERROR);
+            }
+            let name = ffi::wide_bytes(parameter_set(info.kind).ok_or(NTE_INTERNAL_ERROR)?);
+            let mut blob = header(&[
+                BCRYPT_MLDSA_PUBLIC_MAGIC,
+                name.len() as u32,
+                info.public.len() as u32,
+            ]);
+            blob.extend_from_slice(&name);
+            blob.extend_from_slice(&info.public);
+            Ok(blob)
+        }
         _ => Err(NTE_BAD_TYPE),
     }
 }
@@ -352,9 +472,9 @@ pub unsafe fn hash(name: PCWSTR) -> Result<Option<HashAlg>> {
 }
 
 /// How the program asks for a signature to be padded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scheme {
-    /// No padding: ECDSA.
+    /// No padding: ECDSA, or ML-DSA over a message with no context.
     Plain,
     /// PKCS#1 v1.5. Without a hash the program has built the `DigestInfo`.
     Pkcs1(Option<HashAlg>),
@@ -362,10 +482,24 @@ pub enum Scheme {
         hash: HashAlg,
         salt_len: u32,
     },
+    MlDsa(MlDsaInput),
+}
+
+/// What an ML-DSA signature is over (FIPS 204).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MlDsaInput {
+    /// The message itself, with the context string.
+    Pure { context: Vec<u8> },
+    /// HashML-DSA: the message's hash by this algorithm, with the context.
+    PreHash { context: Vec<u8>, hash: HashAlg },
 }
 
 /// Reads the padding of a signature.
 pub unsafe fn scheme(flags: u32, padding: *const c_void) -> Result<Scheme> {
+    if flags & BCRYPT_PAD_PQDSA != 0 {
+        // SAFETY: forwarded from the caller.
+        return unsafe { ml_dsa_scheme(flags, padding) }.map(Scheme::MlDsa);
+    }
     match flags & (BCRYPT_PAD_NONE | BCRYPT_PAD_PKCS1 | BCRYPT_PAD_OAEP | BCRYPT_PAD_PSS) {
         0 => Ok(Scheme::Plain),
         BCRYPT_PAD_PKCS1 => {
@@ -388,6 +522,73 @@ pub unsafe fn scheme(flags: u32, padding: *const c_void) -> Result<Scheme> {
         }
         _ => Err(NTE_BAD_FLAGS),
     }
+}
+
+/// Reads the padding of an ML-DSA signature: a `BCRYPT_PQDSA_PADDING_INFO`
+/// or none, which is a pure signature with no context.
+unsafe fn ml_dsa_scheme(flags: u32, padding: *const c_void) -> Result<MlDsaInput> {
+    if flags & !BCRYPT_PAD_PQDSA & !PROVIDER_FLAGS != 0 {
+        return Err(NTE_BAD_FLAGS);
+    }
+    // SAFETY: with these flags the padding is this structure, or null.
+    let (context, hash) = match unsafe { padding.cast::<PqdsaPadding>().as_ref() } {
+        None => (Vec::new(), None),
+        Some(info) => {
+            // SAFETY: the context is `context_len` bytes, and the hash a
+            // string or null.
+            let context = unsafe { ffi::input(info.context, info.context_len) }?;
+            if context.len() > MAX_ML_DSA_CONTEXT_LEN {
+                return Err(NTE_INVALID_PARAMETER);
+            }
+            (context.to_vec(), unsafe { hash(info.prehash) }?)
+        }
+    };
+    Ok(match hash {
+        None => MlDsaInput::Pure { context },
+        // SHA-1 is not one of the hashes FIPS 204 allows here.
+        Some(HashAlg::Sha1) => return Err(NTE_NOT_SUPPORTED),
+        Some(hash) => MlDsaInput::PreHash { context, hash },
+    })
+}
+
+/// The DER object identifier of a hash, which HashML-DSA signs beside the
+/// hash (FIPS 204, algorithm 4).
+fn hash_oid(hash: HashAlg) -> Result<&'static [u8]> {
+    Ok(match hash {
+        HashAlg::Sha256 => &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01,
+        ],
+        HashAlg::Sha384 => &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02,
+        ],
+        HashAlg::Sha512 => &[
+            0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03,
+        ],
+        _ => return Err(NTE_NOT_SUPPORTED),
+    })
+}
+
+/// Mu, what the device signs for an ML-DSA key: a hash of the key's public
+/// key, the domain byte (0 pure, 1 pre-hashed), the context's length, the
+/// context, and what follows, the message or the hash's identifier and
+/// the hash (FIPS 204, algorithm 7).
+fn ml_dsa_mu(public: &[u8], domain: u8, context: &[u8], parts: &[&[u8]]) -> Vec<u8> {
+    use shake::{ExtendableOutput, Update, XofReader};
+    let mut key_hash = [0u8; 64];
+    let mut hasher = shake::Shake256::default();
+    hasher.update(public);
+    hasher.finalize_xof().read(&mut key_hash);
+
+    let mut hasher = shake::Shake256::default();
+    hasher.update(&key_hash);
+    hasher.update(&[domain, context.len() as u8]);
+    hasher.update(context);
+    for part in parts {
+        hasher.update(part);
+    }
+    let mut mu = vec![0u8; ML_DSA_MU_LEN];
+    hasher.finalize_xof().read(&mut mu);
+    mu
 }
 
 /// The DER `DigestInfo` before a digest of this hash in a PKCS#1 v1.5
@@ -453,8 +654,31 @@ pub fn sign_request(info: &ObjectInfo, scheme: Scheme, digest: &[u8]) -> Result<
                 digest: digest.to_vec(),
             })
         }
+        (KeyFamily::MlDsa, Scheme::Plain) => {
+            ml_dsa_request(info, MlDsaInput::Pure { context: vec![] }, digest)
+        }
+        (KeyFamily::MlDsa, Scheme::MlDsa(input)) => ml_dsa_request(info, input, digest),
         _ => Err(NTE_BAD_FLAGS),
     }
+}
+
+/// The request that signs with an ML-DSA key. What CNG calls the hash is
+/// the message for a pure signature, and the message's hash for a
+/// pre-hashed one. The device is given mu, however long the message.
+fn ml_dsa_request(info: &ObjectInfo, input: MlDsaInput, data: &[u8]) -> Result<Request> {
+    let mu = match input {
+        MlDsaInput::Pure { context } => ml_dsa_mu(&info.public, 0, &context, &[data]),
+        MlDsaInput::PreHash { context, hash } => {
+            if data.len() != hash.output_len() {
+                return Err(NTE_INVALID_PARAMETER);
+            }
+            ml_dsa_mu(&info.public, 1, &context, &[hash_oid(hash)?, data])
+        }
+    };
+    Ok(Request::MlDsaSignMu {
+        handle: info.handle,
+        mu,
+    })
 }
 
 /// OAEP's parameters, read from the padding of a decryption.
@@ -519,6 +743,9 @@ fn with_public_key<T>(
         KeyKind::Rsa3072 | KeyKind::Rsa4096 => (BCRYPT_RSA_ALGORITHM, BCRYPT_RSAPUBLIC_BLOB),
         KeyKind::EcP384 => (BCRYPT_ECDSA_P384_ALGORITHM, BCRYPT_ECCPUBLIC_BLOB),
         KeyKind::EcP521 => (BCRYPT_ECDSA_P521_ALGORITHM, BCRYPT_ECCPUBLIC_BLOB),
+        KeyKind::MlDsa44 | KeyKind::MlDsa65 | KeyKind::MlDsa87 => {
+            (w!("ML-DSA"), w!("PQDSAPUBLICBLOB"))
+        }
         _ => return Err(NTE_NOT_SUPPORTED),
     };
     let blob = public_blob(info, "PUBLICBLOB")?;

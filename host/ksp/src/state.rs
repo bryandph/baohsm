@@ -408,6 +408,7 @@ impl Ksp {
         match property {
             "Length" => spec.set_bits(ffi::dword(value)?),
             "ECCCurveName" => spec.set_curve(&ffi::wide_value(value)?),
+            "ParameterSetName" => spec.set_parameter_set(&ffi::wide_value(value)?),
             "Key Usage" => {
                 *usage = Some(ffi::dword(value)?);
                 Ok(())

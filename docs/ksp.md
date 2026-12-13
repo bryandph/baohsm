@@ -39,21 +39,27 @@ prompt.
 
 ## KEYS
 
-The provider offers the token's RSA-3072, RSA-4096, ECDSA P-384 and ECDSA P-521
-keys. A key's CNG name is its label, which the PKCS#11 module shows as
-`CKA_LABEL`; a key with no label is not listed. Two keys with the same label
-cannot be opened by name, since the wrong one would sign; `NCryptOpenKey` refuses
-both with `NTE_BAD_KEYSET`. AES, ML-DSA and Ed25519 keys stay out of sight: CNG's
-key storage interface has no place for them yet.
+The provider offers the token's RSA-3072, RSA-4096, ECDSA P-384, ECDSA P-521 and
+ML-DSA-44, -65 and -87 keys. A key's CNG name is its label, which the PKCS#11
+module shows as `CKA_LABEL`; a key with no label is not listed. Two keys with the
+same label cannot be opened by name, since the wrong one would sign;
+`NCryptOpenKey` refuses both with `NTE_BAD_KEYSET`. AES and Ed25519 keys stay out
+of sight: CNG's key storage interface has no place for them yet.
 
-Algorithms for `NCryptCreatePersistedKey`: `RSA`, `ECDSA_P384`, `ECDSA_P521`, and
-`ECDSA` with the `ECCCurveName` property set to `nistP384` or `nistP521`.
+Algorithms for `NCryptCreatePersistedKey`: `RSA`, `ECDSA_P384`, `ECDSA_P521`,
+`ECDSA` with the `ECCCurveName` property set to `nistP384` or `nistP521`, and
+`ML-DSA` with the `ParameterSetName` property set to `44`, `65` or `87`, as
+Microsoft's providers ask; until it is set, `NCryptFinalizeKey` returns
+`NTE_BAD_KEY_STATE`. As in Microsoft's providers, an ML-DSA key's `Length` is the
+size of its encoded public key in bits: 10496, 15616 or 20736.
 
 - An RSA key is 3072 bits unless `Length` says 4096. Other sizes are refused.
 - An RSA key signs and decrypts unless `Key Usage` says one of them. An ECDSA key
   only signs.
-- The device makes the key at `NCryptFinalizeKey`. RSA key generation takes a
-  minute or more on a Dabao, and the call waits for it.
+- The device makes the key at `NCryptFinalizeKey`, and the call waits for it. On a
+  Dabao an RSA-3072 key takes about 5 s and an RSA-4096 key about 14 s, longer when
+  the search for primes runs long (see [benchmark.md](benchmark.md)); the other
+  kinds take well under a second.
 - A name in use is refused with `NTE_EXISTS`. With `NCRYPT_OVERWRITE_KEY_FLAG`
   the old key is destroyed, after the new one exists.
 - The new key's `CKA_ID` is 16 random bytes from the device.
@@ -79,13 +85,22 @@ On the device:
 - `NCryptSignHash` with RSA, padded with PKCS#1 v1.5 (`BCRYPT_PAD_PKCS1`) or PSS
   (`BCRYPT_PAD_PSS`), over SHA-256, SHA-384 or SHA-512. PKCS#1 v1.5 without a
   hash signs the `DigestInfo` the program built. SHA-1 is refused.
+- `NCryptSignHash` with ML-DSA (FIPS 204). Without padding the input is the message
+  and the context is empty. With `NCRYPT_PAD_PQDSA_FLAG` and a
+  `BCRYPT_PQDSA_PADDING_INFO`, the context is up to 255 bytes, and a
+  `pszPrehashAlgId` of `SHA256`, `SHA384` or `SHA512` makes it HashML-DSA, whose
+  input is the message's hash. The provider works out mu, the value ML-DSA signs,
+  from the public key, so a message of any length goes to the device as 64 bytes.
+  BCrypt's flag for a mu the program worked out, `BCRYPT_MLDSA_EXTERNAL_MU`, is not
+  offered: to a key storage provider its value is `NCRYPT_SILENT_FLAG`.
 - `NCryptDecrypt` with RSA-OAEP over SHA-1, SHA-256, SHA-384 or SHA-512, with a
   label of up to 1024 bytes. PKCS#1 v1.5 decryption is refused, as the device does
   not do it.
 
 With the public key, by Windows' own primitives: `NCryptEncrypt` and
-`NCryptVerifySignature`. `NCryptExportKey` gives the public half as
-`RSAPUBLICBLOB`, `ECCPUBLICBLOB` or `PUBLICBLOB`.
+`NCryptVerifySignature`; for ML-DSA that needs a Windows that has it, Windows 11
+24H2 or Server 2025 on. `NCryptExportKey` gives the public half as
+`RSAPUBLICBLOB`, `ECCPUBLICBLOB`, `PQDSAPUBLICBLOB` or `PUBLICBLOB`.
 
 Not offered: ECDH (`NCryptSecretAgreement`, `NCryptDeriveKey`), `NCryptPromptUser`,
 `NCryptNotifyChangeKey`, and the key derivation and claim functions of version 2
