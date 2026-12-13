@@ -131,6 +131,19 @@ in the module's memory once used. Copies the application holds are its own.
   with `TIOCNXCL` before closing the port, because Linux keeps a terminal exclusive
   after its last close for as long as the terminal lives, which for a
   pseudo-terminal is as long as its other end is open.
+- On Windows, `BAOHSM_DEVICE` names a COM port, as `COM5` or `\\.\COM5`; a bare
+  name is opened as `\\.\COM5`, the only form that reaches `COM10` and above.
+  `BAOHSM_SOCKET` names the emulator's named pipe, such as `\\.\pipe\baohsm-emu`.
+  Windows gives a COM port to one handle at a time, whoever asks, administrators
+  included, so the module needs no lock: another program holding the port makes the
+  open fail, and the module tries again for up to 10 seconds. It sets the port to
+  eight data bits, no parity and no flow control, raises DTR and RTS as opening a
+  terminal does on Unix, and discards what is waiting in either direction. Reads
+  and writes are overlapped, and one still going at the deadline is cancelled.
+  The pipe is opened at the identification level, so whatever serves it can learn
+  who the client is but cannot act as it. Pipe names are global on a machine, and
+  the module does not yet check who serves the pipe: use the emulator only where
+  no other user could create a pipe of that name first.
 - A serial port does not tell the device when the host closes it, so the module sends
   `Reset` when it opens the port and when it releases it. Before the first it sends a
   zero byte to end any partial frame, and discards anything that arrives before the

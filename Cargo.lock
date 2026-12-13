@@ -101,6 +101,7 @@ version = "0.2.0"
 dependencies = [
  "baohsm-proto",
  "libc",
+ "windows-sys",
  "zeroize",
 ]
 
