@@ -12,6 +12,9 @@
 //! that its length does not show either. The points that come back must be
 //! on the curve, or the signature is made in software.
 //!
+//! An EC key's public key, d·G, is split the same way, so the engine never
+//! sees d either.
+//!
 //! A point on the curve need not be k times the base point, and two
 //! signatures of one digest with the same k but different r give away the
 //! key. So every signature is verified against the stored public key before
@@ -136,14 +139,21 @@ where
     Some(sum.to_affine().to_sec1_point(false).as_bytes().to_vec())
 }
 
-/// The public key of `d`, as an uncompressed SEC1 point, with `base_mul`
-/// multiplying the base point; `None` as for signing.
-pub fn public_key<C: EcdsaCurve + CurveArithmetic>(
+/// The public key of `d`, as an uncompressed SEC1 point: `mask`·G +
+/// (`d` - `mask`)·G, each share multiplied by `base_mul`, as for a nonce.
+/// `None` as for signing.
+pub fn public_key<C>(
     d: &NonZeroScalar<C>,
+    mask: &NonZeroScalar<C>,
     mut base_mul: impl FnMut(&[u8]) -> Option<Vec<u8>>,
     on_curve: impl Fn(&[u8]) -> bool,
-) -> Option<Vec<u8>> {
-    base_point_times(d, &mut base_mul, &on_curve)
+) -> Option<Vec<u8>>
+where
+    C: EcdsaCurve + CurveArithmetic,
+    AffinePoint<C>: FromSec1Point<C> + ToSec1Point<C>,
+    FieldBytesSize<C>: ModulusSize,
+{
+    split_base_point_times(d, mask, &mut base_mul, &on_curve)
 }
 
 /// Why the engine gave no signature.
@@ -341,6 +351,30 @@ mod tests {
         // Half or more of the draws are kept; whole bytes would keep 1 in 128.
         assert!(rng.1 < 64 * 3, "{} draws", rng.1);
         assert!(shares.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+
+    /// The public key is d·G, and neither scalar the engine gets is d.
+    #[test]
+    fn the_engine_never_sees_the_secret_key() {
+        let d = p384::NonZeroScalar::try_from(&sha2::Sha384::digest(b"d")[..]).unwrap();
+        let mask = p384::NonZeroScalar::try_from(&sha2::Sha384::digest(b"mask")[..]).unwrap();
+        let whole = fixed_length::<NistP384>(&d);
+        let mut seen = Vec::new();
+        let public = public_key::<NistP384>(
+            &d,
+            &mask,
+            |k| {
+                seen.push(k.to_vec());
+                base_mul(k)
+            },
+            on_curve,
+        );
+        let expected = (p384::ProjectivePoint::GENERATOR * *d)
+            .to_affine()
+            .to_sec1_point(false);
+        assert_eq!(public.as_deref(), Some(expected.as_bytes()));
+        assert_eq!(seen.len(), 2);
+        assert!(seen.iter().all(|k| k[..] != whole[..]));
     }
 
     #[test]

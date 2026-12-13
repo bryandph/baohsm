@@ -80,12 +80,12 @@ pub fn public_part(kind: KeyKind, secret: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// [`public_part`], with an EC key's point multiplied on `engine` when it
-/// can, and in software otherwise or when that fails.
-pub fn public_part_on(
-    kind: KeyKind,
-    secret: &[u8],
-    engine: &mut dyn crate::rsa_engine::ModExp,
-) -> Option<Vec<u8>> {
+/// can, in two random shares drawn from `engine`, and in software otherwise
+/// or when that fails.
+pub fn public_part_on<E>(kind: KeyKind, secret: &[u8], engine: &mut E) -> Option<Vec<u8>>
+where
+    E: rsa::rand_core::TryCryptoRng + crate::rsa_engine::ModExp + ?Sized,
+{
     let use_engine = engine.has_base_mul(kind);
     match kind {
         KeyKind::Aes256 => (secret.len() == secret_len(kind)).then(Vec::new),
@@ -93,14 +93,18 @@ pub fn public_part_on(
         KeyKind::EcP384 => {
             use p384::elliptic_curve::sec1::ToSec1Point;
             let key = p384::SecretKey::from_slice(secret).ok()?;
-            let on_engine = use_engine.then(|| {
+            let mask = use_engine
+                .then(|| crate::ecdsa_engine::random_share::<p384::NistP384>(engine))
+                .flatten();
+            let on_engine = mask.and_then(|mask| {
                 crate::ecdsa_engine::public_key::<p384::NistP384>(
                     &key.to_nonzero_scalar(),
+                    &mask,
                     |k| engine.base_mul(kind, k),
                     |point| p384::PublicKey::from_sec1_bytes(point).is_ok(),
                 )
             });
-            if let Some(Some(public)) = on_engine {
+            if let Some(public) = on_engine {
                 return Some(public);
             }
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
@@ -108,14 +112,18 @@ pub fn public_part_on(
         KeyKind::EcP521 => {
             use p521::elliptic_curve::sec1::ToSec1Point;
             let key = p521::SecretKey::from_slice(secret).ok()?;
-            let on_engine = use_engine.then(|| {
+            let mask = use_engine
+                .then(|| crate::ecdsa_engine::random_share::<p521::NistP521>(engine))
+                .flatten();
+            let on_engine = mask.and_then(|mask| {
                 crate::ecdsa_engine::public_key::<p521::NistP521>(
                     &key.to_nonzero_scalar(),
+                    &mask,
                     |k| engine.base_mul(kind, k),
                     |point| p521::PublicKey::from_sec1_bytes(point).is_ok(),
                 )
             });
-            if let Some(Some(public)) = on_engine {
+            if let Some(public) = on_engine {
                 return Some(public);
             }
             Some(key.public_key().to_sec1_point(false).as_bytes().to_vec())
@@ -266,12 +274,15 @@ impl ObjectStore {
     /// Reads the index from storage, unless that has been done since power
     /// came up. Working out each public key takes a while, so it is done
     /// once and not at every login.
-    pub fn unlock<K: KeyStore>(
+    pub fn unlock<K: KeyStore, E>(
         &mut self,
         keystore: &mut K,
         key: &TokenKey,
-        engine: &mut dyn crate::rsa_engine::ModExp,
-    ) -> Result<(), ErrorCode> {
+        engine: &mut E,
+    ) -> Result<(), ErrorCode>
+    where
+        E: rsa::rand_core::TryCryptoRng + crate::rsa_engine::ModExp + ?Sized,
+    {
         if self.indexed {
             return Ok(());
         }
