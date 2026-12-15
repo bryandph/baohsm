@@ -240,8 +240,10 @@ image set for a board in OEM mode:
   port's traffic, then puts the Xous log on USB serial, prints the record and restarts
   into the boot loader.
 - `build-xous --features self-test`, or `nix build .#uf2-oem-test-self-test`
-  (`.#firmware-self-test` for the application alone): runs a fixed list of requests
-  against keys held in memory and logs each one's time and free RAM.
+  (`.#firmware-self-test` for the application alone): checks wrap domains with the
+  real keystore and reads Hello and Status without logging in or changing slots.
+  It then runs a fixed list of requests against keys held in memory and logs
+  each one's time and free RAM.
 - `build-xous --features pke-bench`, or `nix build .#uf2-oem-test-pke-bench`: times
   modular exponentiation on the chip's public-key engine against crypto-bigint,
   checking every result, and whether the time depends on the exponent, and times
@@ -380,9 +382,15 @@ request:
 - on a pull request, that its title is a conventional commit.
 
 Its last job, `ci`, passes when every other job passed or was skipped, and is the
-check main's ruleset requires. `.github/workflows/audit.yml` runs `cargo audit` on
-the workspace's lock file and the Xous application's, weekly and whenever a
-`Cargo.toml` or `Cargo.lock` changes. Nix jobs only read from the `bph` Cachix cache,
+check main's ruleset requires. CI calls `.github/workflows/audit.yml` to audit the
+workspace, the Xous application, the fuzz targets and the Xous firmware workspace
+at the revision pinned in `flake.lock`. On pull requests and pushes to main,
+`bash scripts/audit.sh BASE_CHECKOUT` compares both revisions against one RustSec
+database and fails on new vulnerable package versions in each lock file. Weekly
+and manual runs use `bash scripts/audit.sh` and fail on any known vulnerability.
+A lock file can include packages outside the image. Check reachability separately.
+
+CI's Nix jobs only read from the `bph` Cachix cache,
 with the read-only repository secret `CACHIX_READ_TOKEN`. Nothing in CI touches a
 board: the interoperability test, the benchmark and `oem-check` on a Dabao are run by
 hand.
@@ -468,7 +476,13 @@ nightly that has the `miri` and `rust-src` components:
 
 ```sh
 cargo +nightly miri test -p baohsm-pkcs11 -p baohsm-link --lib
+cargo +nightly miri test --target x86_64-pc-windows-msvc -p baohsm-ksp --lib
+cargo +nightly miri test --target x86_64-pc-windows-msvc -p baohsm-link --lib windows::tests
 ```
+
+The Windows commands check provider entry points, C buffers, string helpers and
+transport paths. Miri skips the interactive dialog and native pipe calls. The Windows CI
+runner exercises the named pipe and provider integration with the emulator.
 
 Timing is measured twice, as dudect does: two classes of input, in random order,
 compared with Welch's t-test, over every time and below several percentiles; |t|
@@ -540,7 +554,8 @@ alone to see it again.
 
 Pushing a tag `vX.Y.Z` that matches the workspace version runs
 `.github/workflows/release.yml`. It builds and install-tests the Linux packages on
-amd64 and arm64, builds both image sets, and attests the provenance of each file
+amd64 and arm64, builds both image sets with only `cache.nixos.org` as a Nix
+substituter, and attests the provenance of each file
 (`gh attestation verify FILE --repo bryandph/baohsm`). The publish job then waits in
 the `release` environment for the maintainer's approval before it creates the GitHub
 release, with a `SHA256SUMS` file, and builds the images and what CI's interop and

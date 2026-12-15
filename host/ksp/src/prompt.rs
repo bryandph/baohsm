@@ -101,7 +101,7 @@ fn dialog(request: &Request) -> Answer {
             ptr::null_mut()
         };
         DialogBoxIndirectParamW(
-            crate::register::module().unwrap_or(ptr::null_mut()),
+            crate::register::module().unwrap_or_default(),
             template.as_ptr().cast(),
             owner,
             Some(procedure),

@@ -302,6 +302,33 @@ fn self_test(names: &xous_names::XousNames) {
 
     use baohsm_proto::message::{HashAlg, KeyKind, Request, Response, Role, Usage};
 
+    // Exercise the actual keystore service without touching persistent slots.
+    // The in-memory keystore below cannot detect a missing firmware patch.
+    {
+        use baohsm_core::KeyStore;
+        let mut store = keystore::ChipKeyStore::new(names);
+        let data = b"domain check";
+        let token = "baohsm.token-state.v3";
+        let other = "baohsm.self-test";
+        for (domain, wrong) in [(token, other), (other, token)] {
+            let blob = store.wrap(domain, data).unwrap();
+            assert_eq!(store.unwrap(domain, &blob).unwrap(), data);
+            assert!(store.unwrap(wrong, &blob).is_err());
+        }
+        log::info!("keystore wrap domains ok");
+        // Only read the real token. Never initialise it or try a PIN here.
+        let mut device = Hsm::new(platform::Chip::new(names), store);
+        if let Response::Hello(info) = device.handle(Request::Hello) {
+            log::info!("security check: developer {}", info.developer);
+        }
+        match device.handle(Request::Status) {
+            Response::Status(status) => {
+                log::info!("token state readable: initialized {}", status.initialized);
+            }
+            Response::Error(code) => log::error!("token state unreadable: {code:?}"),
+            _ => log::error!("unexpected token status response"),
+        }
+    }
     let mut hsm = Hsm::new(
         platform::Chip::new(names),
         baohsm_core::MemoryKeyStore::new(),

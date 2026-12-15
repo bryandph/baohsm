@@ -135,7 +135,7 @@ unsafe extern "system" fn open_provider(
 ) -> HRESULT {
     entry(|| {
         // SAFETY: CNG passes a place for the handle.
-        *unsafe { ffi::out(provider) }? = ksp().open_provider();
+        unsafe { ffi::out(provider) }?.write(ksp().open_provider());
         Ok(())
     })
 }
@@ -151,7 +151,7 @@ unsafe extern "system" fn open_key(
         // SAFETY: CNG passes a place for the handle, and a string.
         let key = unsafe { ffi::out(key) }?;
         let name = unsafe { required(name) }?;
-        *key = ksp().open_key(provider, &name, flags)?;
+        key.write(ksp().open_key(provider, &name, flags)?);
         Ok(())
     })
 }
@@ -172,7 +172,7 @@ unsafe extern "system" fn create_persisted_key(
         // cannot be.
         let name = unsafe { ffi::string(name) }?.ok_or(NTE_NOT_SUPPORTED)?;
         let overwrite = flags & NCRYPT_OVERWRITE_KEY_FLAG != 0;
-        *key = ksp().create_key(provider, &algorithm, name, overwrite)?;
+        key.write(ksp().create_key(provider, &algorithm, name, overwrite)?);
         Ok(())
     })
 }
@@ -288,8 +288,12 @@ unsafe extern "system" fn encrypt(
         let info = ksp().stored(provider, key)?;
         // SAFETY: CNG passes `len` bytes at `input`, and the padding and
         // output go to Windows' RSA as they came.
-        let input = unsafe { ffi::input(input, len) }?;
-        unsafe { alg::encrypt(&info, input, padding, output, capacity, written, flags) }
+        // In-place encryption is allowed. Keep raw pointers across BCrypt
+        // so no shared Rust slice aliases the writable output.
+        if (len != 0 && input.is_null()) || written.is_null() {
+            return Err(NTE_INVALID_PARAMETER);
+        }
+        unsafe { alg::encrypt(&info, input, len, padding, output, capacity, written, flags) }
     })
 }
 
@@ -312,13 +316,13 @@ unsafe extern "system" fn decrypt(
         let written = unsafe { ffi::out(written) }?;
         if output.is_null() {
             // Asked how much room to leave: as much as the key can hold.
-            *written = alg::oaep_capacity(&info, oaep.hash) as u32;
+            written.write(alg::oaep_capacity(&info, oaep.hash) as u32);
             return Ok(());
         }
         let ciphertext = unsafe { ffi::input(input, len) }?;
         let request = alg::decrypt_request(&info, oaep, ciphertext)?;
         let plaintext = ksp().operate(provider, key, request, flags)?;
-        unsafe { ffi::output(&plaintext, output, capacity, written) }
+        unsafe { ffi::output(&plaintext, output, capacity, written.as_mut_ptr()) }
     })
 }
 
@@ -347,8 +351,8 @@ unsafe extern "system" fn enum_algorithms(
         // SAFETY: CNG passes a place for each.
         let (count, list) = unsafe { (ffi::out(count)?, ffi::out(list)?) };
         let algorithms = alg::algorithms(operations);
-        *list = ffi::algorithm_list(&algorithms)?;
-        *count = algorithms.len() as u32;
+        list.write(ffi::algorithm_list(&algorithms)?);
+        count.write(algorithms.len() as u32);
         Ok(())
     })
 }
@@ -363,7 +367,9 @@ unsafe extern "system" fn enum_keys(
     entry(|| {
         // SAFETY: CNG passes a place for each, and a state that is null at
         // first and after that one this provider made.
-        let (name, state) = unsafe { (ffi::out(name)?, ffi::out(state)?) };
+        let name = unsafe { ffi::out(name) }?;
+        // Unlike the output name, the cursor is an initialised in/out value.
+        let state = unsafe { ffi::out(state)?.assume_init_mut() };
         let after = match state.is_null() {
             true => None,
             false => Some(unsafe { ffi::read_enum_state(*state) }?),
@@ -371,20 +377,18 @@ unsafe extern "system" fn enum_keys(
         let info = ksp().next_key(provider, after, flags)?;
         let algorithm = alg::algorithm(info.kind).ok_or(NTE_INTERNAL_ERROR)?;
         let found = ffi::key_name(&info.label, algorithm)?;
-        if state.is_null() {
-            match ffi::enum_state(info.handle) {
-                Ok(made) => *state = made,
-                Err(err) => {
-                    // SAFETY: just made, and not handed out.
-                    let _ = unsafe { ffi::free(found.cast()) };
-                    return Err(err);
-                }
-            }
+        let updated = if state.is_null() {
+            ffi::enum_state(info.handle).map(|made| *state = made)
         } else {
-            // SAFETY: read above, so one this provider made.
-            unsafe { ffi::write_enum_state(*state, info.handle) };
+            // SAFETY: CNG supplied the cursor. The helper checks it again.
+            unsafe { ffi::write_enum_state(*state, info.handle) }
+        };
+        if let Err(err) = updated {
+            // SAFETY: just allocated and not yet handed to CNG.
+            let _ = unsafe { ffi::free(found.cast()) };
+            return Err(err);
         }
-        *name = found;
+        name.write(found);
         Ok(())
     })
 }
@@ -445,7 +449,7 @@ unsafe extern "system" fn sign_hash(
         let scheme = unsafe { alg::scheme(flags, padding) }?;
         let written = unsafe { ffi::out(written) }?;
         let len = alg::signature_len(&info) as u32;
-        *written = len;
+        written.write(len);
         if signature.is_null() {
             return Ok(());
         }
@@ -455,7 +459,7 @@ unsafe extern "system" fn sign_hash(
         let hash = unsafe { ffi::input(hash, hash_len) }?;
         let request = alg::sign_request(&info, scheme, hash)?;
         let made = ksp().operate(provider, key, request, flags)?;
-        unsafe { ffi::output(&made, signature, capacity, written) }
+        unsafe { ffi::output(&made, signature, capacity, written.as_mut_ptr()) }
     })
 }
 
@@ -525,4 +529,37 @@ unsafe extern "system" fn free_secret(
     _secret: NCRYPT_SECRET_HANDLE,
 ) -> HRESULT {
     NTE_NOT_SUPPORTED
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn provider_writes_uninitialised_outputs_and_returns_one_owned_list() {
+        let mut handle = MaybeUninit::uninit();
+        let mut count = MaybeUninit::uninit();
+        let mut list = MaybeUninit::uninit();
+        // SAFETY: the outputs are aligned, writable and read only on success.
+        // The strings are read while the provider's allocation is live.
+        unsafe {
+            assert_eq!(open_provider(handle.as_mut_ptr(), ptr::null(), 0), 0);
+            let handle = handle.assume_init();
+            assert_eq!(
+                enum_algorithms(handle, 0, count.as_mut_ptr(), list.as_mut_ptr(), 0),
+                0
+            );
+            let list = list.assume_init();
+            let expected = alg::algorithms(0);
+            assert_eq!(count.assume_init() as usize, expected.len());
+            for (index, algorithm) in expected.iter().enumerate() {
+                let item = &*list.add(index);
+                assert_eq!(required(item.pszName).unwrap(), algorithm.name);
+                assert_eq!(item.dwAlgOperations, algorithm.operations);
+            }
+            assert_eq!(free_buffer(list.cast()), 0);
+            assert_eq!(free_provider(handle), 0);
+        }
+    }
 }

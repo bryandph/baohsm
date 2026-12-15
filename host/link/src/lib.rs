@@ -177,6 +177,11 @@ impl Link {
     /// what that one is doing.
     pub fn abandon(self) {
         self.released.set(true);
+        #[cfg(unix)]
+        {
+            let mut inherited = self;
+            inherited.port.abandon();
+        }
     }
 
     fn release(&self) -> io::Result<()> {

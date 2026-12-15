@@ -78,7 +78,17 @@ refused every key operation. There is one login per link; it lasts until `Logout
 - On a Dabao the root key is the Xous keystore's master key. On a chip in OEM mode the
   patched keystore mixes the chip's collateral keys into it, and boot0 erases those
   keys when a boot1 not signed by the third party is loaded. On a chip in developer
-  mode, and in the emulator, the root key is not secret.
+  mode, in OEM mode without intact secret collateral, and in the emulator, the root
+  key cannot be relied on for secrecy.
+- The Nix image build applies `flake-parts/xous-wrap-domain.patch` to the Xous
+  keystore. It derives an AES-KWP key per domain with HKDF-SHA-256, using the
+  master key as input, `baohsm.xous.aes-kwp.v1` as salt and the domain as info.
+  Domain names separate keys. Any process allowed to call the service can still
+  request the same domain.
+- Earlier images used the master key directly. Only the token-state domain can
+  read that format. Each save replaces one copy with the new format. Older images
+  cannot read new copies and may see stale state after a downgrade. Keep a sealed
+  backup before upgrading and avoid downgrading in place.
 
 ## STORAGE
 

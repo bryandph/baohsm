@@ -115,8 +115,10 @@ has the procedure. The emulator answers it with `Unsupported`.
 - `Usage`: six `bool`s, in order `encrypt`, `decrypt`, `sign`, `verify`, `wrap`,
   `unwrap`. Fixed when the key is generated.
 - `HelloInfo`: `protocol: u8`, `firmware: (u8, u8, u8)`, `model: string`,
-  `serial: string`, `developer: bool`. `developer` is true when the device cannot keep
-  a secret: a chip in developer mode, or the emulator.
+  `serial: string`, `developer: bool`. `developer` is true on the emulator, on a chip
+  in developer mode, in OEM mode without all secret collateral slots keyed, or if
+  the chip cannot report the developer counter or collateral state. A false value
+  alone does not establish that the boot chain is secure.
 - `StatusInfo`: `initialized: bool`, `label: string`, `user_pin_set: bool`,
   `login: Option<Role>`, `user_tries_left: u8`, `so_tries_left: u8`, `objects: u16`.
   A tries count is 0 for a PIN that is locked or not set. `objects` is 0 unless the

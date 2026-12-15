@@ -127,9 +127,10 @@ in the module's memory once used. Copies the application holds are its own.
   an exclusive `flock`, and makes the port exclusive with `TIOCEXCL`, waiting up to
   10 seconds for another program to let go of it. Programs using the module take
   turns; one that stays logged in keeps the others out. The `flock` is advisory.
-  `TIOCEXCL` is enforced by the system: while the module holds the port no other
-  program can open it, except as root, or one that had it open already. The module
-  clears it with `TIOCNXCL` before closing the port, because Linux keeps a terminal
+  Where the driver enforces `TIOCEXCL`, it blocks new unprivileged opens. Existing
+  descriptors still work. A forked child closes its inherited descriptor without
+  resetting the device or clearing the parent's exclusivity. The owner clears it
+  with `TIOCNXCL` before closing the port, because Linux keeps a terminal
   exclusive after its last close for as long as the terminal lives, which for a
   pseudo-terminal is as long as its other end is open.
 - On Windows, `BAOHSM_DEVICE` names a COM port, as `COM5` or `\\.\COM5`; a name that

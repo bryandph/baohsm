@@ -27,6 +27,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  audit:
+    uses: ./.github/workflows/audit.yml
+
   # The squash commit takes the pull request's title, so the title is what
   # has to be a conventional commit.
   pr-title:
@@ -148,6 +151,10 @@ jobs:
           key: miri-${{ env.MIRI_NIGHTLY }}
       - name: miri
         run: cargo +"$MIRI_NIGHTLY" miri test --locked -p baohsm-pkcs11 -p baohsm-link --lib
+      - name: Windows provider and transport memory checks
+        run: |
+          cargo +"$MIRI_NIGHTLY" miri test --locked --target x86_64-pc-windows-msvc -p baohsm-ksp --lib
+          cargo +"$MIRI_NIGHTLY" miri test --locked --target x86_64-pc-windows-msvc -p baohsm-link --lib windows::tests
 
   # Each fuzz target for half a minute from the seeds in fuzz/seeds: what the
   # device reads from the host, from storage and from a backup. The
@@ -269,7 +276,7 @@ jobs:
   # One status for the ruleset to require, whatever jobs come and go above.
   ci:
     if: always()
-    needs: [pr-title, rust, kani, miri, fuzz, nix-lint, interop, firmware]
+    needs: [audit, pr-title, rust, kani, miri, fuzz, nix-lint, interop, firmware]
     runs-on: ubuntu-latest
     steps:
       - name: every job passed or was skipped

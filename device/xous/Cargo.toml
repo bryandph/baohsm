@@ -93,6 +93,11 @@ pke-bench = [
   "dep:p521",
 ]
 
+# svd2utra 0.1.25 requires quick-xml 0.28. Drop this patch when a
+# compatible release uses 0.41 or newer (RUSTSEC-2026-0194 and -0195).
+[patch.crates-io.svd2utra]
+path = "vendor/svd2utra"
+
 # Xous supplies its own getrandom, which asks the chip's generator. The
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]

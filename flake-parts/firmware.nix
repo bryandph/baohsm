@@ -47,6 +47,7 @@
             ../device/xous/Cargo.toml
             ../device/xous/Cargo.lock
             ../device/xous/src
+            ../device/xous/vendor/svd2utra
           ];
         };
         cargoRoot = "device/xous";
@@ -57,7 +58,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-e6i/dXF1SMCbcYKonJQcm1mC/KiBNuFS0+e3fDJ9RoA=";
+          hash = "sha256-Uza0Qt8z6SzWrGyzR/xP/dALQuaNlAN1Lh39IfZMYqA=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to
@@ -92,6 +93,7 @@
       pkgs.stdenv.mkDerivation {
         inherit name;
         src = inputs.xous-core;
+        patches = [./xous-wrap-domain.patch];
         cargoDeps = rustPlatform.fetchCargoVendor {
           name = "xous-core";
           src = inputs.xous-core;

@@ -394,8 +394,8 @@ pub struct HelloInfo {
     /// Hardware model, such as `Dabao`, or `emulator`.
     pub model: String,
     pub serial: String,
-    /// True when the device cannot keep a secret: a developer-mode chip, or
-    /// the emulator.
+    /// True for the emulator, developer mode, incomplete OEM collateral or
+    /// failure to read the chip's security state.
     pub developer: bool,
 }
 

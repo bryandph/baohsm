@@ -45,7 +45,6 @@ pub struct Chip {
     trng: Trng,
     keystore: Keystore,
     serial: String,
-    developer: bool,
 }
 
 impl Chip {
@@ -54,16 +53,12 @@ impl Chip {
         // The loader passes the board's public serial number in the
         // environment.
         let serial = std::env::var("PUBLIC_SERIAL").unwrap_or_else(|_| "unknown".into());
-        // If the keystore cannot say, assume the worse: a developer board,
-        // which cannot keep a secret.
         let keystore = Keystore::new(names);
-        let developer = keystore.is_developer().unwrap_or(true);
         engine();
         Self {
             trng,
             keystore,
             serial,
-            developer,
         }
     }
 }
@@ -78,7 +73,12 @@ impl Platform for Chip {
     }
 
     fn is_developer(&self) -> bool {
-        self.developer
+        // In OEM mode the collateral is the only secret in the root.
+        // Treat either failed query as an inability to protect keys.
+        self.keystore.is_developer().unwrap_or(true)
+            || !self.keystore.collateral_audit().is_ok_and(|audit| {
+                audit.oem_mode == 0 || matches!(audit.state, keystore::CollateralState::Keyed)
+            })
     }
 
     fn collateral(&mut self) -> Option<baohsm_core::CollateralInfo> {
