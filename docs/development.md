@@ -15,6 +15,7 @@ nix run .#p11test [-- [--module PATH] [--keep]]
 nix run .#timing [-- [--device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]]
 nix run .#bench [-- [--device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]]
 nix run .#oem-check -- preflight | manifest | audit | evidence | seal | unseal ...
+nix run .#flash -- --device SERIAL --image oem-test [--dry-run]
 nix run .#demo                  # with BAOHSM_DEVICE set; see demo.md
 nix build .#pkcs11 | .#tool | .#emulator | .#host | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test | ...]
@@ -345,6 +346,44 @@ These images are signed with the published developer key. Loading one makes the 
 a developer device for good.
 
 ## FLASHING A BOARD IN OEM MODE
+
+### Serial update on a development Dabao
+
+Use this command on macOS or Linux with a Dabao already running the third-party
+test boot1 in developer mode. The signing keys are public. This command has no
+production mode and never writes boot0, boot1, the alternate boot1 image or
+token storage. Installing the loader replaces anything in the shared alternate
+slot. Use the board's public serial number in place of `RAH94S`.
+
+1. Build and validate the bundled loader and Xous offline. This optional step
+   does not look for a board.
+
+   ```sh
+   nix run .#flash -- --device RAH94S --image oem-test --dry-run
+   ```
+
+2. Close serial terminals and applications using the token. Press RESET once.
+   Leave the board at primary boot1 (`BAOCHIP`), without typing `boot`.
+   Keep it connected until verification finishes.
+
+   ```sh
+   nix run .#flash -- --device RAH94S --image oem-test
+   ```
+
+The command finds the USB serial port, checks the boot1 audit, sends each UF2
+block over the console and waits for its exact address and byte count. It checks
+the next stage before booting, then verifies the running HSM's serial, OEM mode,
+keyed secret slots and unchanged public collateral. No PIN is needed. These
+checks establish that the application responds. They do not attest its build.
+
+If a transfer stops, leave the partial image unbooted. Press RESET, return to
+primary boot1 and rerun the whole command. If the application fails to appear,
+check `nix run .#oem-check -- audit --console PORT --require-next-stage` after
+RESET. On an alternate boot1 (`ALTCHIP`), follow the
+[OEM recovery procedure](oem-signing.md) before writing the loader. Never
+switch to stock boot1 to troubleshoot a serial transfer.
+
+### Manual build and installation
 
 A board in OEM mode runs only images signed for its boot1's key manifest. Branch
 `thirdparty-xous-test` of the fork lets `cargo xtask dabao` take `--thirdparty-test`,

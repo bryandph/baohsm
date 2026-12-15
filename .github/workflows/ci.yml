@@ -263,6 +263,10 @@ jobs:
         run: |
           nix build -L .#uf2 -o uf2
           nix build -L .#uf2-oem-test -o uf2-oem-test
+      - name: Check serial firmware updater without hardware
+        run: |
+          python3 scripts/test_flash.py
+          nix run .#flash -- --device TEST01 --image oem-test --dry-run
       # Signed with xous-core's public test and developer keys: these images
       # protect nothing, and are for flashing a development board.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -96,6 +96,16 @@ cargo build --release -p baohsm-ksp   # Windows only: baohsm_ksp.dll
 [docs/development.md](docs/development.md) covers the emulator, the tests, the
 firmware and board images, flashing, packaging, CI and releases.
 
+On a Dabao already in developer mode with the OEM test boot1, press RESET
+and leave it at the boot console. Replace `RAH94S` with the board's serial.
+
+```sh
+nix run .#flash -- --device RAH94S --image oem-test
+```
+
+This replaces the loader and Xous using public test keys. See the
+[serial update and recovery instructions](docs/development.md#flashing-a-board-in-oem-mode).
+
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group. Windows needs no setup, but gives a COM
 port to one program at a time; [docs/pkcs11.md](docs/pkcs11.md) says what the module
