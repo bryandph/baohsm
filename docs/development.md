@@ -429,6 +429,13 @@ replaced from the alternate slot: copy an alternate boot1 UF2 to the drive, type
 `altboot toggle` and `reset` again. Loading the third-party boot1 sets OEM mode and
 provisions the collateral; both are permanent.
 
+## WINDOWS PACKAGES
+
+Run `./scripts/package-windows.ps1` from PowerShell 7.1 or later on Windows x64
+with Rust and the MSVC toolchain. The archive includes the CLI, emulator, PKCS#11
+module, CNG provider, license and documentation. Windows CI extracts the ZIP and
+runs OpenSC against the packaged module and emulator.
+
 ## LINUX PACKAGES
 
 Linux packages are built in Docker, with buildx:
@@ -664,7 +671,7 @@ alone to see it again.
 Push a signed annotated tag `vX.Y.Z` matching the workspace version on a commit
 reachable from `main`. GitHub must verify the tag signature. This runs
 `.github/workflows/release.yml`. It builds and install-tests the Linux packages on
-amd64 and arm64, builds both image sets with only `cache.nixos.org` as a Nix
+amd64 and arm64, packages Windows x64, builds both image sets with only `cache.nixos.org` as a Nix
 substituter, then waits for approval in the `release` environment. The publish job
 creates SHA256SUMS and attests it together with every release asset
 (`gh attestation verify FILE --repo bryandph/baohsm`). It creates the GitHub

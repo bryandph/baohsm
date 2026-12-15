@@ -31,6 +31,8 @@ param(
     [string]$Device = $env:BAOHSM_DEVICE,
     # The PKCS#11 module. Default: target\debug\baohsm_pkcs11.dll.
     [string]$Module,
+    # Override the debug emulator when testing a packaged release.
+    [string]$EmulatorPath,
     # Keep the work directory and print its path.
     [switch]$Keep
 )
@@ -165,7 +167,7 @@ try {
         }
         $where = "the board at $Device"
     } else {
-        $emulatorPath = Join-Path $repo 'target\debug\baohsm-emu.exe'
+        if (-not $EmulatorPath) { $EmulatorPath = Join-Path $repo 'target\debug\baohsm-emu.exe' }
         if (-not (Test-Path $emulatorPath)) { Stop-Usage "no emulator at ${emulatorPath}: build it" }
         $env:BAOHSM_DEVICE = $null
         $env:BAOHSM_SOCKET = "\\.\pipe\$prefix"

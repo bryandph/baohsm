@@ -95,8 +95,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build -p baohsm-pkcs11 -p baohsm-emu --locked
-          ./scripts/windows-check.ps1
+          ./scripts/package-windows.ps1
+          $archive = Get-Item 'baohsm_*_windows_amd64.zip'
+          $bundle = Join-Path $env:RUNNER_TEMP 'baohsm-bundle'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $bundle
+          ./scripts/windows-check.ps1 -Module "$bundle\baohsm_pkcs11.dll" -EmulatorPath "$bundle\baohsm-emu.exe"
 
   # Kani's proofs: the PIN counters in device/core/src/tries.rs, COBS in
   # proto, and the PKCS#11 module's lengths and object handles. Kani is not

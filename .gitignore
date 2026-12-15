@@ -12,3 +12,5 @@ dist
 !.envrc
 .envrc.local
 .serena/
+
+/baohsm_*_windows_amd64.zip
