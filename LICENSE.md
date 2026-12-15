@@ -30,6 +30,14 @@ the Apache License, Version 2.0.
   the SDK's dummy multiply before a new modulus is needed on silicon, and takes its
   RSA-1024 known-answer test vector from it.
 
+### svd2utra
+
+`device/xous/vendor/svd2utra/generate.rs` is the library implementation from
+[svd2utra 0.1.25](https://crates.io/crates/svd2utra/0.1.25), copyright 2020
+Sean Cross and bunnie, used under Apache-2.0. The device application build uses
+this copy with the text decoder updated for quick-xml 0.41. The generator runs
+on the build host and reads the Bao1x SVD files from utralib.
+
 ## BOARD IMAGES
 
 The board images (`nix build .#uf2`, `.#uf2-oem-test`) contain Xous, built from

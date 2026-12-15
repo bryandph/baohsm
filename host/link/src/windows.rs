@@ -449,6 +449,26 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore = "requires Win32 named pipes")]
+    fn cancelled_read_leaves_the_next_pipe_read_usable() {
+        use std::io::Write;
+
+        let (port, mut peer) = Port::pair();
+        let mut first = [0xa5];
+        let deadline = Instant::now() + Duration::from_millis(50);
+        assert_eq!(
+            port.read(&mut first, deadline).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        peer.write_all(b"x").unwrap();
+        let mut second = [0];
+        assert_eq!(port.read(&mut second, Instant::now() + TIMEOUT).unwrap(), 1);
+        assert_eq!(second, *b"x");
+        assert_eq!(first, [0xa5]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires Win32 named pipes")]
     fn a_pipe_nobody_serves_is_not_found() {
         let missing = format!(r"\\.\pipe\baohsm-link-test-missing-{}", std::process::id());
         let err = Port::connect_socket(Path::new(&missing)).err().unwrap();

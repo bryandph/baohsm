@@ -39,7 +39,11 @@ Mechanisms:
 
 - `CKM_AES_KEY_GEN`, `CKM_AES_GCM`. Both layouts of `CK_GCM_PARAMS`, with and without
   `ulIvBits`, are accepted. The update calls return nothing and the whole result comes
-  from the final call, within the 12 KiB limit.
+  from the final call, within the 12 KiB limit. A null output pointer only
+  queries the length. Submit the part again with a non-null buffer, even when
+  the reported length is zero. Final returns CKR_ARGUMENTS_BAD if a nonempty
+  query is still pending. AES key generation refuses CKA_WRAP or CKA_UNWRAP
+  set to true.
 - `CKM_EC_KEY_PAIR_GEN`, `CKM_ECDSA`, `CKM_ECDSA_SHA256`, `CKM_ECDSA_SHA384`,
   `CKM_ECDSA_SHA512`, on P-384 and P-521. With a hashing mechanism the module hashes,
   so the message may arrive in parts; `CKM_ECDSA` takes its digest in one piece.
@@ -127,9 +131,10 @@ in the module's memory once used. Copies the application holds are its own.
   an exclusive `flock`, and makes the port exclusive with `TIOCEXCL`, waiting up to
   10 seconds for another program to let go of it. Programs using the module take
   turns; one that stays logged in keeps the others out. The `flock` is advisory.
-  `TIOCEXCL` is enforced by the system: while the module holds the port no other
-  program can open it, except as root, or one that had it open already. The module
-  clears it with `TIOCNXCL` before closing the port, because Linux keeps a terminal
+  Where the driver enforces `TIOCEXCL`, it blocks new unprivileged opens. Existing
+  descriptors still work. A forked child closes its inherited descriptor without
+  resetting the device or clearing the parent's exclusivity. The owner clears it
+  with `TIOCNXCL` before closing the port, because Linux keeps a terminal
   exclusive after its last close for as long as the terminal lives, which for a
   pseudo-terminal is as long as its other end is open.
 - On Windows, `BAOHSM_DEVICE` names a COM port, as `COM5` or `\\.\COM5`; a name that

@@ -1,0 +1,16 @@
+[package]
+name = "svd2utra"
+version = "0.1.25"
+authors = ["Sean Cross <sean@xobs.io>", "bunnie <bunnie@kosagi.com>"]
+description = "SVD to UTRA library generator"
+edition = "2018"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/betrusted-io/xous-core/"
+homepage = "https://betrusted.io/xous-book/"
+publish = false
+
+[lib]
+path = "generate.rs"
+
+[dependencies]
+quick-xml = "0.41"

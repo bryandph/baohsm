@@ -14,7 +14,7 @@ use super::TIMEOUT;
 
 pub(crate) enum Port {
     Socket(UnixStream),
-    Serial(File),
+    Serial { port: File, exclusive: bool },
 }
 
 /// The other end of a [`Port::pair`].
@@ -26,6 +26,24 @@ fn check(rv: libc::c_int) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
+    }
+}
+
+pub(crate) fn privileged() -> bool {
+    // SAFETY: these queries have no arguments or preconditions.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::getauxval(libc::AT_SECURE) != 0
+            || libc::geteuid() != libc::getuid()
+            || libc::getegid() != libc::getgid()
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::issetugid() != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    unsafe {
+        libc::geteuid() != libc::getuid() || libc::getegid() != libc::getgid()
     }
 }
 
@@ -85,6 +103,12 @@ impl Port {
         // SAFETY: the descriptor is open; the request takes no argument.
         check(unsafe { libc::ioctl(fd, libc::TIOCEXCL as _) })?;
 
+        // Own the exclusivity before the first fallible setup operation.
+        let exclusive = Self::Serial {
+            port,
+            exclusive: true,
+        };
+
         // Raw bytes both ways: no echo, no line editing, no translation of
         // line endings, no flow control characters.
         // SAFETY: a zeroed termios is a valid value to pass to tcgetattr,
@@ -102,18 +126,25 @@ impl Port {
         // Whatever an earlier user left unread is not ours.
         // SAFETY: as above.
         check(unsafe { libc::tcflush(fd, libc::TCIOFLUSH) })?;
-        Ok(Self::Serial(port))
+        Ok(exclusive)
     }
 
     /// Whether this is a serial device, which cannot see the link close.
     pub(crate) fn is_serial(&self) -> bool {
-        matches!(self, Self::Serial(_))
+        matches!(self, Self::Serial { .. })
+    }
+
+    /// The tty belongs to the parent. Only close our copy of its descriptor.
+    pub(crate) fn abandon(&mut self) {
+        if let Self::Serial { exclusive, .. } = self {
+            *exclusive = false;
+        }
     }
 
     fn fd(&self) -> RawFd {
         match self {
             Self::Socket(stream) => stream.as_raw_fd(),
-            Self::Serial(port) => port.as_raw_fd(),
+            Self::Serial { port, .. } => port.as_raw_fd(),
         }
     }
 
@@ -155,7 +186,7 @@ impl Port {
             self.wait(libc::POLLIN, deadline)?;
             let read = match self {
                 Self::Socket(stream) => (&*stream).read(buf),
-                Self::Serial(port) => (&*port).read(buf),
+                Self::Serial { port, .. } => (&*port).read(buf),
             };
             match read {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -170,7 +201,7 @@ impl Port {
             self.wait(libc::POLLOUT, deadline)?;
             let written = match self {
                 Self::Socket(stream) => (&*stream).write(buf),
-                Self::Serial(port) => (&*port).write(buf),
+                Self::Serial { port, .. } => (&*port).write(buf),
             };
             match written {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {}
@@ -195,9 +226,56 @@ impl Drop for Port {
     /// link has told the device it is over, while the lock still keeps other
     /// programs that use this module out until the port closes.
     fn drop(&mut self) {
-        if let Self::Serial(port) = self {
+        if let Self::Serial {
+            port,
+            exclusive: true,
+        } = self
+        {
             // SAFETY: the descriptor is open; the request takes no argument.
             unsafe { libc::ioctl(port.as_raw_fd(), libc::TIOCNXCL as _) };
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    #[test]
+    #[cfg_attr(miri, ignore = "requires a Linux pseudo-terminal and tty ioctls")]
+    fn abandoning_a_duplicate_leaves_the_tty_exclusive() {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty writes two descriptors and accepts null optional arguments.
+        unsafe {
+            check(libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ))
+            .unwrap();
+        }
+        // SAFETY: openpty returned two distinct, owned descriptors.
+        let (_master, port) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // SAFETY: the descriptor is open and the request takes no argument.
+        check(unsafe { libc::ioctl(port.as_raw_fd(), libc::TIOCEXCL as _) }).unwrap();
+        let duplicate = port.try_clone().unwrap();
+        let owner = Port::Serial {
+            port,
+            exclusive: true,
+        };
+        super::super::Link::new(Port::Serial {
+            port: duplicate,
+            exclusive: true,
+        })
+        .abandon();
+        // Check the tty flag itself, not the advisory lock shared by both descriptors.
+        let mut flag: libc::c_int = 0;
+        // SAFETY: the ioctl writes one integer to flag.
+        check(unsafe { libc::ioctl(owner.fd(), libc::TIOCGEXCL as _, &mut flag) }).unwrap();
+        assert_eq!(flag, 1);
+        drop(owner);
     }
 }

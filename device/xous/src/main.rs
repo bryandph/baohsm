@@ -83,13 +83,55 @@ fn main() -> ! {
         .stack_size(STACK_LEN)
         .spawn(run)
         .expect("no memory for the worker's stack");
+    #[cfg(not(feature = "self-test"))]
+    supervise(&worker);
     let result = worker.join();
     // The port has no end, so this is not reached in normal running.
     log::error!("baohsm stopped: {:?}", result);
     trace!("stopped: {:?}", result);
     #[cfg(feature = "usb-log")]
     std::thread::sleep(std::time::Duration::from_secs(300));
+    #[cfg(not(feature = "self-test"))]
+    restart();
     xous::terminate_process(1)
+}
+
+// Only the worker advances this generation. Odd means busy, even means
+// waiting for USB input. Initialise busy so startup is supervised too.
+#[cfg(not(feature = "self-test"))]
+static PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(not(feature = "self-test"))]
+fn supervise(worker: &std::thread::JoinHandle<std::io::Result<()>>) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // RSA-4096 key generation already has a one-hour host allowance.
+    let mut last = PROGRESS.load(Ordering::Relaxed);
+    let mut since = Instant::now();
+    while !worker.is_finished() {
+        std::thread::sleep(Duration::from_secs(30));
+        let now = PROGRESS.load(Ordering::Relaxed);
+        if now != last || now % 2 == 0 {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= Duration::from_secs(2 * 60 * 60) {
+            // Recheck before requesting a reset. Never log request bytes.
+            if PROGRESS.load(Ordering::Relaxed) == now {
+                restart();
+            }
+            since = Instant::now();
+        }
+    }
+}
+
+#[cfg(not(feature = "self-test"))]
+fn restart() {
+    if let Ok(names) = xous_names::XousNames::new() {
+        if let Ok(service) = susres::Susres::new_without_hook(&names) {
+            let _ = service.reboot(true);
+        }
+    }
 }
 
 fn run() -> std::io::Result<()> {
@@ -302,6 +344,33 @@ fn self_test(names: &xous_names::XousNames) {
 
     use baohsm_proto::message::{HashAlg, KeyKind, Request, Response, Role, Usage};
 
+    // Exercise the actual keystore service without touching persistent slots.
+    // The in-memory keystore below cannot detect a missing firmware patch.
+    {
+        use baohsm_core::KeyStore;
+        let mut store = keystore::ChipKeyStore::new(names);
+        let data = b"domain check";
+        let token = "baohsm.token-state.v3";
+        let other = "baohsm.self-test";
+        for (domain, wrong) in [(token, other), (other, token)] {
+            let blob = store.wrap(domain, data).unwrap();
+            assert_eq!(store.unwrap(domain, &blob).unwrap(), data);
+            assert!(store.unwrap(wrong, &blob).is_err());
+        }
+        log::info!("keystore wrap domains ok");
+        // Only read the real token. Never initialise it or try a PIN here.
+        let mut device = Hsm::new(platform::Chip::new(names), store);
+        if let Response::Hello(info) = device.handle(Request::Hello) {
+            log::info!("security check: developer {}", info.developer);
+        }
+        match device.handle(Request::Status) {
+            Response::Status(status) => {
+                log::info!("token state readable: initialized {}", status.initialized);
+            }
+            Response::Error(code) => log::error!("token state unreadable: {code:?}"),
+            _ => log::error!("unexpected token status response"),
+        }
+    }
     let mut hsm = Hsm::new(
         platform::Chip::new(names),
         baohsm_core::MemoryKeyStore::new(),

@@ -1,0 +1,35 @@
+--- a/services/keystore/src/platform/baosec/store.rs
++++ b/services/keystore/src/platform/baosec/store.rs
+@@ -364,7 +364,13 @@
+     pub fn aes_kwp(&self, kwp: &mut KeyWrapper) -> Result<(), xous::Error> {
+         use aes_kw::Kek;
+         use aes_kw::KekAes256;
+-        let keywrapper: KekAes256 = Kek::from(self.master_key.ok_or(xous::Error::UseBeforeInit)?);
++        use zeroize::Zeroizing;
++        let master = self.master_key.as_ref().ok_or(xous::Error::UseBeforeInit)?;
++        // Use a separate salt from aes_op, whose caller controls the entire info string.
++        let hk = Hkdf::<Sha256>::new(Some(b"baohsm.xous.aes-kwp.v1"), master);
++        let mut key = Zeroizing::new([0u8; 32]);
++        hk.expand(kwp.domain.as_bytes(), &mut *key).expect("32-byte HKDF output");
++        let keywrapper: KekAes256 = Kek::from(*key);
+         match kwp.op {
+             KeyWrapOp::Wrap => {
+                 match keywrapper.wrap_with_padding_vec(&kwp.data[..kwp.len as usize]) {
+@@ -394,7 +400,16 @@
+                 }
+             }
+             KeyWrapOp::Unwrap => {
+-                match keywrapper.unwrap_with_padding_vec(&kwp.data[..kwp.len as usize]) {
++                let blob = &kwp.data[..kwp.len as usize];
++                let result = keywrapper.unwrap_with_padding_vec(blob);
++                // Pre-domain images wrote only v3 token state. Never try the old
++                // key for another domain and never use it for new writes.
++                let result = if result.is_err() && kwp.domain == "baohsm.token-state.v3" {
++                    KekAes256::from(*master).unwrap_with_padding_vec(blob)
++                } else {
++                    result
++                };
++                match result {
+                     Ok(wrapped) => {
+                         for (&src, dst) in wrapped.iter().zip(kwp.data.iter_mut()) {
+                             *dst = src;

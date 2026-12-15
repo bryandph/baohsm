@@ -4,7 +4,7 @@
 use std::alloc::{self, Layout};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::mem::size_of;
+use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 use std::slice;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -33,9 +33,12 @@ pub unsafe fn string(text: PCWSTR) -> Result<Option<String>> {
     if text.is_null() {
         return Ok(None);
     }
+    if !text.is_aligned() {
+        return Err(NTE_INVALID_PARAMETER);
+    }
     let mut len = 0;
     // SAFETY: the caller passes a NUL-terminated string; no more than
-    // MAX_STRING units are read before the terminator is found.
+    // MAX_STRING content units plus the required terminator are inspected.
     while unsafe { *text.add(len) } != 0 {
         len += 1;
         if len > MAX_STRING {
@@ -85,7 +88,12 @@ pub fn wide_value(value: &[u8]) -> Result<Zeroizing<String>> {
         .iter()
         .map(|pair| u16::from_le_bytes(*pair))
         .take_while(|&unit| unit != 0);
+    // The value may be a PIN. Reserve enough UTF-8 space before copying it
+    // so growth cannot leave an unwiped prefix in a previous allocation.
+    let capacity = units.clone().count().checked_mul(3).ok_or(NTE_NO_MEMORY)?;
     let mut text = Zeroizing::new(String::new());
+    text.try_reserve_exact(capacity)
+        .map_err(|_| NTE_NO_MEMORY)?;
     for unit in char::decode_utf16(units) {
         text.push(unit.map_err(|_| NTE_INVALID_PARAMETER)?);
     }
@@ -147,7 +155,7 @@ pub unsafe fn input<'a>(data: *const u8, len: u32) -> Result<&'a [u8]> {
     if len == 0 {
         return Ok(&[]);
     }
-    if data.is_null() {
+    if data.is_null() || len as usize > isize::MAX as usize {
         return Err(NTE_INVALID_PARAMETER);
     }
     // SAFETY: the caller passes `len` readable bytes at `data`.
@@ -155,9 +163,12 @@ pub unsafe fn input<'a>(data: *const u8, len: u32) -> Result<&'a [u8]> {
 }
 
 /// A caller's place to put one value.
-pub unsafe fn out<'a, T>(place: *mut T) -> Result<&'a mut T> {
+pub unsafe fn out<'a, T>(place: *mut T) -> Result<&'a mut MaybeUninit<T>> {
+    if !place.is_aligned() {
+        return Err(NTE_INVALID_PARAMETER);
+    }
     // SAFETY: a non-null pointer the caller passes is writable.
-    unsafe { place.as_mut() }.ok_or(NTE_INVALID_PARAMETER)
+    unsafe { place.cast::<MaybeUninit<T>>().as_mut() }.ok_or(NTE_INVALID_PARAMETER)
 }
 
 /// Gives `value` to the caller the CNG way: its length always, and the
@@ -171,7 +182,7 @@ pub unsafe fn output(
     // SAFETY: as for `out`.
     let written = unsafe { out(written) }?;
     let len = u32::try_from(value.len()).map_err(|_| NTE_INTERNAL_ERROR)?;
-    *written = len;
+    written.write(len);
     if buffer.is_null() {
         return Ok(());
     }
@@ -306,27 +317,73 @@ pub fn enum_state(after: u32) -> Result<*mut c_void> {
     Ok(buffer.cast())
 }
 
-/// Reads an `EnumKeys` state. Only a buffer this provider made is read.
-pub unsafe fn read_enum_state(state: *mut c_void) -> Result<u32> {
-    let known = buffers()
+/// Keep the allocation registered for the whole access. FreeBuffer takes
+/// the same lock. Do not hold it across device I/O or a PIN prompt.
+unsafe fn with_enum_state<T>(
+    state: *mut c_void,
+    use_state: impl FnOnce(&mut u32) -> T,
+) -> Result<T> {
+    let live = buffers();
+    if live
         .get(&(state as usize))
-        .is_some_and(|layout| layout.size() == size_of::<u32>());
-    if !known {
+        .is_none_or(|layout| layout.size() != size_of::<u32>())
+    {
         return Err(NTE_INVALID_PARAMETER);
     }
-    // SAFETY: `enum_state` made it, four bytes, aligned.
-    Ok(unsafe { state.cast::<u32>().read() })
+    // SAFETY: only enum_state allocates four bytes. It initialises the
+    // value and all later accesses are serialised by the allocation lock.
+    let result = use_state(unsafe { &mut *state.cast::<u32>() });
+    drop(live);
+    Ok(result)
 }
 
-/// Updates an `EnumKeys` state `read_enum_state` accepted.
-pub unsafe fn write_enum_state(state: *mut c_void, after: u32) {
-    // SAFETY: as for `read_enum_state`.
-    unsafe { state.cast::<u32>().write(after) };
+pub unsafe fn read_enum_state(state: *mut c_void) -> Result<u32> {
+    // SAFETY: the pointer comes from CNG and is checked under the lock.
+    unsafe { with_enum_state(state, |value| *value) }
+}
+
+pub unsafe fn write_enum_state(state: *mut c_void, after: u32) -> Result<()> {
+    // SAFETY: revalidate after the device call, even if a read succeeded.
+    unsafe { with_enum_state(state, |value| *value = after) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_buffers_and_uninitialised_output_slots() {
+        let mut written = MaybeUninit::<u32>::uninit();
+        let mut bytes = [0xa5; 5];
+        // SAFETY: all non-null buffers have the indicated capacities.
+        unsafe {
+            assert_eq!(input(ptr::null(), 0), Ok(&[][..]));
+            assert_eq!(input(ptr::null(), 1), Err(NTE_INVALID_PARAMETER));
+            assert_eq!(
+                output(b"a", ptr::null_mut(), 0, ptr::null_mut()),
+                Err(NTE_INVALID_PARAMETER)
+            );
+            output(b"abc", bytes.as_mut_ptr().add(1), 3, written.as_mut_ptr()).unwrap();
+            assert_eq!(written.assume_init(), 3);
+        }
+        assert_eq!(bytes, [0xa5, b'a', b'b', b'c', 0xa5]);
+    }
+
+    #[test]
+    fn ui_policy_lengths_are_checked_before_decoding() {
+        let mut blob = ui_policy_bytes(1);
+        for n in 0..blob.len() {
+            assert_eq!(ui_policy(&blob[..n]), Err(NTE_INVALID_PARAMETER));
+        }
+        let title = wide_bytes("🔐");
+        blob.extend_from_slice(&title);
+        for len in [1, 2, 7, u32::MAX] {
+            blob[8..12].copy_from_slice(&len.to_le_bytes());
+            assert_eq!(ui_policy(&blob), Err(NTE_INVALID_PARAMETER));
+        }
+        blob[8..12].copy_from_slice(&(title.len() as u32).to_le_bytes());
+        assert_eq!(ui_policy(&blob).unwrap().title.as_deref(), Some("🔐"));
+    }
 
     #[test]
     fn a_string_value_is_read_with_or_without_its_terminator() {
@@ -374,7 +431,7 @@ mod tests {
     fn a_state_is_only_read_from_an_enum_state() {
         let state = enum_state(7).unwrap();
         assert_eq!(unsafe { read_enum_state(state) }, Ok(7));
-        unsafe { write_enum_state(state, 9) };
+        unsafe { write_enum_state(state, 9) }.unwrap();
         assert_eq!(unsafe { read_enum_state(state) }, Ok(9));
         let name = key_name("a", "RSA").unwrap();
         assert_eq!(
@@ -383,6 +440,8 @@ mod tests {
         );
         unsafe {
             free(state).unwrap();
+            assert_eq!(write_enum_state(state, 10), Err(NTE_INVALID_PARAMETER));
+            assert_eq!(read_enum_state(state), Err(NTE_INVALID_PARAMETER));
             free(name.cast()).unwrap();
         }
     }

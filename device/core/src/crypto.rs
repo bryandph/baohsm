@@ -94,6 +94,21 @@ fn gcm_on_engine<E: ModExp + ?Sized>(
         if out.len() != data.len() {
             return None;
         }
+        // Check one block in each 256-byte engine transfer, including
+        // short final chunks. Discard the entire result on a mismatch.
+        let mut mismatch = 0u8;
+        for (i, (input, output)) in data.chunks(256).zip(out.chunks(256)).enumerate() {
+            counter[12..].copy_from_slice(&(2 + 16 * i as u32).to_be_bytes());
+            let mut block = Block::from(counter);
+            cipher.encrypt_block(&mut block);
+            let stream: Zeroizing<[u8; 16]> = Zeroizing::new(block.into());
+            for ((a, b), c) in input.iter().zip(output).zip(stream.iter()) {
+                mismatch |= a ^ b ^ c;
+            }
+        }
+        if mismatch != 0 {
+            return None;
+        }
         out
     };
     Some(GcmParts { h, mask, data })
@@ -959,11 +974,8 @@ mod tests {
         }
     }
 
-    /// The tag does not rest on the engine. One that hands its input back
-    /// gives a ciphertext equal to the plaintext, which nothing here
-    /// checks, but the tag is still the true one for that ciphertext, and
-    /// a forgery with the tag such an engine would once have accepted is
-    /// refused.
+    /// An engine that hands back plaintext triggers software fallback.
+    /// It cannot make decryption accept a forged tag either.
     #[test]
     fn a_broken_aes_engine_cannot_forge_a_tag() {
         struct Echo;
@@ -989,14 +1001,17 @@ mod tests {
         let (key, nonce) = ([0x31u8; 32], [0x07u8; 12]);
         let sealed = aes_gcm_encrypt(&key, &nonce, b"aad", &[0x55; 40], &mut Echo).unwrap();
         let (body, tag) = sealed.split_at(40);
-        assert_eq!(body, [0x55; 40]);
+        assert_ne!(body, [0x55; 40]);
         // The tag software computes over that ciphertext.
         let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
         let payload = Payload {
             msg: &sealed,
             aad: b"aad",
         };
-        assert!(cipher.decrypt(&Nonce::from(nonce), payload).is_ok());
+        assert_eq!(
+            cipher.decrypt(&Nonce::from(nonce), payload).unwrap(),
+            [0x55; 40]
+        );
         assert_ne!(tag, [0; 16]);
 
         let mut forged = vec![0x66; 40];

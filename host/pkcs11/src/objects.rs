@@ -504,14 +504,14 @@ impl Spec {
             Some(AES_KEY_LEN) => {}
             Some(_) => return Err(CKR_KEY_SIZE_RANGE),
         }
-        if Self::any(&[self.sign, self.verify]) {
+        if Self::any(&[self.sign, self.verify, self.wrap, self.unwrap]) {
             return Err(CKR_ATTRIBUTE_VALUE_INVALID);
         }
         let usage = Usage {
             encrypt: self.encrypt.unwrap_or(true),
             decrypt: self.decrypt.unwrap_or(true),
-            wrap: self.wrap.unwrap_or(false),
-            unwrap: self.unwrap.unwrap_or(false),
+            wrap: false,
+            unwrap: false,
             sign: false,
             verify: false,
         };
@@ -843,7 +843,12 @@ mod tests {
             Some(CKR_ATTRIBUTE_VALUE_INVALID)
         );
         // Asking for a key that could leave the token is refused, not ignored.
-        for (kind, value) in [(CKA_EXTRACTABLE, TRUE), (CKA_SIGN, TRUE)] {
+        for (kind, value) in [
+            (CKA_EXTRACTABLE, TRUE),
+            (CKA_SIGN, TRUE),
+            (CKA_WRAP, TRUE),
+            (CKA_UNWRAP, TRUE),
+        ] {
             let template = [(CKA_TOKEN, TRUE), (CKA_VALUE_LEN, &len[..]), (kind, value)];
             assert_eq!(parse(&template), Some(CKR_ATTRIBUTE_VALUE_INVALID));
         }

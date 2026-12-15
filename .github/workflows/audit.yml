@@ -1,19 +1,9 @@
-# RustSec advisories against both lock files: the host workspace's and the
-# Xous application's. Weekly as well, since advisories arrive without a push.
+# PRs compare both revisions with one RustSec database. Scheduled and manual
+# runs report the entire backlog, including advisories published since merge.
 name: audit
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "**/Cargo.lock"
-      - "**/Cargo.toml"
-      - ".github/workflows/audit.yml"
-  pull_request:
-    paths:
-      - "**/Cargo.lock"
-      - "**/Cargo.toml"
-      - ".github/workflows/audit.yml"
+  workflow_call:
   schedule:
     - cron: "17 6 * * 1"
   workflow_dispatch:
@@ -28,11 +18,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
+          path: baseline
+          persist-credentials: false
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-audit
-      - name: host workspace
-        run: cargo audit
-      - name: Xous application
-        working-directory: device/xous
-        run: cargo audit
+      - name: Audit host, application, fuzz and firmware dependencies
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == pull_request || "$EVENT" == push ]]; then
+            bash scripts/audit.sh baseline
+          else
+            bash scripts/audit.sh
+          fi

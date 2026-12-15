@@ -785,7 +785,8 @@ const PROVIDER_FLAGS: u32 = NCRYPT_SILENT_FLAG;
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn encrypt(
     info: &ObjectInfo,
-    input: &[u8],
+    input: *const u8,
+    len: u32,
     padding: *const c_void,
     output: *mut u8,
     capacity: u32,
@@ -801,8 +802,8 @@ pub unsafe fn encrypt(
         ffi::nt(unsafe {
             BCryptEncrypt(
                 key,
-                input.as_ptr(),
-                input.len() as u32,
+                input,
+                len,
                 padding,
                 ptr::null_mut(),
                 0,

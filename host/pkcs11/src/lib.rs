@@ -336,6 +336,7 @@ struct Crypt {
     /// They can be data to encrypt, so they are zeroed when dropped, and
     /// given their full room at the first part so that they never move.
     parts: Zeroizing<Vec<u8>>,
+    pending_query: bool,
 }
 
 struct Module {
@@ -383,6 +384,19 @@ extern "C" fn after_fork() {
     let _ = FORKING.try_with(|forking| drop(forking.take()));
 }
 
+/// Drop only the inherited descriptor immediately, even if the child never
+/// calls Cryptoki. Leave all other cleanup to its first module call.
+#[cfg(unix)]
+extern "C" fn child_after_fork() {
+    let _ = FORKING.try_with(|forking| {
+        if let Some(mut guard) = forking.take() {
+            if let Some(link) = guard.as_mut().and_then(|module| module.link.take()) {
+                link.abandon();
+            }
+        }
+    });
+}
+
 /// Registers the fork handlers, once in the life of the process. Windows has
 /// no `fork`, and nothing to register.
 #[cfg(not(unix))]
@@ -397,7 +411,9 @@ fn handle_forks() {
         // must outlive the registration: glibc drops a library's handlers
         // when `dlclose` unloads it, and macOS never unloads a library with
         // thread-local storage, which this one has.
-        unsafe { libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(after_fork)) };
+        unsafe {
+            libc::pthread_atfork(Some(before_fork), Some(after_fork), Some(child_after_fork))
+        };
     });
 }
 
@@ -1021,7 +1037,10 @@ pub unsafe extern "C" fn C_GetTokenInfo(slot_id: CK_SLOT_ID, info: *mut CK_TOKEN
             // mistaken for a production token. The marker goes in the model and
             // not the label, because applications find their token by label.
             let model = if device.developer {
-                format!("{} (dev)", device.model)
+                format!(
+                    "{} (dev)",
+                    &device.model[..device.model.floor_char_boundary(10)]
+                )
             } else {
                 device.model.clone()
             };
@@ -1577,6 +1596,7 @@ impl Module {
         if self.login != Some(Role::User) {
             return Ok(Vec::new());
         }
+        let started = std::time::Instant::now();
         let Response::ObjectHandles(handles) = self.call(&Request::ListObjects)? else {
             return Err(CKR_DEVICE_ERROR);
         };
@@ -1587,6 +1607,10 @@ impl Module {
         }
         let mut found = Vec::new();
         for handle in handles {
+            // Bound the whole scan as well as each individual exchange.
+            if started.elapsed() >= std::time::Duration::from_secs(30) {
+                return Err(CKR_DEVICE_ERROR);
+            }
             found.extend(objects::objects_of(self.object_info(handle)?));
         }
         Ok(found)
@@ -2025,6 +2049,7 @@ unsafe fn crypt_init(
         key: object.info.handle,
         params,
         parts: Zeroizing::new(Vec::new()),
+        pending_query: false,
     });
     Ok(())
 }
@@ -2051,6 +2076,11 @@ unsafe fn crypt(
         Some(crypt) if crypt.decrypt == decrypt => crypt,
         _ => return Err(CKR_OPERATION_NOT_INITIALIZED),
     };
+    // Never authenticate a truncated message after a length-only update.
+    if input.is_none() && crypt.pending_query {
+        state.crypt = None;
+        return Err(CKR_ARGUMENTS_BAD);
+    }
     let input_len = match input {
         Some((_, len)) => len as usize,
         None => crypt.parts.len(),
@@ -2219,11 +2249,6 @@ unsafe fn crypt_update(
         Err(CKR_FUNCTION_NOT_SUPPORTED)
     } else if output_len.is_null() || (part.is_null() && part_len != 0) {
         Err(CKR_ARGUMENTS_BAD)
-    } else if output.is_null() {
-        // Only asking how much this part would produce: nothing.
-        // SAFETY: the caller passes a valid length pointer.
-        unsafe { output_len.write(0) };
-        return Ok(());
     } else if !matches!(
         crypt.parts.len().checked_add(part_len as usize),
         Some(total) if total <= limit
@@ -2235,8 +2260,14 @@ unsafe fn crypt_update(
         } else {
             CKR_DATA_LEN_RANGE
         })
+    } else if output.is_null() {
+        crypt.pending_query |= part_len != 0;
+        // SAFETY: the caller passes a valid length pointer.
+        unsafe { output_len.write(0) };
+        Ok(())
     } else {
         if part_len != 0 {
+            crypt.pending_query = false;
             if crypt.parts.capacity() < limit {
                 crypt.parts.reserve_exact(limit);
             }
@@ -2684,7 +2715,17 @@ pub unsafe extern "C" fn C_Sign(
             if signature_len.is_null() || (data.is_null() && data_len != 0) {
                 return Err(CKR_ARGUMENTS_BAD);
             }
-            // SAFETY: the caller passes `data_len` readable bytes.
+            if sign.scheme.whole() {
+                let max = match sign.scheme {
+                    Scheme::Ecdsa(_) => 64,
+                    Scheme::RsaPss { hash, .. } => hash.alg().output_len(),
+                    _ => sign.signature_len.saturating_sub(11),
+                };
+                if data_len as usize > max {
+                    return Err(CKR_DATA_LEN_RANGE);
+                }
+            }
+            // SAFETY: the caller supplies data_len readable bytes.
             let data = unsafe { bytes(data, data_len)? };
             if sign.scheme.whole() {
                 sign.parts = Parts::Message(data.to_vec());
@@ -2888,9 +2929,7 @@ mod tests {
         assert_eq!(module.hello(), Err(CKR_TOKEN_NOT_PRESENT));
     }
 
-    #[test]
-    fn an_update_with_an_impossible_length_reads_nothing() {
-        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    fn module_with_gcm() -> Module {
         let mut module = module_without_a_device();
         module.sessions.insert(
             1,
@@ -2906,9 +2945,42 @@ mod tests {
                         aad: Vec::new(),
                     },
                     parts: Zeroizing::new(vec![1, 2, 3]),
+                    pending_query: false,
                 }),
             },
         );
+        module
+    }
+
+    #[test]
+    fn final_refuses_an_unsubmitted_part() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut module = module_with_gcm();
+        let (mut byte, mut len) = (1, 99);
+        unsafe {
+            crypt_update(
+                &mut module,
+                1,
+                &mut byte,
+                1,
+                std::ptr::null_mut(),
+                &mut len,
+                false,
+            )
+            .unwrap();
+            assert_eq!(len, 0);
+            assert_eq!(
+                crypt(&mut module, 1, None, std::ptr::null_mut(), &mut len, false),
+                Err(CKR_ARGUMENTS_BAD)
+            );
+        }
+        assert!(module.sessions[&1].crypt.is_none());
+    }
+
+    #[test]
+    fn an_update_with_an_impossible_length_reads_nothing() {
+        let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut module = module_with_gcm();
         // Added to what is already held, this length wraps round to a small
         // one. The part is never read, so a pointer to one byte will do.
         let (mut part, mut output, mut output_len) = ([0u8], [0u8], 0);

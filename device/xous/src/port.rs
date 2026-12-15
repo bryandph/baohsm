@@ -43,7 +43,11 @@ impl BufRead for Port {
         while self.read == self.pending.len() {
             zeroize::Zeroize::zeroize(&mut self.pending);
             self.read = 0;
+            #[cfg(not(feature = "self-test"))]
+            crate::PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.pending = self.usb.serial_wait_binary();
+            #[cfg(not(feature = "self-test"))]
+            crate::PROGRESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             crate::trace!("received {}", self.pending.len());
         }
         Ok(&self.pending[self.read..])

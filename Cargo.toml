@@ -19,6 +19,9 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[profile.release]
+overflow-checks = true
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 # Kani proofs are built under `cfg(kani)`.

@@ -22,8 +22,8 @@ Changes come in as pull requests against `main`, from a fork or a branch. Nobody
 pushes to `main` directly. A pull request is merged when:
 
 - the `ci` check is green;
-- the maintainer, code owner of every file, has approved it, and every conversation
-  on it is resolved;
+- every conversation is resolved (CODEOWNERS requests maintainer review, but
+  the ruleset allows merging without approval),
 - its title is a conventional commit.
 
 Pull requests are squash-merged: the title becomes the one commit on `main`, and

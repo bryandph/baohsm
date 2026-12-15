@@ -78,7 +78,17 @@ refused every key operation. There is one login per link; it lasts until `Logout
 - On a Dabao the root key is the Xous keystore's master key. On a chip in OEM mode the
   patched keystore mixes the chip's collateral keys into it, and boot0 erases those
   keys when a boot1 not signed by the third party is loaded. On a chip in developer
-  mode, and in the emulator, the root key is not secret.
+  mode, in OEM mode without intact secret collateral, and in the emulator, the root
+  key cannot be relied on for secrecy.
+- The Nix image build applies `flake-parts/xous-wrap-domain.patch` to the Xous
+  keystore. It derives an AES-KWP key per domain with HKDF-SHA-256, using the
+  master key as input, `baohsm.xous.aes-kwp.v1` as salt and the domain as info.
+  Domain names separate keys. Any process allowed to call the service can still
+  request the same domain.
+- Earlier images used the master key directly. Only the token-state domain can
+  read that format. Each save replaces one copy with the new format. Older images
+  cannot read new copies and may see stale state after a downgrade. Keep a sealed
+  backup before upgrading and avoid downgrading in place.
 
 ## STORAGE
 
@@ -191,10 +201,9 @@ module does.
   officer PIN can take a backup, and test guesses at the passphrase on the device at
   the speed of one Argon2id run each, no faster than offline.
 - Damaged key records are reused silently. PINs, passphrases and the token state
-  are zeroed once used, and so is every buffer of this firmware that a request
-  passes through on its way in, including the USB service's in Xous (on the fork's
-  `baohsm-dabao` branch). The usbd-serial crate's own packet buffer and the USB
-  controller keep the last bytes received until they are overwritten.
+  are cleared from application-owned working buffers after use. Copies may remain
+  in the Xous keystore client's KeyWrapper, the IPC page and the server. The USB
+  controller and usbd-serial packet buffer can retain the last bytes received.
 - The cryptography is from RustCrypto; [security.md](security.md) lists the crates.
   None of it has been audited for this use, and its timing and power behaviour on the
   chip have not been measured.
@@ -203,9 +212,8 @@ module does.
   written for this project and reviewed by no one else. The engine's power
   behaviour is not known, nor what it keeps inside between operations; the operands
   it is given are zeroed after each one.
-- AES-GCM's counter mode runs on the chip's AES engine, whose keystream is not
-  checked: a fault while encrypting would give a wrong ciphertext with a valid tag,
-  and the data would be lost.
+- AES-GCM checks the engine's status and samples the first block of each
+  transfer in software. Faults in other blocks may escape detection.
 
 ## SEE ALSO
 

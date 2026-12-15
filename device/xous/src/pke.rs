@@ -79,6 +79,7 @@ pub enum Error {
     Map(&'static str, xous::Error),
     Modulus,
     Reset,
+    Engine(u32),
     Timeout {
         op: u32,
         fr: u32,
@@ -355,7 +356,7 @@ impl Pke {
             this.glb
                 .wo(utra::sce_glbsfr::SFR_SUBEN, suben | SUBEN_PKE | SUBEN_AES);
         }
-        this.aes = match crate::aes_engine::AesEngine::new(this.ram) {
+        this.aes = match crate::aes_engine::AesEngine::new(this.ram, glb.as_mut_ptr() as *mut u32) {
             Ok(aes) => Some(aes),
             Err(e) => {
                 log::warn!("AES engine: {e}");
@@ -471,6 +472,7 @@ impl Pke {
             Ok(out) => Some(out),
             Err(e) => {
                 log::error!("AES engine: {e}");
+                self.aes_ok = false;
                 self.recover();
                 None
             }
@@ -569,7 +571,12 @@ impl Pke {
         let n = Zeroizing::new(words(modulus));
         let x = Zeroizing::new(words(base));
         let e = Zeroizing::new(words(exponent));
-        if x.len() > n.len() || e.is_empty() || e.len() > PKB_WORDS {
+        if n.is_empty()
+            || !modulus.len().is_multiple_of(4)
+            || x.len() > n.len()
+            || e.is_empty()
+            || e.len() > PKB_WORDS
+        {
             return None;
         }
         let mut out = Zeroizing::new(vec![0u32; n.len()]);
@@ -675,19 +682,22 @@ impl Pke {
     /// it and its state are left alone.
     pub fn reset_cores(&mut self) -> bool {
         use utra::sce_glbsfr as g;
+        self.loaded.zeroize();
         let suben = self.glb.r(g::SFR_SUBEN);
         let ffen = self.glb.r(g::SFR_FFEN);
         self.glb.wo(g::SFR_ARCLR, 0x5a);
         let start = Instant::now();
+        let mut reset = true;
         while self.glb.r(g::SFR_SRBUSY) & (1 << 8) != 0 {
             if start.elapsed() > TIMEOUT {
-                return false;
+                reset = false;
+                break;
             }
         }
         self.glb.wo(utralib::Register::new(0, 0x3), 0);
         self.glb.wo(g::SFR_SUBEN, suben | SUBEN_PKE);
         self.glb.wo(g::SFR_FFEN, ffen);
-        true
+        reset
     }
 
     /// Starts an operation and waits for it, as `SCE_PKE_AR` and
@@ -711,7 +721,10 @@ impl Pke {
         }
         let fr = self.pke.r(reg::SFR_FR);
         self.pke.wo(reg::SFR_FR, fr | 1);
-        Ok(())
+        match self.errors() {
+            0 => Ok(()),
+            flags => Err(Error::Engine(flags)),
+        }
     }
 
     /// `bn_mult_mod_EX`: a 6144-bit multiply of zeros with one multiplier,
@@ -806,7 +819,7 @@ impl Pke {
     /// Copies a point in the engine's own form from the output buffer to
     /// the input buffer, as the SDK's `Ich_TranData` has the SCE do.
     fn ec_feed(&mut self, to: usize, len: usize) {
-        let mut point = vec![0u32; len];
+        let mut point = zeroize::Zeroizing::new(vec![0u32; len]);
         self.read(POB, &mut point);
         self.write(PIB + to, &point);
     }
@@ -899,7 +912,11 @@ impl Pke {
     /// Returns the error flags as they were.
     pub fn recover(&mut self) -> u32 {
         let errors = self.errors();
-        self.reset_cores();
+        if !self.reset_cores() {
+            self.aes_ok = false;
+            self.curves = false;
+            log::error!("SCE reset timed out");
+        }
         self.clear();
         errors
     }

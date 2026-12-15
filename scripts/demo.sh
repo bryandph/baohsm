@@ -27,6 +27,7 @@ drive=/Volumes/BAOCHIP
 repo=$PWD
 unset BAOHSM_DEVICE BAOHSM_PIN
 MOD=
+prefix="demo-$(openssl rand -hex 6)" || exit 1
 work=$(mktemp -d)
 bao_port=18399 ca_port=19543
 
@@ -34,10 +35,10 @@ cleanup() {
   jobs -p | xargs -r kill 2>/dev/null
   wait 2>/dev/null
   if [[ -n $MOD ]]; then
-    for label in demo-p384 demo-mldsa demo-root demo-int; do
+    for label in "$prefix"-{p384,mldsa,root,int}; do
       pkcs11-tool --module "$MOD" --login --pin 123456 --delete-object --type privkey --label "$label" >/dev/null 2>&1
     done
-    pkcs11-tool --module "$MOD" --login --pin 123456 --delete-object --type secrkey --label demo-seal >/dev/null 2>&1
+    pkcs11-tool --module "$MOD" --login --pin 123456 --delete-object --type secrkey --label "$prefix-seal" >/dev/null 2>&1
   fi
   rm -rf "$work"
 }
@@ -66,9 +67,10 @@ pause() {
 }
 
 run() {
-  type_out "$1"
+  local command=${1//demo-/$prefix-}
+  type_out "$command"
   pause
-  eval "$1"
+  eval "$command"
 }
 
 # Wait, off screen, until a command succeeds.
@@ -188,10 +190,10 @@ run 'step certificate create --profile intermediate-ca --kms "$KMS" --ca root.cr
 # key on the board, and one JWK provisioner whose password is in a file.
 head -c 18 /dev/urandom | base64 >pw
 step crypto jwk create prov.pub.json prov.priv.json --password-file pw --force >/dev/null 2>&1
-jq -n --arg root "$work/root.crt" --arg crt "$work/int.crt" --arg uri "$KMS" \
+jq -n --arg prefix "$prefix" --arg root "$work/root.crt" --arg crt "$work/int.crt" --arg uri "$KMS" \
   --arg db "$work/db" --arg addr "127.0.0.1:$ca_port" \
   --arg enc "$(step crypto jose format <prov.priv.json)" --slurpfile pub prov.pub.json \
-  '{root: $root, crt: $crt, key: "pkcs11:id=d3;object=demo-int", kms: {type: "pkcs11", uri: $uri},
+  '{root: $root, crt: $crt, key: ("pkcs11:id=d3;object=" + $prefix + "-int"), kms: {type: "pkcs11", uri: $uri},
     address: $addr, dnsNames: ["localhost", "127.0.0.1"], db: {type: "badgerv2", dataSource: $db},
     authority: {provisioners: [{type: "JWK", name: "demo", key: $pub[0], encryptedKey: $enc}]}}' >ca.json
 
@@ -239,7 +241,7 @@ seal "pkcs11" {
   lib         = "$MOD"
   token_label = "baohsm"
   pin         = "123456"
-  key_label   = "demo-seal"
+  key_label   = "$prefix-seal"
   mechanism   = "CKM_AES_GCM"
 }
 EOF

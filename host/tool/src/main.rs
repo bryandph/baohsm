@@ -85,22 +85,17 @@ fn secret(prompt: &str, input: &mut impl BufRead, max: usize) -> io::Result<Zero
 
 /// Reads up to the end of a line, a byte at a time, into a buffer that is
 /// never moved and is zeroed when dropped, so no copy of the secret is left
-/// behind. A line longer than `max` cannot be right and is not read to its
-/// end.
+/// behind. Drain an overlong line before restoring terminal echo.
 fn secret_line(input: &mut impl Read, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     // Room for the longest secret and a carriage return after it.
     let mut line = Zeroizing::new(Vec::with_capacity(max + 1));
+    let mut overflow = false;
     let mut byte = Zeroizing::new([0u8]);
     loop {
         match input.read(&mut *byte) {
             Ok(0) => break,
             Ok(_) if byte[0] == b'\n' => break,
-            Ok(_) if line.len() > max => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("a PIN or passphrase here is at most {max} bytes"),
-                ));
-            }
+            Ok(_) if line.len() > max => overflow = true,
             Ok(_) => line.push(byte[0]),
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
             Err(err) => return Err(err),
@@ -109,7 +104,7 @@ fn secret_line(input: &mut impl Read, max: usize) -> io::Result<Zeroizing<Vec<u8
     if line.last() == Some(&b'\r') {
         line.pop();
     }
-    if line.len() > max {
+    if overflow || line.len() > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("a PIN or passphrase here is at most {max} bytes"),
@@ -210,15 +205,25 @@ fn backup(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(path)?;
-    file.write_all(&blob)?;
-    file.sync_all()?;
+    if let Err(err) = file.write_all(&blob).and_then(|()| file.sync_all()) {
+        drop(file);
+        if let Err(cleanup) = std::fs::remove_file(path) {
+            eprintln!("could not remove incomplete backup: {cleanup}");
+        }
+        return Err(err.into());
+    }
     eprintln!("baohsm: wrote {} bytes to {path}", blob.len());
     Ok(())
 }
 
 fn restore(path: &str, input: &mut impl BufRead) -> Result<(), Failure> {
     let mut blob = Vec::new();
-    File::open(path)?.read_to_end(&mut blob)?;
+    File::open(path)?
+        .take(MAX_BACKUP_LEN as u64 + 1)
+        .read_to_end(&mut blob)?;
+    if blob.len() > MAX_BACKUP_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "backup too large").into());
+    }
     let device = Device::officer(input)?;
     let mut passphrase = secret("Backup passphrase", input, MAX_PASSPHRASE_LEN)?;
     // An empty file still starts a restore, which the device then refuses.
@@ -258,7 +263,7 @@ fn collateral() -> Result<(), Failure> {
         CollateralState::Mixed => "mixed",
     };
     let public: String = info.public.iter().map(|b| format!("{b:02x}")).collect();
-    println!("serial {}", hello.serial);
+    println!("serial {}", hello.serial.escape_default());
     println!("developer {}", if hello.developer { "yes" } else { "no" });
     println!("oem-mode {}", info.oem_mode);
     println!("secret-slots {state}");
@@ -292,5 +297,20 @@ fn main() -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlong_secrets_leave_only_the_next_line() {
+        let mut input = &b"abcd\rnot-a-command\n123\r\n"[..];
+        assert_eq!(
+            secret_line(&mut input, 3).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(secret_line(&mut input, 3).unwrap().as_slice(), b"123");
     }
 }
