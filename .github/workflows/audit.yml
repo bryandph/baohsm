@@ -30,6 +30,7 @@ jobs:
       - name: Audit host, application, fuzz and firmware dependencies
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$EVENT" == pull_request || "$EVENT" == push ]]; then
             bash scripts/audit.sh baseline

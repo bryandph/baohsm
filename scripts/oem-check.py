@@ -41,6 +41,7 @@ import termios
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from dabao import UF2_MAGIC, next_stage_ready, read_images  # noqa: E402
 import bench  # noqa: E402  (the PKCS#11 wrapper is shared with the benchmark)
 
 # Baochip's reference keys: the Ed25519 and SLH-DSA public keys of key slots
@@ -66,7 +67,6 @@ MAGIC = b"yumy"[::-1] + b"Bao3"[::-1]
 PUBKEYS = SEALED + 4 + 8 + 4 + 4 + 4 + 16 + 16
 PQ_ENABLED = PUBKEYS + 4 * 36 + 20 + 4
 PUBKEYS_PQ = PQ_ENABLED + 4
-UF2_MAGIC = (0x0A324655, 0x9E5D5157, 0x0AB16F30)
 # An erased RRAM slot reads as the erase value, 0x03 (ERASE_VALUE in bao1x-hal).
 ERASED, BLANK = "03" * 32, "00" * 32
 
@@ -85,31 +85,10 @@ class Check:
         return 1 if self.failed else 0
 
 
-def check_uf2(path, start, limit):
-    """Validate the contiguous 256-byte blocks produced by xtask for Dabao."""
-    with open(path, "rb") as image:
-        size = os.fstat(image.fileno()).st_size
-        count, remainder = divmod(size, 512)
-        if not count or remainder or start + count * 256 > limit:
-            raise ValueError(f"{path}: invalid size or partition overflow")
-        for index in range(count):
-            block = image.read(512)
-            header = (*UF2_MAGIC[:2], 0x2000, start + 256 * index,
-                      256, index, count, 0xA7D76373)
-            if (len(block) != 512 or struct.unpack_from("<8I", block) != header
-                    or struct.unpack_from("<I", block, 508)[0] != UF2_MAGIC[2]):
-                raise ValueError(f"{path}: invalid UF2 block {index}")
-        if image.read(1):
-            raise ValueError(f"{path}: image grew during validation")
-    return count
-
-
 def cmd_preflight(args):
     try:
-        for name, start, end in (("loader", 0x60060000, 0x6009FD00),
-                                 ("xous", 0x6009FD00, 0x602FFD00)):
-            count = check_uf2(os.path.join(args.directory, name + ".uf2"), start, end)
-            print(f"PASS {name}: {count} blocks at {start:#x}")
+        for name, start, data in read_images(args.directory):
+            print(f"PASS {name}: {len(data) // 512} blocks at {start:#x}")
     except (OSError, ValueError) as err:
         print(f"FAIL {err}", file=sys.stderr)
         return 1
@@ -186,16 +165,6 @@ def console(path, command, seconds):
         return out.decode("utf-8", "replace").replace("\r", "")
     finally:
         os.close(fd)
-
-
-def next_stage_ready(text):
-    """Primary boot1 must validate the image at the shared loader address."""
-    lines = text.splitlines()
-    stages = [line for line in lines if line.startswith("Next stage")]
-    return ('Program counter is in: "boot1"' in lines
-            and "First-try boot partition is: Ok(PrimaryPartition)" in lines
-            and len(stages) == 1 and stages[0].startswith("Next stage: ")
-            and stages[0].endswith(" -> 60060400"))
 
 
 def cmd_audit(args):

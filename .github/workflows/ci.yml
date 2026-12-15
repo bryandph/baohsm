@@ -95,8 +95,11 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          cargo build -p baohsm-pkcs11 -p baohsm-emu --locked
-          ./scripts/windows-check.ps1
+          ./scripts/package-windows.ps1
+          $archive = Get-Item 'baohsm_*_windows_amd64.zip'
+          $bundle = Join-Path $env:RUNNER_TEMP 'baohsm-bundle'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $bundle
+          ./scripts/windows-check.ps1 -Module "$bundle\baohsm_pkcs11.dll" -EmulatorPath "$bundle\baohsm-emu.exe"
 
   # Kani's proofs: the PIN counters in device/core/src/tries.rs, COBS in
   # proto, and the PKCS#11 module's lengths and object handles. Kani is not
@@ -263,6 +266,10 @@ jobs:
         run: |
           nix build -L .#uf2 -o uf2
           nix build -L .#uf2-oem-test -o uf2-oem-test
+      - name: Check serial firmware updater without hardware
+        run: |
+          python3 scripts/test_flash.py
+          nix run .#flash -- --device TEST01 --image oem-test --dry-run
       # Signed with xous-core's public test and developer keys: these images
       # protect nothing, and are for flashing a development board.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

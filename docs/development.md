@@ -15,6 +15,7 @@ nix run .#p11test [-- [--module PATH] [--keep]]
 nix run .#timing [-- [--device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]]
 nix run .#bench [-- [--device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]]
 nix run .#oem-check -- preflight | manifest | audit | evidence | seal | unseal ...
+nix run .#flash -- --device SERIAL --image oem-test [--dry-run]
 nix run .#demo                  # with BAOHSM_DEVICE set; see demo.md
 nix build .#pkcs11 | .#tool | .#emulator | .#host | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test | ...]
@@ -346,6 +347,44 @@ a developer device for good.
 
 ## FLASHING A BOARD IN OEM MODE
 
+### Serial update on a development Dabao
+
+Use this command on macOS or Linux with a Dabao already running the third-party
+test boot1 in developer mode. The signing keys are public. This command has no
+production mode and never writes boot0, boot1, the alternate boot1 image or
+token storage. Installing the loader replaces anything in the shared alternate
+slot. Use the board's public serial number in place of `RAH94S`.
+
+1. Build and validate the bundled loader and Xous offline. This optional step
+   does not look for a board.
+
+   ```sh
+   nix run .#flash -- --device RAH94S --image oem-test --dry-run
+   ```
+
+2. Close serial terminals and applications using the token. Press RESET once.
+   Leave the board at primary boot1 (`BAOCHIP`), without typing `boot`.
+   Keep it connected until verification finishes.
+
+   ```sh
+   nix run .#flash -- --device RAH94S --image oem-test
+   ```
+
+The command finds the USB serial port, checks the boot1 audit, sends each UF2
+block over the console and waits for its exact address and byte count. It checks
+the next stage before booting, then verifies the running HSM's serial, OEM mode,
+keyed secret slots and unchanged public collateral. No PIN is needed. These
+checks establish that the application responds. They do not attest its build.
+
+If a transfer stops, leave the partial image unbooted. Press RESET, return to
+primary boot1 and rerun the whole command. If the application fails to appear,
+check `nix run .#oem-check -- audit --console PORT --require-next-stage` after
+RESET. On an alternate boot1 (`ALTCHIP`), follow the
+[OEM recovery procedure](oem-signing.md) before writing the loader. Never
+switch to stock boot1 to troubleshoot a serial transfer.
+
+### Manual build and installation
+
 A board in OEM mode runs only images signed for its boot1's key manifest. Branch
 `thirdparty-xous-test` of the fork lets `cargo xtask dabao` take `--thirdparty-test`,
 which builds the loader with the published test manifest:
@@ -389,6 +428,13 @@ replaced from the alternate slot: copy an alternate boot1 UF2 to the drive, type
 `altboot toggle` and `reset` on the console, copy the new boot1 UF2, then
 `altboot toggle` and `reset` again. Loading the third-party boot1 sets OEM mode and
 provisions the collateral; both are permanent.
+
+## WINDOWS PACKAGES
+
+Run `./scripts/package-windows.ps1` from PowerShell 7.1 or later on Windows x64
+with Rust and the MSVC toolchain. The archive includes the CLI, emulator, PKCS#11
+module, CNG provider, license and documentation. Windows CI extracts the ZIP and
+runs OpenSC against the packaged module and emulator.
 
 ## LINUX PACKAGES
 
@@ -625,7 +671,7 @@ alone to see it again.
 Push a signed annotated tag `vX.Y.Z` matching the workspace version on a commit
 reachable from `main`. GitHub must verify the tag signature. This runs
 `.github/workflows/release.yml`. It builds and install-tests the Linux packages on
-amd64 and arm64, builds both image sets with only `cache.nixos.org` as a Nix
+amd64 and arm64, packages Windows x64, builds both image sets with only `cache.nixos.org` as a Nix
 substituter, then waits for approval in the `release` environment. The publish job
 creates SHA256SUMS and attests it together with every release asset
 (`gh attestation verify FILE --repo bryandph/baohsm`). It creates the GitHub

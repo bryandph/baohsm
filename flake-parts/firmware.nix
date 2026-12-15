@@ -34,7 +34,7 @@
     mkFirmware = features:
       pkgs.stdenv.mkDerivation {
         pname = "baohsm-xous";
-        version = "0.2.0";
+        version = "0.3.0";
         src = lib.fileset.toSource {
           root = ../.;
           fileset = lib.fileset.unions [
@@ -58,7 +58,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-Uza0Qt8z6SzWrGyzR/xP/dALQuaNlAN1Lh39IfZMYqA=";
+          hash = "sha256-rcFw1tlhGwy12sK2K4277FWKqm6DGVvetZUxTlj4eBA=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to

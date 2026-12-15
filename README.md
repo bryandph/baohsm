@@ -42,7 +42,7 @@ public-key and AES engines.
 
 ## STATUS
 
-Version 0.2.0. Every feature above works on the emulator and on a Dabao over USB
+Version 0.3.0. Every feature above works on the emulator and on a Dabao over USB
 serial, and is tested: unit and integration tests on Linux, macOS and Windows; an
 interoperability test through OpenSSL, OpenSC, OpenBao and step-ca; OpenSC's
 p11test; Kani proofs, fuzzing and Miri; Wycheproof, ACVP and RFC vectors; a harness
@@ -67,14 +67,19 @@ board images, with a `SHA256SUMS` file. Every file carries a build attestation f
 GitHub Actions:
 
 ```sh
-gh attestation verify baohsm_0.2.0-1_amd64.deb --repo bryandph/baohsm
-sudo apt install ./baohsm_0.2.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.2.0-1.x86_64.rpm
+gh attestation verify baohsm_0.3.0-1_amd64.deb --repo bryandph/baohsm
+sudo apt install ./baohsm_0.3.0-1_amd64.deb   # or: sudo dnf install ./baohsm-0.3.0-1.x86_64.rpm
 ```
 
 The packages put the module in the distribution's PKCS#11 directory, such as
 `/usr/lib/x86_64-linux-gnu/pkcs11/libbaohsm_pkcs11.so`, and the `baohsm` command in
 `/usr/bin`. The board images are signed with xous-core's public test and developer
-keys, for development boards only. On macOS and Windows, build from source.
+keys, for development boards only. On macOS, build from source.
+
+On Windows x64, verify and unpack `baohsm_0.3.0_windows_amd64.zip`. It includes
+`baohsm.exe`, `baohsm-emu.exe`, `baohsm_pkcs11.dll` and `baohsm_ksp.dll`.
+The archive has a GitHub attestation. The binaries have no Authenticode signature.
+See [KSP installation](docs/ksp.md) for the optional system-wide CNG provider.
 
 ## BUILD
 
@@ -95,6 +100,16 @@ cargo build --release -p baohsm-ksp   # Windows only: baohsm_ksp.dll
 [docs/ksp.md](docs/ksp.md) says how to install the key storage provider.
 [docs/development.md](docs/development.md) covers the emulator, the tests, the
 firmware and board images, flashing, packaging, CI and releases.
+
+On a Dabao already in developer mode with the OEM test boot1, press RESET
+and leave it at the boot console. Replace `RAH94S` with the board's serial.
+
+```sh
+nix run .#flash -- --device RAH94S --image oem-test
+```
+
+This replaces the loader and Xous using public test keys. See the
+[serial update and recovery instructions](docs/development.md#flashing-a-board-in-oem-mode).
 
 To reach the board, the user running the application needs access to its serial
 device, usually through the `dialout` group. Windows needs no setup, but gives a COM

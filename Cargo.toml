@@ -14,7 +14,7 @@ members = [
 exclude = ["device/xous", "fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -45,7 +45,7 @@ crc32fast = { version = "1.5", default-features = false }
 cryptoki-sys = "0.5"
 libc = "0.2"
 # The host side's serial port and named pipe on Windows.
-windows-sys = "0.61"
+windows-sys = "0.101"
 # The emulator's randomness, from the operating system.
 getrandom = "0.4"
 sha2 = { version = "0.11", default-features = false }

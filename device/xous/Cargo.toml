@@ -1,7 +1,7 @@
 [package]
 name = "baohsm-xous"
 description = "The baohsm device logic as a Xous application for the Baochip-1x Dabao board"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false

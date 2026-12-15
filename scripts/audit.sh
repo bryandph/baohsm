@@ -18,7 +18,11 @@ audit() {
       echo "Expected one application revision" >&2
       return 1
     }
-    curl -fsSL --retry 3 "https://api.github.com/repos/bryandph/xous-core/compare/$app...$rev" |
+    local -a headers=()
+    if [[ -n ${GH_TOKEN:-} ]]; then
+      headers=(-H "Authorization: Bearer $GH_TOKEN")
+    fi
+    curl -fsS --retry 3 "${headers[@]}" "https://api.github.com/repos/bryandph/xous-core/compare/$app...$rev" |
       jq -e '.status == "ahead" or .status == "identical"' >/dev/null
   fi
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/bryandph/xous-core/$rev/Cargo.lock" \

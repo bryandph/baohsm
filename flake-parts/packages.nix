@@ -2,6 +2,7 @@
 # command, from this checkout. `nix build` builds the module.
 {
   perSystem = {
+    config,
     pkgs,
     lib,
     ...
@@ -10,7 +11,7 @@
     # take their files from.
     host = pkgs.rustPlatform.buildRustPackage {
       pname = "baohsm-host";
-      version = "0.2.0";
+      version = "0.3.0";
       src = lib.fileset.toSource {
         root = ../.;
         fileset = lib.fileset.unions [
@@ -45,33 +46,47 @@
       '';
     };
 
-    # `nix run .#bench`: times each operation through the module, against
-    # the board or an emulator. See scripts/bench.py.
-    apps.bench = {
-      type = "app";
-      program = "${pkgs.writeShellApplication {
-        name = "baohsm-bench";
-        runtimeEnv = {
-          BAOHSM_BENCH_MODULE = "${host}/lib/${library}";
-          BAOHSM_EMU = "${host}/bin/baohsm-emu";
-        };
-        text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts/bench.py} "$@"'';
-      }}/bin/baohsm-bench";
-    };
+    apps = {
+      # `nix run .#bench`: times each operation through the module, against
+      # the board or an emulator. See scripts/bench.py.
+      bench = {
+        type = "app";
+        program = "${pkgs.writeShellApplication {
+          name = "baohsm-bench";
+          runtimeEnv = {
+            BAOHSM_BENCH_MODULE = "${host}/lib/${library}";
+            BAOHSM_EMU = "${host}/bin/baohsm-emu";
+          };
+          text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts/bench.py} "$@"'';
+        }}/bin/baohsm-bench";
+      };
 
-    # `nix run .#oem-check -- COMMAND`: the evidence Baochip asks for before
-    # it signs a third-party boot1. See docs/oem-signing.md.
-    apps.oem-check = {
-      type = "app";
-      program = "${pkgs.writeShellApplication {
-        name = "baohsm-oem-check";
-        runtimeEnv = {
-          BAOHSM_MODULE = "${host}/lib/${library}";
-          BAOHSM_TOOL = "${host}/bin/baohsm";
-        };
-        # The directory, so that the script finds bench.py beside it.
-        text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts}/oem-check.py "$@"'';
-      }}/bin/baohsm-oem-check";
+      flash = {
+        type = "app";
+        program = "${pkgs.writeShellApplication {
+          name = "baohsm-flash";
+          runtimeEnv = {
+            BAOHSM_FLASH_IMAGES = "${config.packages.uf2-oem-test}";
+            BAOHSM_TOOL = "${host}/bin/baohsm";
+          };
+          text = ''exec ${pkgs.python3.withPackages (ps: [ps.pyserial])}/bin/python3 -I ${../scripts}/flash.py "$@"'';
+        }}/bin/baohsm-flash";
+      };
+
+      # `nix run .#oem-check -- COMMAND`: the evidence Baochip asks for before
+      # it signs a third-party boot1. See docs/oem-signing.md.
+      oem-check = {
+        type = "app";
+        program = "${pkgs.writeShellApplication {
+          name = "baohsm-oem-check";
+          runtimeEnv = {
+            BAOHSM_MODULE = "${host}/lib/${library}";
+            BAOHSM_TOOL = "${host}/bin/baohsm";
+          };
+          # The directory, so that the script finds bench.py beside it.
+          text = ''exec ${pkgs.python3}/bin/python3 -I ${../scripts}/oem-check.py "$@"'';
+        }}/bin/baohsm-oem-check";
+      };
     };
   };
 }
