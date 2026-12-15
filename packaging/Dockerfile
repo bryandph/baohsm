@@ -43,7 +43,7 @@ RUN newest="$(objdump -T /out/* | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
     [ "$(printf '%s\nGLIBC_2.28\n' "$newest" | sort -V | tail -1)" = GLIBC_2.28 ] && \
     ! objdump -p /out/* | grep -qE 'RPATH|RUNPATH'
 
-FROM goreleaser/nfpm:v2.49.1@sha256:eef1129e5a84c44fe49fcd11f6ed70df6af7302660b5a4f877d4abd7de85bda3 AS package
+FROM goreleaser/nfpm:v2.49.2@sha256:e99e1949b642d2062086ad5d26e83259ff063ee5e05d7dfec2d031af6d3e9c61 AS package
 ARG TARGETARCH
 ARG VERSION
 ARG MAINTAINER
