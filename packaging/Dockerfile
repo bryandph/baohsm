@@ -10,7 +10,7 @@
 
 ARG RUST_VERSION=1.98.0
 
-FROM almalinux:8.10@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342 AS build
+FROM almalinux:10.3@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375 AS build
 ARG RUST_VERSION
 ARG TARGETARCH
 RUN dnf -y install gcc-8.5.0-31.el8_10.alma.1 binutils-2.30-128.el8_10 && dnf clean all
