@@ -50,8 +50,10 @@ has not been measured.
 On the chip, the Xous `keystore` service wraps the token state under its master key
 (AES key wrap), into which OEM mode mixes the collateral keys. PIN attempts are
 counted on the chip's one-way counters (`device/core/src/tries.rs`), and random
-numbers come from the chip's TRNG through the Xous TRNG service. All three are in
-[xous-core](https://github.com/betrusted-io/xous-core), used from our fork.
+numbers come from the fork's in-process Dabao Trng. Two Xous server IDs seed
+ChaCha8 with 256 bits. It mixes in fresh seed material by XOR every 128 draws.
+The kernel enables the chip's parity filter and leaves HEALTHEST_EN off. A seed
+failure panics. The generator's state can remain in process memory.
 
 ## THE CHIP'S ENGINES
 
@@ -159,8 +161,10 @@ The counter mode over the data runs on the AES engine
 are encrypted in software, and GHASH, the tag and its check are software too
 (`device/core/src/crypto.rs`), so no tag rests on what the engine answered.
 
-- Unlike the public-key engine's results, the keystream is not checked: a fault
-  while encrypting would give a wrong ciphertext with a valid tag.
+- The driver checks SFR_FRERR on completion. Software recomputes the first
+  keystream block of every 256-byte transfer, including partial tails. An error
+  or mismatch discards the result and triggers software fallback. A fault confined
+  to an unchecked block can still expose plaintext or corrupt authenticated data.
 - While decrypting, the tag is checked, in software, before the plaintext is
   returned.
 - At start-up the engine must give GCM's known answers, and the same keystream for

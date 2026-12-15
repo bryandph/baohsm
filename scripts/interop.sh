@@ -61,6 +61,7 @@ done
 }
 wanted() { case ",$only," in *",$1,"*) return 0 ;; *) return 1 ;; esac }
 
+umask 077
 work="$(mktemp -d "${TMPDIR:-/tmp}/baohsm-interop.XXXXXX")"
 run="$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
 prefix="interop-$run"
@@ -224,8 +225,8 @@ def sign(lib, s, label, message, ctx, part):
 
 
 def main():
-    cmd, module, pin = sys.argv[1], sys.argv[2], sys.argv[3].encode()
-    args = sys.argv[4:]
+    cmd, module, pin = sys.argv[1], sys.argv[2], sys.stdin.buffer.read()
+    args = sys.argv[3:]
     lib = C.CDLL(module)
     s = session(lib, pin)
     if cmd == "keygen":
@@ -250,7 +251,7 @@ def main():
 main()
 EOF
 
-p11() { python3 -I "$work/p11.py" "$1" "$module" "$pin" "${@:2}"; }
+p11() { printf %s "$pin" | python3 -I "$work/p11.py" "$1" "$module" "${@:2}"; }
 
 cleanup() {
   local rc=$?
@@ -259,6 +260,7 @@ cleanup() {
   if [ -n "${pin:-}" ] && [ -n "$device" ]; then
     p11 cleanup "$prefix" 2>&1 | sed 's/^/cleanup: /' || true
   fi
+  rm -f "$work/pin"
   if [ "$keep" = 1 ]; then echo "work directory: $work"; else rm -rf "$work"; fi
   exit "$rc"
 }
@@ -273,6 +275,7 @@ if [ -n "$device" ]; then
     echo
   fi
   pin="$BAOHSM_PIN"
+  unset BAOHSM_PIN
   where="the board at $device"
 else
   unset BAOHSM_DEVICE
@@ -289,7 +292,9 @@ else
   pkcs11-tool --module "$module" --login --login-type so --so-pin "$so_pin" --init-pin --pin "$pin" >/dev/null 2>&1
   where="the emulator"
 fi
-P=(pkcs11-tool --module "$module" --login --pin "$pin")
+with_pin() { INTEROP_PIN="$pin" pkcs11-tool --module "$module" --login --pin env:INTEROP_PIN "$@"; }
+P=(with_pin)
+if wanted step-ca; then printf %s "$pin" >"$work/pin"; fi
 token_label="$(pkcs11-tool --module "$module" -L 2>/dev/null | sed -n 's/^ *token label *: *//p' | head -1)"
 echo "testing $module against $where, token \"$token_label\", run $run"
 openssl version
@@ -443,9 +448,8 @@ if wanted openbao; then
   done
   check "RSA-3072 key for transit" "${P[@]}" --keypairgen --key-type rsa:3072 --usage-sign --usage-decrypt \
     --label "$prefix-rsa-transit" --id "$(kid b4)"
-  (
-    umask 077
-    cat >"$b/config.hcl" <<EOF
+  bao_config() {
+    cat <<EOF
 storage "raft" {
   path    = "$b/data"
   node_id = "interop"
@@ -464,16 +468,16 @@ plugin "kms" "pkcs11" {
 }
 seal "pkcs11" {
   lib         = "$module"
-  token_label = "$token_label"
-  pin         = "$pin"
+  token_label = $(printf %s "$token_label" | jq -Rs .)
+  pin         = $(printf %s "$pin" | jq -Rs .)
   key_label   = "$prefix-seal"
   mechanism   = "CKM_AES_GCM"
 }
 api_addr = "$BAO_ADDR"
 EOF
-  )
+  }
   start_bao() {
-    bao server -config="$b/config.hcl" >>"$b/server.log" 2>&1 &
+    bao server -config=/dev/fd/3 3< <(bao_config) >>"$b/server.log" 2>&1 &
     bao_pid=$!
     pids+=("$bao_pid")
     local rc
@@ -522,7 +526,7 @@ if wanted openbao; then
     check "restart $restart: secret reads back" secret_back
   done
 
-  cd "$b/out"
+  cd "$b/out" || exit 1
   pki_root() {
     bao write -format=json pki/root/generate/kms external_key_ref=baohsm:root \
       common_name="baohsm interop root" ttl=87600h | jq -r .data.certificate >root.pem &&
@@ -553,7 +557,7 @@ if wanted openbao; then
       openssl pkeyutl -verify -pubin -keyform DER -inkey ../transit.der -rawin -in in.bin -sigfile sig.bin
   }
   check "external key configuration" bao write sys/external-keys/configs/baohsm plugin=pkcs11 lib=baohsm \
-    token_label="$token_label" pin="$pin"
+    token_label="$token_label" pin=- < <(printf %s "$pin")
   for use in root int transit rsa-transit; do
     bao write "sys/external-keys/configs/baohsm/keys/$use" label="$prefix-$use" >/dev/null 2>&1 || true
   done
@@ -586,7 +590,7 @@ if wanted openbao; then
   check "transit key on RSA-3072" bao write transit/keys/rsa type=external-key external_key_ref=baohsm:rsa-transit
   check "transit RSA-PSS sign and verify" rsa_transit_sign
   check "transit RSA-OAEP encrypt and decrypt" rsa_transit_crypt
-  cd "$work"
+  cd "$work" || exit 1
   stop_bao
 fi
 
@@ -595,7 +599,7 @@ if wanted step-ca; then
   s="$work/step"
   mkdir -p "$s/certs"
   export STEPPATH="$s/steppath"
-  kms="pkcs11:module-path=$module;token=$token_label?pin-value=$pin"
+  kms="pkcs11:module-path=$module;token=$token_label?pin-source=$work/pin"
   root_key="pkcs11:id=${run}s1;object=$prefix-step-root"
   int_key="pkcs11:id=${run}s2;object=$prefix-step-int"
   addr="127.0.0.1:${BAOHSM_INTEROP_CA_PORT:-19443}"

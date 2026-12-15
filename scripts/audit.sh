@@ -11,6 +11,13 @@ audit() {
   rev=$(jq -er '.nodes as $n | $n[$n[.root].inputs["xous-core"]].locked |
         select(.type == "github" and .owner == "bryandph" and .repo == "xous-core") |
         .rev | select(test("^[0-9a-f]{40}$"))' "$root/flake.lock")
+  if [[ "$root" == . ]]; then
+    local app
+    app=$(sed -n 's/.*rev = "\([0-9a-f]\{40\}\)".*/\1/p' device/xous/Cargo.toml | sort -u)
+    [[ "$app" =~ ^[0-9a-f]{40}$ ]] || { echo "Expected one application revision" >&2; return 1; }
+    curl -fsSL --retry 3 "https://api.github.com/repos/bryandph/xous-core/compare/$app...$rev" |
+      jq -e '.status == "ahead" or .status == "identical"' >/dev/null
+  fi
   curl -fsSL --retry 3 "https://raw.githubusercontent.com/bryandph/xous-core/$rev/Cargo.lock" \
     -o "$work/Cargo.lock"
   for lock in Cargo.lock device/xous/Cargo.lock fuzz/Cargo.lock xous-core/Cargo.lock; do

@@ -83,13 +83,55 @@ fn main() -> ! {
         .stack_size(STACK_LEN)
         .spawn(run)
         .expect("no memory for the worker's stack");
+    #[cfg(not(feature = "self-test"))]
+    supervise(&worker);
     let result = worker.join();
     // The port has no end, so this is not reached in normal running.
     log::error!("baohsm stopped: {:?}", result);
     trace!("stopped: {:?}", result);
     #[cfg(feature = "usb-log")]
     std::thread::sleep(std::time::Duration::from_secs(300));
+    #[cfg(not(feature = "self-test"))]
+    restart();
     xous::terminate_process(1)
+}
+
+// Only the worker advances this generation. Odd means busy, even means
+// waiting for USB input. Initialise busy so startup is supervised too.
+#[cfg(not(feature = "self-test"))]
+static PROGRESS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(not(feature = "self-test"))]
+fn supervise(worker: &std::thread::JoinHandle<std::io::Result<()>>) {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    // RSA-4096 key generation already has a one-hour host allowance.
+    let mut last = PROGRESS.load(Ordering::Relaxed);
+    let mut since = Instant::now();
+    while !worker.is_finished() {
+        std::thread::sleep(Duration::from_secs(30));
+        let now = PROGRESS.load(Ordering::Relaxed);
+        if now != last || now % 2 == 0 {
+            last = now;
+            since = Instant::now();
+        } else if since.elapsed() >= Duration::from_secs(2 * 60 * 60) {
+            // Recheck before requesting a reset. Never log request bytes.
+            if PROGRESS.load(Ordering::Relaxed) == now {
+                restart();
+            }
+            since = Instant::now();
+        }
+    }
+}
+
+#[cfg(not(feature = "self-test"))]
+fn restart() {
+    if let Ok(names) = xous_names::XousNames::new() {
+        if let Ok(service) = susres::Susres::new_without_hook(&names) {
+            let _ = service.reboot(true);
+        }
+    }
 }
 
 fn run() -> std::io::Result<()> {

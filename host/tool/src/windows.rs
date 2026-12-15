@@ -41,6 +41,7 @@ fn read_line(input: &File, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     // moved.
     let mut line = Zeroizing::new(Vec::with_capacity(max + 4));
     let mut units = Zeroizing::new([0u16; 256]);
+    let mut overflow = false;
     let mut bytes = Zeroizing::new([0u8; 4]);
     loop {
         let mut read = 0u32;
@@ -59,20 +60,21 @@ fn read_line(input: &File, max: usize) -> io::Result<Zeroizing<Vec<u8>>> {
             return Err(io::Error::last_os_error());
         }
         if read == 0 {
-            return Ok(line);
+            return if overflow { Err(too_long()) } else { Ok(line) };
         }
         for decoded in char::decode_utf16(units[..read as usize].iter().copied()) {
             let c = decoded.map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "the console sent broken UTF-16")
             })?;
             match c {
-                '\n' => return Ok(line),
+                '\n' => return if overflow { Err(too_long()) } else { Ok(line) },
                 // The console ends a line with CR LF.
                 '\r' => {}
                 c => {
                     let encoded = c.encode_utf8(&mut *bytes);
                     if line.len() + encoded.len() > max {
-                        return Err(too_long());
+                        overflow = true;
+                        continue;
                     }
                     line.extend_from_slice(encoded.as_bytes());
                 }

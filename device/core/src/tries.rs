@@ -54,10 +54,17 @@ fn read<K: KeyStore>(keystore: &mut K, counter: usize) -> Result<u32, ErrorCode>
     keystore.counter(counter).map_err(|_| ErrorCode::Device)
 }
 
-fn raise<K: KeyStore>(keystore: &mut K, counter: usize) -> Result<(), ErrorCode> {
+fn raise<K: KeyStore>(keystore: &mut K, counter: usize) -> Result<u32, ErrorCode> {
+    let expected = read(keystore, counter)?
+        .checked_add(1)
+        .ok_or(ErrorCode::Device)?;
     keystore
         .increment_counter(counter)
-        .map_err(|_| ErrorCode::Device)
+        .map_err(|_| ErrorCode::Device)?;
+    if read(keystore, counter)? != expected {
+        return Err(ErrorCode::Device);
+    }
+    Ok(expected)
 }
 
 /// The tally's counter, checked against the role's bank.
@@ -91,8 +98,7 @@ pub fn settle<K: KeyStore>(keystore: &mut K, role: Role, tally: Tally) -> Result
         return Err(ErrorCode::StorageCorrupt);
     }
     while value < tally.baseline {
-        raise(keystore, counter)?;
-        value = read(keystore, counter)?;
+        value = raise(keystore, counter)?;
     }
     Ok(())
 }
@@ -100,8 +106,7 @@ pub fn settle<K: KeyStore>(keystore: &mut K, role: Role, tally: Tally) -> Result
 /// Counts an attempt. Returns the counter's new value.
 pub fn count<K: KeyStore>(keystore: &mut K, role: Role, tally: Tally) -> Result<u32, ErrorCode> {
     let counter = counter(role, tally)?;
-    raise(keystore, counter)?;
-    read(keystore, counter)
+    raise(keystore, counter)
 }
 
 /// The tally for a PIN that just worked: the attempts so far are forgiven,
@@ -186,6 +191,24 @@ mod tests {
     fn wear(keystore: &mut MemoryKeyStore, counter: usize, to: u32) {
         while keystore.counter(counter).unwrap() < to {
             keystore.increment_counter(counter).unwrap();
+        }
+    }
+
+    #[test]
+    fn successful_logins_exhaust_only_their_own_bank() {
+        let mut store = MemoryKeyStore::new();
+        for role in [Role::User, Role::SecurityOfficer] {
+            let mut tally = fresh(&mut store, role, None).unwrap();
+            settle(&mut store, role, tally).unwrap();
+            let capacity =
+                (BANK as u32 - 1) * ROTATE_AT + LIMIT - BANK as u32 * u32::from(max_tries(role));
+            for _ in 0..capacity {
+                let value = count(&mut store, role, tally).unwrap();
+                tally = forgive(&mut store, role, tally, value).unwrap();
+                settle(&mut store, role, tally).unwrap();
+            }
+            assert_eq!(usize::from(tally.counter), bank(role).end - 1);
+            assert_eq!(count(&mut store, role, tally), Err(ErrorCode::Device));
         }
     }
 

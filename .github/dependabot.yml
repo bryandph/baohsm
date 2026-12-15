@@ -3,6 +3,10 @@
 # with the fork's revision. Security updates for it still come as alerts.
 version: 2
 updates:
+  - package-ecosystem: docker
+    directory: /packaging
+    schedule:
+      interval: weekly
   - package-ecosystem: github-actions
     directory: /
     schedule:

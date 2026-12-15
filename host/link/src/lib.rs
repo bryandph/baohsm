@@ -84,6 +84,11 @@ impl Target {
     /// no default place is tried, because whoever could create a socket
     /// there would be taken for the token and handed the PIN.
     pub fn from_env() -> Option<Self> {
+        // Never use caller-controlled device paths in a privileged process.
+        #[cfg(unix)]
+        if unix::privileged() {
+            return None;
+        }
         Self::from_values(
             std::env::var_os("BAOHSM_DEVICE"),
             std::env::var_os("BAOHSM_SOCKET"),
@@ -118,9 +123,14 @@ impl Device {
                  or BAOHSM_SOCKET to an emulator's socket",
             )
         })?;
-        let serial = std::env::var("BAOHSM_SERIAL")
-            .ok()
-            .filter(|serial| !serial.is_empty());
+        let serial = std::env::var_os("BAOHSM_SERIAL")
+            .filter(|serial| !serial.is_empty())
+            .map(|serial| {
+                serial
+                    .into_string()
+                    .map_err(|_| invalid("BAOHSM_SERIAL is not UTF-8"))
+            })
+            .transpose()?;
         Ok(Self { target, serial })
     }
 

@@ -168,6 +168,7 @@ fn module_with_an_operation(decrypt: bool) -> Module {
             found: None,
             sign: None,
             crypt: Some(Crypt {
+                pending_query: false,
                 decrypt,
                 key: 1,
                 params: CryptParams::Gcm {
@@ -367,7 +368,15 @@ fn a_fork_while_another_thread_is_inside_does_not_deadlock() {
     use std::time::{Duration, Instant};
     let _turn = super::TURN.lock().unwrap_or_else(PoisonError::into_inner);
     handle_forks();
-    *module() = Some(super::module_without_a_device());
+    let path = baohsm_emu::scratch_path("fork");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let link = transport::connect(&transport::Target::Socket(path.clone())).unwrap();
+    std::fs::remove_file(path).unwrap();
+    drop(listener);
+    *module() = Some(Module {
+        link: Some(link),
+        ..super::module_without_a_device()
+    });
     let (entered, enter) = std::sync::mpsc::channel();
     let inside = std::thread::spawn(move || {
         let _guard = module();
@@ -379,10 +388,16 @@ fn a_fork_while_another_thread_is_inside_does_not_deadlock() {
     // SAFETY: the child only calls into the module and exits.
     let child = unsafe { libc::fork() };
     if child == 0 {
+        // Inspect the handler's result before run() can do lazy cleanup.
+        let released = MODULE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|state| state.link.is_none());
         let rv = run(|_| Ok(()));
         // SAFETY: ends the child without running the parent's tests.
         unsafe {
-            libc::_exit(if rv == CKR_CRYPTOKI_NOT_INITIALIZED {
+            libc::_exit(if released && rv == CKR_CRYPTOKI_NOT_INITIALIZED {
                 0
             } else {
                 1
@@ -418,5 +433,5 @@ fn a_fork_while_another_thread_is_inside_does_not_deadlock() {
     assert!(waited >= Duration::from_millis(200), "fork did not wait");
     assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
     // The parent's module is still its own.
-    assert!(module().take().is_some());
+    assert!(module().take().unwrap().link.is_some());
 }

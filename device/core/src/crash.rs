@@ -62,6 +62,8 @@ struct Faulty {
     at: Option<(usize, Cut)>,
     /// Effects completed.
     effects: usize,
+    written: Vec<usize>,
+    lose_increment: bool,
     dead: bool,
     /// Every token record wrapped, sequence number first, in order.
     records: Vec<Vec<u8>>,
@@ -75,6 +77,8 @@ impl Faulty {
             inner,
             at,
             effects: 0,
+            written: Vec::new(),
+            lose_increment: false,
             dead: false,
             records: Vec::new(),
             images: Vec::new(),
@@ -144,6 +148,7 @@ impl KeyStore for Faulty {
             None => {}
         }
         self.inner.write_slot(index, data)?;
+        self.written.push(index);
         self.effects += 1;
         self.snapshot();
         Ok(())
@@ -160,6 +165,9 @@ impl KeyStore for Faulty {
 
     fn increment_counter(&mut self, index: usize) -> Result<(), PlatformError> {
         self.alive()?;
+        if self.lose_increment {
+            return Ok(());
+        }
         match self.cut_here() {
             Some(Cut::Lost) => return Err(PlatformError),
             Some(Cut::Torn) => {
@@ -478,6 +486,34 @@ fn run(keystore: Faulty, requests: &[Request]) -> (Faulty, Vec<Response>) {
     let mut hsm = Hsm::new(platform(), keystore);
     let answers = requests.iter().map(|r| hsm.handle(r.clone())).collect();
     (hsm.keystore, answers)
+}
+
+#[test]
+fn a_silently_lost_increment_refuses_login() {
+    let mut hsm = Hsm::new(platform(), Faulty::new(ready(), None));
+    hsm.keystore.lose_increment = true;
+    assert_eq!(
+        login(&mut hsm, Role::User, USER_PIN),
+        Response::Error(ErrorCode::Device)
+    );
+    assert!(hsm.keystore.written.is_empty());
+}
+
+#[test]
+fn login_writes_alternate_between_the_two_state_copies() {
+    let mut hsm = Hsm::new(platform(), Faulty::new(ready(), None));
+    let mut writes = [0usize; crate::store::SLOTS_USED];
+    for _ in 0..8 {
+        hsm.keystore.written.clear();
+        assert_eq!(login(&mut hsm, Role::User, USER_PIN), Response::Ok);
+        assert_eq!(hsm.handle(Request::Logout), Response::Ok);
+        for &slot in &hsm.keystore.written {
+            writes[slot] += 1;
+        }
+    }
+    assert_eq!(writes.iter().max(), Some(&4));
+    let (first, second) = writes.split_at(writes.len() / 2);
+    assert_eq!(first, second);
 }
 
 /// Whether the requests may leave the role's PIN, or the record of its

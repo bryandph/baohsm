@@ -6,6 +6,7 @@ as `python3 scripts/oem-check.py COMMAND [options]`. It needs no packages.
 docs/oem-signing.md walks through the whole procedure; each command prints
 PASS or FAIL for the tests it covers and exits non-zero on a failure.
 
+  preflight DIR         check the loader and Xous UF2 layout without a board
   manifest IMAGE        test 1: no key in a boot1 image's manifest is one of
                         Baochip's reference keys
   audit                 run `audit` on the boot1 console and pick out OEM
@@ -84,6 +85,38 @@ class Check:
         return 1 if self.failed else 0
 
 
+def check_uf2(path, start, limit):
+    """Validate the contiguous 256-byte blocks produced by xtask for Dabao."""
+    with open(path, "rb") as image:
+        size = os.fstat(image.fileno()).st_size
+        count, remainder = divmod(size, 512)
+        if not count or remainder or start + count * 256 > limit:
+            raise ValueError(f"{path}: invalid size or partition overflow")
+        for index in range(count):
+            block = image.read(512)
+            header = (*UF2_MAGIC[:2], 0x2000, start + 256 * index,
+                      256, index, count, 0xA7D76373)
+            if (len(block) != 512 or struct.unpack_from("<8I", block) != header
+                    or struct.unpack_from("<I", block, 508)[0] != UF2_MAGIC[2]):
+                raise ValueError(f"{path}: invalid UF2 block {index}")
+        if image.read(1):
+            raise ValueError(f"{path}: image grew during validation")
+    return count
+
+
+def cmd_preflight(args):
+    try:
+        for name, start, end in (("loader", 0x60060000, 0x6009FD00),
+                                 ("xous", 0x6009FD00, 0x602FFD00)):
+            count = check_uf2(os.path.join(args.directory, name + ".uf2"), start, end)
+            print(f"PASS {name}: {count} blocks at {start:#x}")
+    except (OSError, ValueError) as err:
+        print(f"FAIL {err}", file=sys.stderr)
+        return 1
+    print("Layout only. Verify image provenance and the boot1 manifest separately.")
+    return 0
+
+
 def image_bytes(path):
     """The image's bytes from its lowest address: a .uf2 is unpacked."""
     data = open(path, "rb").read()
@@ -155,6 +188,16 @@ def console(path, command, seconds):
         os.close(fd)
 
 
+def next_stage_ready(text):
+    """Primary boot1 must validate the image at the shared loader address."""
+    lines = text.splitlines()
+    stages = [line for line in lines if line.startswith("Next stage")]
+    return ('Program counter is in: "boot1"' in lines
+            and "First-try boot partition is: Ok(PrimaryPartition)" in lines
+            and len(stages) == 1 and stages[0].startswith("Next stage: ")
+            and stages[0].endswith(" -> 60060400"))
+
+
 def cmd_audit(args):
     check = Check()
     if not args.console:
@@ -168,7 +211,8 @@ def cmd_audit(args):
         print(text or "(no answer)")
         print("the console did not answer `audit`; is the board in boot1?", file=sys.stderr)
         return 2
-    keep = ("Public serial number", "Stepping", "Program counter", "Boot1", "== ", "Collateral", "In-system")
+    keep = ("Public serial number", "Stepping", "Program counter", "Boot1", "== ",
+            "Collateral", "In-system", "First-try boot partition", "Next stage")
     for line in text.splitlines():
         if line.startswith(keep):
             print(f"  {line}")
@@ -176,6 +220,11 @@ def cmd_audit(args):
     check("== THIRD PARTY MODE ACTIVE ==" in text, 5, "boot1 reports OEM mode")
     check("Collateral is set" in text and evidence, 2, "boot1 discloses a set public collateral slot")
     check("Boot1 receipts OK" in text, 6, "the receipt slots match boot1's manifest")
+    if args.require_next_stage:
+        if not next_stage_ready(text):
+            print("FAIL check the primary boot partition and restore the matching loader before boot")
+            return 1
+        print("PASS primary boot1 validated the next stage at 0x60060400")
     return check.exit()
 
 
@@ -301,9 +350,13 @@ def main():
     p.add_argument("--tool", default=os.environ.get("BAOHSM_TOOL") or shutil.which("baohsm") or "baohsm",
                    help="the baohsm command, for evidence (default: BAOHSM_TOOL, else baohsm on PATH)")
     sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("preflight", help="validate a local Dabao loader and Xous UF2 pair")
+    s.add_argument("directory")
     s = sub.add_parser("manifest", help="test 1, on a boot1 image (.img or .uf2)")
     s.add_argument("image")
     s = sub.add_parser("audit", help="boot1's audit, on its console")
+    s.add_argument("--require-next-stage", action="store_true",
+                   help="also require primary boot1 and a validated next stage on Dabao")
     s.add_argument("--console", default=os.environ.get("BAOHSM_CONSOLE"),
                    help="the boot1 console, the board's first port (default: BAOHSM_CONSOLE)")
     s.add_argument("--seconds", type=float, default=6, help="how long to read the answer (default 6)")
@@ -318,7 +371,7 @@ def main():
     if args.command in ("seal", "unseal") and not (args.module and os.path.isfile(args.module)):
         p.error("no module: pass --module or set BAOHSM_MODULE")
     try:
-        return {"manifest": cmd_manifest, "audit": cmd_audit, "evidence": cmd_evidence,
+        return {"preflight": cmd_preflight, "manifest": cmd_manifest, "audit": cmd_audit, "evidence": cmd_evidence,
                 "seal": cmd_seal, "unseal": cmd_unseal}[args.command](args)
     except bench.Failure as err:
         print(f"oem-check: {err}", file=sys.stderr)

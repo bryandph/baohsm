@@ -1,7 +1,7 @@
 //! The token's persistent record.
 //!
-//! The record is small and rewritten often (every login attempt updates a
-//! failure count), so it is kept in two copies and each save overwrites the
+//! Every successful login saves a new PIN baseline. To spread writes and
+//! survive power loss, the record has two copies. Each save overwrites the
 //! older one. A write cut short by power loss damages only the copy being
 //! written; the other still unwraps and the token carries on from it.
 //!

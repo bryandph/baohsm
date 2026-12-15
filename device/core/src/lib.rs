@@ -6,6 +6,7 @@
 //! chip.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 #[cfg(any(test, feature = "std"))]
@@ -208,8 +209,9 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                 nonce,
                 aad,
                 plaintext,
-            } => self
-                .key(
+            } => {
+                let plaintext = Zeroizing::new(plaintext);
+                self.key(
                     handle,
                     |kind| kind == KeyKind::Aes256,
                     |usage| usage.encrypt,
@@ -223,7 +225,8 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
                         &mut PlatformRng(&mut self.platform),
                     )
                 })
-                .map(Response::Data),
+                .map(Response::Data)
+            }
             Request::AesGcmDecrypt {
                 handle,
                 nonce,
@@ -370,14 +373,18 @@ impl<P: Platform, K: KeyStore> Hsm<P, K> {
     }
 
     /// Handles one serialised request and returns the serialised response.
-    pub fn handle_bytes(&mut self, request: &[u8]) -> Vec<u8> {
-        let response = match message::decode::<Request>(request) {
+    pub fn handle_bytes(&mut self, request: &[u8]) -> Zeroizing<Vec<u8>> {
+        let mut response = match message::decode::<Request>(request) {
             Ok(request) => self.handle(request),
             Err(_) => Response::Error(ErrorCode::Malformed),
         };
         // Encoding into a growable buffer does not fail for these types. An
         // empty body is undecodable, so the host reports a device error.
-        message::encode(&response).unwrap_or_default()
+        let encoded = Zeroizing::new(message::encode(&response).unwrap_or_default());
+        if let Response::Data(bytes) = &mut response {
+            zeroize::Zeroize::zeroize(bytes);
+        }
+        encoded
     }
 
     fn state(&self) -> Result<&TokenState, ErrorCode> {

@@ -39,7 +39,11 @@ Mechanisms:
 
 - `CKM_AES_KEY_GEN`, `CKM_AES_GCM`. Both layouts of `CK_GCM_PARAMS`, with and without
   `ulIvBits`, are accepted. The update calls return nothing and the whole result comes
-  from the final call, within the 12 KiB limit.
+  from the final call, within the 12 KiB limit. A null output pointer only
+  queries the length. Submit the part again with a non-null buffer, even when
+  the reported length is zero. Final returns CKR_ARGUMENTS_BAD if a nonempty
+  query is still pending. AES key generation refuses CKA_WRAP or CKA_UNWRAP
+  set to true.
 - `CKM_EC_KEY_PAIR_GEN`, `CKM_ECDSA`, `CKM_ECDSA_SHA256`, `CKM_ECDSA_SHA384`,
   `CKM_ECDSA_SHA512`, on P-384 and P-521. With a hashing mechanism the module hashes,
   so the message may arrive in parts; `CKM_ECDSA` takes its digest in one piece.

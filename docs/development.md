@@ -14,7 +14,7 @@ nix run .#interop [-- [--device PATH] [--module PATH] [--only openssl,openbao,st
 nix run .#p11test [-- [--module PATH] [--keep]]
 nix run .#timing [-- [--device PATH] [--only pin,ecdsa,rsa,aes] [--json FILE]]
 nix run .#bench [-- [--device PATH] [--rounds N] [--rsa 3072,4096] [--json FILE]]
-nix run .#oem-check -- manifest | audit | evidence | seal | unseal ...
+nix run .#oem-check -- preflight | manifest | audit | evidence | seal | unseal ...
 nix run .#demo                  # with BAOHSM_DEVICE set; see demo.md
 nix build .#pkcs11 | .#tool | .#emulator | .#host | .#firmware | .#uf2 | .#uf2-oem-test
 build-xous [--features usb-log | self-test | ...]
@@ -161,6 +161,12 @@ on 19443; `BAOHSM_INTEROP_BAO_PORT` and `BAOHSM_INTEROP_CA_PORT` change them. On
 board the run takes a few minutes, since every OpenBao and step-ca operation goes
 through the device.
 
+The script passes the board PIN through standard input, a command-scoped OpenSC
+environment variable and an OpenBao configuration pipe. Smallstep reads a private
+PIN file through pin-source. The exit handler removes that file even with --keep.
+A hard kill can leave it in the temporary directory. Use a disposable token and
+protect any retained work directory, which can also contain recovery credentials.
+
 ## CONFORMANCE
 
 `nix run .#p11test` runs OpenSC's `p11test` against the module on a new emulator
@@ -208,7 +214,7 @@ Dabao.
 `build-xous` builds `device/xous` for the chip. It is outside the Cargo workspace: it
 needs the Xous standard library, which the shell supplies for its pinned Rust
 release and refuses to use with any other, and its Xous crates are pinned to one
-revision of xous-core. The image has to be built from that revision.
+revision of xous-core. The image uses that revision or a compatible descendant.
 
 That revision is on the `baohsm-dabao` branch of `github.com/bryandph/xous-core`:
 upstream `dev` plus
@@ -263,6 +269,27 @@ image set for a board in OEM mode:
   checks the SCE's AES engine against the aes crate and times it, then times
   AES-GCM, SHAKE and ML-DSA in software on the chip, split into AES and GHASH, and
   into key expansion and signing. [benchmark.md](benchmark.md) has its results.
+
+### Storage wear and recovery
+
+A successful login must persist the new PIN baseline for rollback protection.
+Every attempt also spends one hardware increment. Each role has 16 counters.
+With successful logins only, the model allows 15 × 9,000 + 10,000 increments,
+less the PIN setup and rotation cost of 16 × max_tries. Failures and PIN changes
+reduce the available logins. The counter exhaustion test exercises both banks.
+
+State saves alternate between two 16-slot copies. Each active slot sees at most
+one write per two consecutive saves, plus one for an odd save count. The crash
+tests count writes over eight logins. The application reads each written slot
+back before reporting success. This detects immediate mismatches. Neither the
+simulation nor read-back establishes the physical endurance of a slot.
+
+The normal image checks the worker every 30 seconds. Waiting for USB input is
+idle. A worker exit or two hours without progress while busy requests a full
+reset via Xous. The allowance accommodates RSA-4096 key generation. With
+bootwait enabled, type `boot` on the boot1 console to resume. A process abort,
+a stalled USB receive or a kernel hang can still require a manual reset.
+A hardware watchdog would need support outside the application.
 
 ## BOARD IMAGES
 
@@ -329,6 +356,27 @@ xous-xtask dabao baohsm-xous:<path> --no-timestamp --thirdparty-test \
   --pq-key devkey/dev-test-pq.key --pq-cache devkey/dev-test-pq.cache
 ```
 
+Before writing, run `nix run .#oem-check -- preflight result` on the trusted
+output of `nix build .#uf2-oem-test`. It checks the family, block order, sizes
+and partition bounds of both images offline. It cannot authenticate signatures
+or confirm the board's boot1 manifest.
+
+Two separate failures have been observed on RAH94S.
+
+- **Boot failure after a boot1 swap.** Xous defines both BOOT0_TO_ALTBOOT1
+  and BOOT1_TO_LOADER_OR_BAREMETAL at LOADER_START. The alternate image on
+  RAH94S covered `[0x60060000, 0x60097200)`, overwriting the entire loader
+  but ending before Xous at `0x6009fd00`. The primary boot1 audit rejected
+  the next stage. Restore the matching loader after using the alternate
+  slot and run `oem-check audit --require-next-stage` before booting.
+  Restore Xous too if its provenance or compatibility is uncertain.
+  See [the OEM test record](oem-signing.md). Swapping in stock boot1 erases
+  collateral and permanently loses access to existing token data.
+- **Stalled USB drive copy.** During a firmware update on macOS, copying
+  xous.uf2 stalled. The boot1 serial UF2 interface completed the transfer with
+  a per-block address acknowledgement. Check the application port after boot.
+  A transfer acknowledgement alone cannot establish that the image boots.
+
 Flash `loader.uf2` as well as `xous.uf2`: the loader carries the manifest the kernel
 and application are checked against. Press RESET, copy `loader.uf2` to the
 `BAOCHIP` drive, wait for the drive to come back, copy `xous.uf2`, then type `boot`
@@ -394,6 +442,28 @@ CI's Nix jobs only read from the `bph` Cachix cache,
 with the read-only repository secret `CACHIX_READ_TOKEN`. Nothing in CI touches a
 board: the interoperability test, the benchmark and `oem-check` on a Dabao are run by
 hand.
+
+### Device dependency warnings
+
+Recheck with `cargo audit --file device/xous/Cargo.lock` and, from device/xous,
+`cargo tree --target riscv32imac-unknown-xous-elf -i CRATE`. Keep the warnings
+visible when updating the Xous pins. The 2026-12-14 review found twelve.
+
+- Nine unsoundness advisories (RUSTSEC-2026-0574 through 0582) cover heapless
+  0.7.17 via usb-bao1x and xous-usb-hid 0.4.3 at 793ec00. Its report buffers
+  use Vec of u8. Eight affected APIs are absent from this consumer. The IntoIter
+  destructor issue (0577) needs a panicking element destructor, which u8 lacks.
+  Recheck this assessment if the HID implementation changes.
+- Three crates are unmaintained. atomic-polyfill 1.0.3 (RUSTSEC-2023-0089)
+  is locked but absent from the device target graph. bare-metal 0.2.4
+  (RUSTSEC-2026-0110) comes through xous-riscv. chrono 0.4.45
+  (RUSTSEC-2026-0543) comes through bao1x-hal-service. Track replacements
+  with the upstream Xous stack.
+
+The audit checks that the image revision descends from or equals the application
+revision. Packaging pins the Docker frontend, base and nFPM image by digest and
+verifies rustup-init per architecture. GCC and binutils have exact versions.
+Their transitive RPM dependencies still come from AlmaLinux repositories.
 
 ## VERIFICATION
 
@@ -552,13 +622,14 @@ alone to see it again.
 
 ## RELEASES
 
-Pushing a tag `vX.Y.Z` that matches the workspace version runs
+Push a signed annotated tag `vX.Y.Z` matching the workspace version on a commit
+reachable from `main`. GitHub must verify the tag signature. This runs
 `.github/workflows/release.yml`. It builds and install-tests the Linux packages on
 amd64 and arm64, builds both image sets with only `cache.nixos.org` as a Nix
-substituter, and attests the provenance of each file
-(`gh attestation verify FILE --repo bryandph/baohsm`). The publish job then waits in
-the `release` environment for the maintainer's approval before it creates the GitHub
-release, with a `SHA256SUMS` file, and builds the images and what CI's interop and
+substituter, then waits for approval in the `release` environment. The publish job
+creates SHA256SUMS and attests it together with every release asset
+(`gh attestation verify FILE --repo bryandph/baohsm`). It creates the GitHub
+release and builds the images and what CI's interop and
 lint jobs need into the `bph` Cachix cache. The cache's write token,
 `CACHIX_AUTH_TOKEN`, is a secret of the `release` environment, so only that job,
 after approval, can write to the cache. A version with a hyphen, such as

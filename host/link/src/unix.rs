@@ -29,6 +29,24 @@ fn check(rv: libc::c_int) -> io::Result<()> {
     }
 }
 
+pub(crate) fn privileged() -> bool {
+    // SAFETY: these queries have no arguments or preconditions.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::getauxval(libc::AT_SECURE) != 0
+            || libc::geteuid() != libc::getuid()
+            || libc::getegid() != libc::getgid()
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::issetugid() != 0
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    unsafe {
+        libc::geteuid() != libc::getuid() || libc::getegid() != libc::getgid()
+    }
+}
+
 impl Port {
     /// Connects to the emulator's socket.
     pub(crate) fn connect_socket(path: &Path) -> io::Result<Self> {
@@ -85,6 +103,12 @@ impl Port {
         // SAFETY: the descriptor is open; the request takes no argument.
         check(unsafe { libc::ioctl(fd, libc::TIOCEXCL as _) })?;
 
+        // Own the exclusivity before the first fallible setup operation.
+        let exclusive = Self::Serial {
+            port,
+            exclusive: true,
+        };
+
         // Raw bytes both ways: no echo, no line editing, no translation of
         // line endings, no flow control characters.
         // SAFETY: a zeroed termios is a valid value to pass to tcgetattr,
@@ -102,10 +126,7 @@ impl Port {
         // Whatever an earlier user left unread is not ours.
         // SAFETY: as above.
         check(unsafe { libc::tcflush(fd, libc::TCIOFLUSH) })?;
-        Ok(Self::Serial {
-            port,
-            exclusive: true,
-        })
+        Ok(exclusive)
     }
 
     /// Whether this is a serial device, which cannot see the link close.

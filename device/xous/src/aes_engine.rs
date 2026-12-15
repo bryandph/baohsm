@@ -52,6 +52,7 @@ const TIMEOUT: Duration = Duration::from_millis(100);
 
 pub struct AesEngine {
     aes: CSR<u32>,
+    glb: CSR<u32>,
     ram: *mut u32,
 }
 
@@ -68,10 +69,11 @@ fn map(phys: usize, len: usize) -> Result<xous::MemoryRange, String> {
 impl AesEngine {
     /// The engine's registers, with SCE RAM as the public-key engine's
     /// driver has mapped it. The AES block must be enabled in `SFR_SUBEN`.
-    pub fn new(ram: *mut u32) -> Result<Self, String> {
+    pub fn new(ram: *mut u32, global: *mut u32) -> Result<Self, String> {
         let aes = map(reg::HW_AES_BASE, 4096)?;
         Ok(Self {
             aes: CSR::new(aes.as_mut_ptr() as *mut u32),
+            glb: CSR::new(global),
             ram,
         })
     }
@@ -89,6 +91,7 @@ impl AesEngine {
         }
         Ok(Self {
             aes: CSR::new(aes.as_mut_ptr() as *mut u32),
+            glb,
             ram: ram.as_mut_ptr() as *mut u32,
         })
     }
@@ -128,6 +131,10 @@ impl AesEngine {
         }
         let fr = self.aes.r(reg::SFR_FR);
         self.aes.wo(reg::SFR_FR, fr | 1);
+        let errors = self.glb.r(utra::sce_glbsfr::SFR_FRERR);
+        if errors != 0 {
+            return Err(format!("func {func} SCE error {errors:#x}"));
+        }
         Ok(())
     }
 

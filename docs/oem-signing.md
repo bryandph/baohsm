@@ -8,7 +8,7 @@ oem-signing - showing Baochip the six tests before it signs a third-party boot1
 
 ```sh
 nix run .#oem-check -- manifest IMAGE
-nix run .#oem-check -- audit [--console PORT] [--seconds N] [--log FILE]
+nix run .#oem-check -- audit [--require-next-stage] [--console PORT] [--seconds N] [--log FILE]
 nix run .#oem-check -- evidence [--save FILE] [--compare FILE]
 nix run .#oem-check -- seal FILE
 nix run .#oem-check -- unseal FILE
@@ -153,9 +153,15 @@ export BAOHSM_CONSOLE=/dev/cu.usbmodem<serial>1
    collateral erased and writes new values. Run `oem-check audit` again: all PASS,
    with a different `Collateral evidence`.
 
-   Copy `loader.uf2` and `xous.uf2` again before typing `boot`. Without that the
-   board drops off USB as soon as it boots and needs a replug: on `RAH94S` this
-   happened after every swap, though boot1 still validated the loader.
+   The alternate boot1 **overwrites the Xous loader**. Both start at
+   `0x60060000`. Switching back to primary boot1 leaves the alternate image
+   there. On RAH94S the OEM checks passed while the audit also reported
+   `Next stage did not validate`. The receipt check covers boot1's manifest.
+
+   From primary boot1 on `BAOCHIP`, restore `loader.uf2` and `xous.uf2` from
+   one trusted build. Run `oem-check audit --require-next-stage` before
+   typing `boot`. This checks the primary partition and next-stage entry
+   point. Confirm the running application separately with `baohsm collateral`.
 
 6. Check the result:
 

@@ -87,7 +87,12 @@ impl KeyStore for ChipKeyStore {
     fn write_slot(&mut self, index: usize, data: &[u8; 32]) -> Result<(), PlatformError> {
         self.service
             .write_app_key(index, data)
-            .map_err(|_| PlatformError)
+            .map_err(|_| PlatformError)?;
+        // Detect a silent write failure before acknowledging a state change.
+        if self.read_slot(index)? != *data {
+            return Err(PlatformError);
+        }
+        Ok(())
     }
 
     fn slot_count(&self) -> usize {
