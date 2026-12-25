@@ -49,20 +49,25 @@ provider, `baohsm_ksp.dll`; [ksp.md](ksp.md) says how to install it. Its test,
 `host/ksp/tests/provider.rs`, drives it as CNG does against an emulator, and runs in
 `cargo test --workspace`. On other systems the crate and its test build empty.
 
-The firmware needs Rust 1.98.0 exactly, with the `riscv32imac-unknown-none-elf`
-target, and the Xous standard library built for that release, unpacked into the
-toolchain's sysroot:
+The firmware needs Rust 1.98.0, the `riscv32imac-unknown-none-elf` target and the
+matching Xous standard library. Run these commands from the baohsm root. They use
+`jq` to read the image revision and put xous-core beside baohsm so Cargo can build
+Xous's `locales` package outside the baohsm workspace.
 
 ```sh
 rustup toolchain install 1.98.0 --target riscv32imac-unknown-none-elf
 curl -LO https://github.com/betrusted-io/rust/releases/download/1.98.0.2/riscv32imac-unknown-xous_1.98.0.zip
 unzip -d "$(rustc +1.98.0 --print sysroot)" riscv32imac-unknown-xous_1.98.0.zip
-(cd device/xous && cargo +1.98.0 build --release --target riscv32imac-unknown-xous-elf)
+(cd device/xous && cargo +1.98.0 build --locked --release --target riscv32imac-unknown-xous-elf)
 
-git clone -b thirdparty-xous-test https://github.com/bryandph/xous-core
-cd xous-core
+app="$PWD/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous"
+rev=$(jq -er '.nodes["xous-core"].locked.rev' flake.lock)
+git clone -b thirdparty-xous-test https://github.com/bryandph/xous-core ../xous-core
+git -C ../xous-core switch --detach "$rev"
+git -C ../xous-core apply < flake-parts/xous-wrap-domain.patch
+cd ../xous-core
 cargo +1.98.0 xtask dabao \
-  baohsm-xous:<baohsm>/device/xous/target/riscv32imac-unknown-xous-elf/release/baohsm-xous \
+  "baohsm-xous:$app" \
   --no-timestamp
 ```
 
@@ -217,25 +222,27 @@ needs the Xous standard library, which the shell supplies for its pinned Rust
 release and refuses to use with any other, and its Xous crates are pinned to one
 revision of xous-core. The image uses that revision or a compatible descendant.
 
-That revision is on the `baohsm-dabao` branch of `github.com/bryandph/xous-core`:
-upstream `dev` plus
+Upstream `dev` includes the three USB serial fixes the host relies on.
+[#1031](https://github.com/betrusted-io/xous-core/pull/1031) delivers queued data
+when a listener connects. [#1032](https://github.com/betrusted-io/xous-core/pull/1032)
+queues incoming packets in a 4 KiB buffer in the interrupt handler.
+[#1034](https://github.com/betrusted-io/xous-core/pull/1034) preserves the
+interrupt mask during writes.
 
-- USB serial fixes, open upstream as pull requests 1031, 1032 and 1034. Without them
-  multi-packet input is corrupted, a request that arrives while the application is
-  busy waits for more input, and long replies can stall for good. The host module
-  relies on all three.
-- zeroing of serial data in the USB service.
-- `getrandom-trngbuf-signature`, two fixes to `getrandom`. It declares the TRNG
-  buffer exactly as the TRNG service does; without that the service refuses, and
-  panics on, any request of 64 bytes or more. And it fills large requests in chunks
-  the buffer holds; without that a request of 4,096 bytes or more panics.
-- `keystore-oem-collateral`, which mixes the collateral keys into the keystore master
-  key in OEM mode and leaves it unchanged otherwise. It also adds `CollateralAudit`,
+The fork's [baohsm-dabao](https://github.com/bryandph/xous-core/tree/baohsm-dabao)
+branch adds four changes to `dev`.
+
+- The USB service clears serial data after handing it over.
+- `getrandom-trngbuf-signature` matches the TRNG services' buffer definition
+  so they accept requests of 64 bytes or more. It splits larger requests into
+  chunks of at most 4,080 bytes, the capacity of the buffer's 1,020 words.
+- The keystore mixes the collateral keys into its master key in OEM mode and
+  leaves it unchanged otherwise. It also provides `CollateralAudit`,
   which reports OEM_MODE, whether the secret collateral slots are keyed and the public
   slot's value, for the checks in [oem-signing.md](oem-signing.md).
-- `bao1x-pke-clock`, which gives the public-key engine a clock it can run on. The
-  engine's clock comes from PLL1 through a gate that only drops ticks; at the 2.1 GHz
-  VCO, ten times what the engine is good for, it hangs or returns at random. The
+- `bao1x-pke-clock` gives the public-key engine a clock it can run on. The
+  engine's clock comes from PLL1 through a gate that only drops ticks. At the
+  2.1 GHz VCO frequency the engine hangs or returns at random. The
   loader's clock setup divides PLL1 to 200 MHz or less (175 MHz on a Dabao) and
   leaves the gate open. A clock operation in the HAL service reports the gate, the
   PLL dividers and the measured frequency.
@@ -294,14 +301,22 @@ A hardware watchdog would need support outside the application.
 
 ## BOARD IMAGES
 
-`nix build .#uf2` and `nix build .#uf2-oem-test` build the images without a checkout
-of xous-core: `flake-parts/firmware.nix` builds the application with the pinned
-toolchain and runs xtask offline on the fork revision `flake.nix` pins (the
-`thirdparty-xous-test` branch). Changing that revision, or the application's
-`Cargo.lock`, changes the vendored crates, so their hashes in `firmware.nix` must be
-updated: set the hash to `""`, build, and copy the hash Nix reports. Two quirks of
-xous-core are worked around there: the `locales` crate writes generated code beside
-itself, and its own lock file asks for versions the workspace does not have.
+`nix build .#uf2` and `nix build .#uf2-oem-test` build the images without a local
+xous-core checkout. `flake-parts/firmware.nix` builds the application and runs
+xtask offline at the revision of `thirdparty-xous-test` pinned in `flake.nix`.
+The build applies `flake-parts/xous-wrap-domain.patch` to the keystore. The
+[manual build](#building-without-nix) applies the same patch.
+
+When updating the pins, merge upstream `dev` into `baohsm-dabao`, then merge that
+into `thirdparty-xous-test`. Check that only the OEM test-key option differs
+between the two. Pin the first in `device/xous/Cargo.toml` and the second in
+`flake.nix`, then refresh both lock files.
+
+Run `git describe --long --abbrev=9` at the image revision to update
+`xousDescribe` in `firmware.nix`. For each changed set of vendored crates, set its
+hash to `lib.fakeHash`, build, and copy the hash Nix reports. The build also works
+around two quirks of `locales`. It writes generated code beside itself and its
+own lock file asks for versions the workspace does not have.
 
 The images are signed with the developer and test keys published in xous-core, so
 they protect nothing.

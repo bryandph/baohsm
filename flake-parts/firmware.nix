@@ -58,7 +58,7 @@
             root = ../device/xous;
             fileset = ../device/xous/Cargo.lock;
           };
-          hash = "sha256-rcFw1tlhGwy12sK2K4277FWKqm6DGVvetZUxTlj4eBA=";
+          hash = "sha256-g9FqbTm5W+umIj3BFnSkXgFMPXS1aILiW8LqN/x86R8=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xous-core's locales crate writes its generated code to
@@ -87,7 +87,7 @@
 
     # `git describe` of the fork's revision, which xtask writes into the
     # images. The source has no git history to run it on.
-    xousDescribe = "v0.10.2-255-g${builtins.substring 0 9 inputs.xous-core.rev}";
+    xousDescribe = "v0.10.2-295-g${builtins.substring 0 9 inputs.xous-core.rev}";
 
     mkImages = name: app: flags:
       pkgs.stdenv.mkDerivation {
@@ -97,7 +97,7 @@
         cargoDeps = rustPlatform.fetchCargoVendor {
           name = "xous-core";
           src = inputs.xous-core;
-          hash = "sha256-aFOF5FYEKWjP2EXxvkCJGEgz0yXsYQzFIxiJAqunAlc=";
+          hash = "sha256-SEbYr64Vtl8vNKcPdGgbBiMsBco+YbBYlmywlbPHxIE=";
         };
         nativeBuildInputs = [rustPlatform.cargoSetupHook toolchain];
         # xtask generates the locales with the locales crate's own lock
