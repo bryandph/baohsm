@@ -150,9 +150,9 @@ impl Port {
 
     /// Waits until the port can be read or written, up to `deadline`.
     ///
-    /// The device needs no prompting. Firmware built without the USB serial
-    /// fix in xous-core pull request 1032 would: it held bytes that arrived
-    /// while the application was busy until more bytes followed.
+    /// The device needs no prompting. Before xous-core PR 1031, the USB
+    /// service held bytes that arrived while the application was busy
+    /// until more bytes followed.
     fn wait(&self, events: libc::c_short, deadline: Instant) -> io::Result<()> {
         let mut poll = libc::pollfd {
             fd: self.fd(),

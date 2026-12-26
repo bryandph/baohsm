@@ -399,17 +399,17 @@
     "xous-core": {
       "flake": false,
       "locked": {
-        "lastModified": 1797040678,
-        "narHash": "sha256-1f2cxjfNNBvSwCTWKgZYm7icvaj4uXEr5y/VayZtrmI=",
+        "lastModified": 1798163078,
+        "narHash": "sha256-5FY90p8GjvBYUZYzXiBCXFuiDJlzgjjqWvEzlIqUhhM=",
         "owner": "bryandph",
         "repo": "xous-core",
-        "rev": "ada5a392c72853c2542229ae1273727aa2dc151a",
+        "rev": "91afa7926d7af5aae49d30930fbe3e237a676562",
         "type": "github"
       },
       "original": {
         "owner": "bryandph",
         "repo": "xous-core",
-        "rev": "ada5a392c72853c2542229ae1273727aa2dc151a",
+        "rev": "91afa7926d7af5aae49d30930fbe3e237a676562",
         "type": "github"
       }
     }

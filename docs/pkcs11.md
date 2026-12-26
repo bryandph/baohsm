@@ -156,10 +156,10 @@ in the module's memory once used. Copies the application holds are its own.
   `Reset` when it opens the port and when it releases it, which it does once the
   last session closes. Before the first `Reset` it sends a zero byte to end any
   partial frame, and discards anything that arrives before the answer.
-- The device firmware needs the fork's USB serial fixes (see
-  [development.md](development.md)). Without xous-core pull request 1032, bytes
-  that arrive while the application is busy wait until more bytes follow, and a
-  request can go unseen until the module gives up.
+- The device firmware needs the [Xous USB serial fixes](development.md#xous-application).
+  Before [#1031](https://github.com/betrusted-io/xous-core/pull/1031), bytes that
+  arrived while the application was busy waited for more input. A request could
+  go unseen until the module gave up.
 - The module gives up on an answer after 10 seconds, or 30 for an RSA signature or
   decryption, 15 minutes for making an RSA-3072 key and an hour for an RSA-4096 key.
   The limit covers the whole exchange, sending the request included, however the

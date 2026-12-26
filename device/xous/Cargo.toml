@@ -9,12 +9,9 @@ publish = false
 # Built on its own, for the chip: `cargo build --release --target
 # riscv32imac-unknown-xous-elf`. The Xous crates are pinned to one revision
 # of xous-core, and the image must use it or a compatible descendant.
-# That revision is on the `baohsm-dabao` branch of our fork: upstream `dev`
-# plus three fixes to the USB serial service, open upstream as pull requests
-# 1031, 1032 and 1034, a fix to getrandom's TRNG buffer, the OEM collateral
-# keystore change, clock operations for the public-key engine, and zeroing of
-# serial data in the USB service. Go back to
-# upstream once the fixes are merged; the keystore change stays ours.
+# The fork's baohsm-dabao branch builds on upstream dev. It still supplies
+# the getrandom fixes, OEM collateral support, PKE clock setup and USB
+# buffer wiping. See docs/development.md for the image pin and upstream PRs.
 [workspace]
 
 [dependencies]
@@ -53,15 +50,15 @@ xous-names = { package = "xous-api-names", version = "0.9.73" }
 log-server = { package = "xous-api-log", version = "0.1.71" }
 ticktimer = { package = "xous-api-ticktimer", version = "0.9.72" }
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x"] }
-bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52" }
-bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52", features = [
+bao1x-api = { git = "https://github.com/bryandph/xous-core", rev = "60fa80033076ac51b813307a482653e548990be4" }
+bao1x-hal-service = { git = "https://github.com/bryandph/xous-core", rev = "60fa80033076ac51b813307a482653e548990be4", features = [
   "board-dabao",
 ] }
-keystore = { git = "https://github.com/bryandph/xous-core", rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52", features = [
+keystore = { git = "https://github.com/bryandph/xous-core", rev = "60fa80033076ac51b813307a482653e548990be4", features = [
   "board-dabao",
   "bao1x",
 ] }
-usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52", features = [
+usb-bao1x = { git = "https://github.com/bryandph/xous-core", rev = "60fa80033076ac51b813307a482653e548990be4", features = [
   "board-dabao",
   "bao1x",
 ] }
@@ -102,11 +99,11 @@ path = "vendor/svd2utra"
 # version has to match the copy in xous-core for the patch to apply.
 [patch.crates-io.getrandom]
 git = "https://github.com/bryandph/xous-core"
-rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52"
+rev = "60fa80033076ac51b813307a482653e548990be4"
 
 [patch.crates-io.xous]
 git = "https://github.com/bryandph/xous-core"
-rev = "253ed526846adac3a6fe751ff3b742edd7f5bf52"
+rev = "60fa80033076ac51b813307a482653e548990be4"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
