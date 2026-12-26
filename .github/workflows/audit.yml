@@ -24,7 +24,7 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: baseline
           persist-credentials: false
-      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-audit
       - name: Audit host, application, fuzz and firmware dependencies
